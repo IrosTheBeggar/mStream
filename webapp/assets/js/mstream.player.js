@@ -1286,12 +1286,6 @@ const MSTREAMPLAYER = (() => {
     // TODO: Check cache. Since we use this for play now only, the cache is usually preserved
   }
 
-  mstreamModule.clearAndPlay = function (song) {
-    // Clear playlist
-    mstreamModule.playlist = [];
-    return addSong(song);
-  }
-
   // `opts.userClear === false` marks a clear that is not the user's: the
   // live playlist's load at boot. Every other clear is the user's (Clear
   // Playlist, a play that replaces the queue, turning on a live playlist).
