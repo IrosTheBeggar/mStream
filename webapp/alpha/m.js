@@ -115,9 +115,11 @@ myDropzone.on('error', (err, msg, xhr) => {
 var fileExplorerArray = [];
 // Stores an array of searchable objects
 var currentBrowsingList = [];
-// This variable tracks the state of the explorer column. A folder's entry
-// (state 'fileExplorer') carries `peer`: the server whose folder it is,
-// null for this one, so Back lists it there (onBackButton).
+// This variable tracks the state of the explorer column. Each entry Back
+// draws again (a folder or an .m3u, an album's, an artist's or a genre's
+// page, the Albums, Artists, Genres and Playlists lists, a search) carries
+// `peer`: the server it is on, null for this one, so Back draws it there
+// (onBackButton). An entry without one leaves the app where it is.
 var programState = [];
 
 let curFileTracker;
@@ -2780,6 +2782,26 @@ async function onBackButton() {
   const thisState = programState.pop();
   const backState = programState[programState.length - 1];
 
+  // The page under is drawn on its own server, the one its entry names
+  // (`peer`; an .m3u's and Playlists' are this one, whose files they are).
+  // A page that followed a song onto another server (the now-playing
+  // card's album or artist, the song window's View album or View artist,
+  // a connected server's search hit) moves the app back onto it first, as
+  // Discover's page comes home: the switcher, the side-nav, the column's
+  // title and the page's Keep a copy header that server's again, its rows
+  // never drawn as the page's. Asked of the page's server instead, a
+  // folder's path is a 404 (and the page that failure puts back,
+  // browseKeepBack, holds Back where it is), a list is that server's own
+  // and a search runs there alone. An entry that names no server leaves
+  // the app where it is (Discover's page comes home itself).
+  const moved = backState.peer !== undefined
+    && (backState.peer ? backState.peer.id : null) !== (peerContext ? peerContext.id : null);
+  if (moved) {
+    peerContext = backState.peer;
+    browseGeneration++;
+    applyServerContext();
+  }
+
   if (backState.state === 'allPlaylists') {
     await getAllPlaylists(undefined);
   } else if (backState.state === 'allAlbums') {
@@ -2799,26 +2821,10 @@ async function onBackButton() {
     // is listed again, not its parent.
     const fromPage = thisState.state !== 'fileExplorer';
     if (!fromPage) { fileExplorerArray.pop(); }
-    // The folder is listed on its own server, its entry's `peer` (an
-    // .m3u's is this one, whose file it is). A page that followed a song
-    // onto another server (the now-playing card's album or artist, the
-    // song window's View album or View artist) moves the app back onto it
-    // first, as Discover's page comes home: the switcher, the column's
-    // title and the page's Keep a copy header the folder's server's
-    // again, and its rows never drawn as the page's. Asked of the page's
-    // server instead, the path is a 404, and the page that failure puts
-    // back (browseKeepBack) holds Back where it is.
-    const server = backState.peer || null;
-    const moved = (server ? server.id : null) !== (peerContext ? peerContext.id : null);
-    if (moved) {
-      peerContext = server;
-      browseGeneration++;
-      applyServerContext();
-    }
     // A page opened over the folder drew the column as its own (an
-    // artist's titled it Albums, and senddir titles nothing): the
-    // explorer's chrome again, its title the folder's server's. Back from
-    // a folder keeps the chrome it is in.
+    // artist's titled it Albums, and senddir titles nothing), and a move
+    // left it the other server's: the explorer's chrome again, its title
+    // the folder's server's. Back from a folder keeps the chrome it is in.
     if (moved || fromPage) { setBrowserRootPanel('panel.fileExplorer'); }
     if (backState.m3u === true) {
       // An .m3u's songs under it: the playlist read again, its entry put
@@ -2832,7 +2838,10 @@ async function onBackButton() {
     setupSearchPanel(backState.searchTerm, undefined);
   } else if (backState.state === 'album') {
     // An album page under the one left (its window's View artist): drawn
-    // again from what it was opened with, its header and credit too.
+    // again from what it was opened with, its header and credit too. It
+    // titles nothing itself, so after a move the column is the albums'
+    // again, under its own server's name rather than the page left's.
+    if (moved) { setBrowserRootPanel('panel.albums'); }
     programState.pop();
     await getAlbumSongs(backState.name, backState.artist, backState.year, backState.albumArtist, backState);
   } else if (backState.state === 'discovery') {
@@ -2857,7 +2866,8 @@ async function getAllPlaylists() {
   setBrowserRootPanel('panel.playlists');
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `<input class="newPlaylistButton btn green" style="height:24px;" value="${t('label.newPlaylist')}" type="button" onclick="openNewPlaylistModal();">`;
-  programState = [ {state: 'allPlaylists' }];
+  // this server's playlists: a connected server's are never browsed
+  programState = [{ state: 'allPlaylists', peer: null }];
 
   try {
     const response = await MSTREAMAPI.getAllPlaylists();
@@ -3227,7 +3237,7 @@ async function getAllArtists(opts) {
   // A mood-filter change asks again in place: the bar and its open panel stay.
   if (opts?.refresh) { currentBrowsingList = []; } else { setBrowserRootPanel('panel.artists'); }
   document.getElementById('filelist').innerHTML = getLoadingSvg();
-  programState = [{ state: 'allArtists' }];
+  programState = [{ state: 'allArtists', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -3259,6 +3269,7 @@ function getArtistz(el) {
   programState.push({
     state: 'artist',
     name: artist,
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   });
@@ -3589,7 +3600,7 @@ function showGenreSourceSwitch(active) {
 async function getAllGenres() {
   setBrowserRootPanel('panel.genres');
   document.getElementById('filelist').innerHTML = getLoadingSvg();
-  programState = [{ state: 'allGenres' }];
+  programState = [{ state: 'allGenres', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -3640,6 +3651,7 @@ function getGenreSongsList(el) {
     state: 'genre',
     name: genre,
     source,
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   });
@@ -3685,7 +3697,7 @@ async function getAllAlbums(opts) {
   if (opts?.refresh) { currentBrowsingList = []; } else { setBrowserRootPanel('panel.albums'); }
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   
-  programState = [{ state: 'allAlbums' }];
+  programState = [{ state: 'allAlbums', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -3762,6 +3774,7 @@ async function getAlbumSongs(album, artist, year, albumArtist, entry, compilatio
     albumArtist,
     year,
     compilation: compilation === true,
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   };
@@ -9674,7 +9687,7 @@ const searchMap = {
 function setupSearchPanel(searchTerm) {
   setBrowserRootPanel('panel.searchDB');
   document.getElementById('local_search_btn').style.display = 'none';
-  programState = [{ state: 'searchPanel' }];
+  programState = [{ state: 'searchPanel', peer: peerContext }];
 
   let valString = '';
   // escapeHtml matters: searchTerm is the user's PREVIOUS query replayed

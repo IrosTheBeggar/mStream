@@ -548,8 +548,8 @@ describe('the page header', () => {
     assert.equal(box.head.kids['.browse-keep'].attrs['aria-label'], 'browse.keep.ofItem{"name":"Borrowed Tapes"}');
     assert.match(h, /<img src="http:&#x2F;&#x2F;host&#x2F;peer&#x2F;2&#x2F;art&#x2F;tapes.jpg\?c&#x3D;s"/, 'the cover through the peer proxy, compressed');
     assert.equal(box.calls.filter((c) => c.name === 'peer.artistAlbums').length, 0);
-    assert.deepEqual(box.S.state().at(-1), { state: 'album', name: 'Borrowed Tapes', artist: null, albumArtist: 'Boukmanflow', year: '2019', compilation: false, previousScroll: 0, previousSearch: '' },
-      'the page keeps what it was opened with');
+    assert.deepEqual(box.S.state().at(-1), { state: 'album', name: 'Borrowed Tapes', artist: null, albumArtist: 'Boukmanflow', year: '2019', compilation: false, peer: PEER, previousScroll: 0, previousSearch: '' },
+      'the page keeps what it was opened with, and the server it is on (Back draws it there)');
   });
 
   test('album: every song naming the same album artist gives the credit (a compilation reads Various Artists)', async () => {
