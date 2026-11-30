@@ -115,7 +115,9 @@ myDropzone.on('error', (err, msg, xhr) => {
 var fileExplorerArray = [];
 // Stores an array of searchable objects
 var currentBrowsingList = [];
-// This variable tracks the state of the explorer column
+// This variable tracks the state of the explorer column. A folder's entry
+// (state 'fileExplorer') carries `peer`: the server whose folder it is,
+// null for this one, so Back lists it there (onBackButton).
 var programState = [];
 
 let curFileTracker;
@@ -493,7 +495,7 @@ function setBrowserRootPanel(panelKey, showBar) {
 ///////////////// File Explorer
 function loadFileExplorer() {
   setBrowserRootPanel('panel.fileExplorer');
-  programState = [{ state: 'fileExplorer' }];
+  programState = [{ state: 'fileExplorer', peer: peerContext }];
 
   // Reset file explorer vars
   fileExplorerArray = [];
@@ -523,6 +525,7 @@ async function senddir(root) {
       fileExplorerArray.push(response.path.replaceAll('/', ''));
       programState.push({
         state: 'fileExplorer',
+        peer: peerContext,
         previousScroll: 0,
         previousSearch: ''
       });
@@ -622,6 +625,7 @@ function handleDirClick(el){
   fileExplorerArray.push(el.getAttribute('data-directory'));
   programState.push({
     state: 'fileExplorer',
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   });
@@ -717,10 +721,12 @@ async function onFilePlaylistClick(el, entry) {
   try {
     if (!entry) { fileExplorerArray.push(el.getAttribute("data-directory")); }
     // `m3u`: the explorer shows a playlist's songs, no folder to add into
-    // (ytdlExplorerFolder) — Add from YouTube here and its strip go
+    // (ytdlExplorerFolder) — Add from YouTube here and its strip go. The
+    // file is this server's (printdir lists no .m3u on a connected one).
     programState.push(entry || {
       state: 'fileExplorer',
       m3u: true,
+      peer: null,
       previousScroll: document.getElementById('filelist').scrollTop,
       previousSearch: document.getElementById('search_folders').value
     });
@@ -2792,21 +2798,25 @@ async function onBackButton() {
     // the song window, an artist) put none on it, and the folder under it
     // is listed again, not its parent.
     if (thisState.state === 'fileExplorer') { fileExplorerArray.pop(); }
+    // The folder is listed on its own server, its entry's `peer` (an
+    // .m3u's is this one, whose file it is). A page that followed a song
+    // onto another server (the now-playing card's album or artist, the
+    // song window's View album or View artist) moves the app back onto it
+    // first, as Discover's page comes home: the switcher, the column's
+    // title and the page's Keep a copy header the folder's server's
+    // again, and its rows never drawn as the page's. Asked of the page's
+    // server instead, the path is a 404, and the page that failure puts
+    // back (browseKeepBack) holds Back where it is.
+    const server = backState.peer || null;
+    if ((server ? server.id : null) !== (peerContext ? peerContext.id : null)) {
+      peerContext = server;
+      browseGeneration++;
+      applyServerContext();
+      setBrowserRootPanel('panel.fileExplorer');
+    }
     if (backState.m3u === true) {
       // An .m3u's songs under it: the playlist read again, its entry put
-      // back as it was (a folder listing of the file is a 404) — on this
-      // server, whose file it is (printdir lists no .m3u on a connected
-      // server). A page that followed a song onto a connected server (the
-      // now-playing card's album or artist, the song window's View album
-      // or View artist) comes home first, as Discover's page does: the
-      // switcher, the column's title and the page's Keep a copy header
-      // this server's again, and the songs never drawn as that server's.
-      if (peerContext) {
-        peerContext = null;
-        browseGeneration++;
-        applyServerContext();
-        setBrowserRootPanel('panel.fileExplorer');
-      }
+      // back as it was (a folder listing of the file is a 404).
       programState.pop();
       await onFilePlaylistClick(null, backState);
     } else {
@@ -4178,11 +4188,11 @@ function openFileExplorerAt(parts) {
   const nav = document.querySelector('.side-nav-item[data-panel="fileExplorer"]');
   if (nav) { nav.classList.add('select'); }
   setBrowserRootPanel('panel.fileExplorer');
-  programState = [{ state: 'fileExplorer' }];
+  programState = [{ state: 'fileExplorer', peer: null }];
   fileExplorerArray = [];
   for (const part of parts) {
     fileExplorerArray.push(part);
-    programState.push({ state: 'fileExplorer', previousScroll: 0, previousSearch: '' });
+    programState.push({ state: 'fileExplorer', peer: null, previousScroll: 0, previousSearch: '' });
   }
   // (awaited by Add from YouTube's Show in folder, which rings the row)
   return senddir();

@@ -35,14 +35,23 @@
  *     album over an open .m3u, the .m3u's songs again, its entry as it
  *     was, and this server's: from a page that followed a song onto a
  *     connected server the app comes home first (that page's late answer
- *     dropped); from a folder or an .m3u, the folder holding it, as before.
+ *     dropped); from a folder or an .m3u, the folder holding it, as before;
+ *   - Back lists a folder on its own server, the one its entry on the
+ *     stack names: from a page that followed a song onto a connected
+ *     server, over this server's folder or library list, the app comes
+ *     home first (Sam answered this server's path with a 404, and Back
+ *     stayed on the page); from a page that followed a song home, over a
+ *     connected server's folder, the app moves onto that server again;
+ *     within one server it never moves, however the folder was opened
+ *     (the explorer's root, the library '~' opened, a row).
  *
  * m.js's own Dropzone block runs over a stub Dropzone that keeps its
  * handlers, as webapp-transfer-toasts.test.mjs runs its 'error' handler.
  * For the bar, the column's own code runs with it (makeColumn): the
  * explorer's listing, the pages opened over a folder, Back, the bar's
  * refresh, the two windows and the app's moves between servers (a row's
- * data-peer followed), over a server stub that answers at once.
+ * data-peer followed), over server stubs that answer at once, each from
+ * its own libraries.
  */
 
 import { describe, test } from 'node:test';
@@ -123,10 +132,13 @@ const COLUMN_IDS = ['directory_bar', 'directoryName', 'filelist', 'localSearchBa
   'upload_filepath', 'upload_file_input', 'torrent_file_input', 'torrent_magnet', 'torrent_directory', 'torrent_file_name',
   'torrent_destination_preview', 'torrent_preflight_msg', 'torrent_rename_root', 'mkdir_filepath', 'mkdir_name', 'mkdir_submit',
   'local_search_btn', 'browse-head', ...WAYS_IN];
-const COLUMN_FNS = ['peerOf', 'adoptPeer', 'setBrowserRootPanel', 'getFileExplorerPath', 'senddir', 'handleDirClick', 'onFilePlaylistClick',
-  'getAlbumsOnClick', 'getAlbumSongs', 'getArtistz', 'onBackButton', 'ytdlServerAllows', 'ytdlAllowed', 'ytdlExplorerFolder', 'ytdlRefreshExplorer',
-  'openUploadModal', 'handleFileUpload', 'openMkdirModal', 'submitMkdir'];
-const LIBRARIES = { path: '/', directories: [{ name: 'demo' }, { name: 'other' }], files: [] };
+const COLUMN_FNS = ['peerOf', 'adoptPeer', 'setBrowserRootPanel', 'loadFileExplorer', 'getFileExplorerPath', 'senddir', 'handleDirClick',
+  'onFilePlaylistClick', 'getAlbumsOnClick', 'getAlbumSongs', 'getArtistz', 'onBackButton', 'ytdlServerAllows', 'ytdlAllowed', 'ytdlExplorerFolder',
+  'ytdlRefreshExplorer', 'openUploadModal', 'handleFileUpload', 'openMkdirModal', 'submitMkdir'];
+// Each server's libraries: this one's two, which its '~' lists, and Sam's
+// one, which its '~' opens (as a server answers an account with a single
+// library).
+const LIBRARIES = { 'this server': ['demo', 'other'], [SAM.name]: ['music'] };
 
 // The column on m.js's own code: the Dropzone block, the explorer's
 // listing (senddir), the pages a folder can have opened over it, Back,
@@ -134,10 +146,12 @@ const LIBRARIES = { path: '/', directories: [{ name: 'demo' }, { name: 'other' }
 // every listing call it too), the Upload and Create Folder windows, and
 // the app's moves between servers (adoptPeer follows a row's data-peer;
 // setBrowserRootPanel draws the column's chrome). It starts on `dirs`
-// (this server's, or `peer`'s), the bar up; the server answers at once
-// (an album's songs, `slow`, only at land()), and what is asked of it is
-// kept in order (`asked`: a folder's listing, an .m3u's songs, an
-// album's, an artist's page, a new folder), every window opened
+// (this server's, or `peer`'s, each entry on the stack saying whose, as
+// the app's do), the bar up; the servers answer at once (an album's
+// songs, `slow`, only at land()), a folder's listing as the server asked
+// has it (LIBRARIES: another server's path is a 404), and what is asked
+// of them is kept in order (`asked`: a folder's listing, an .m3u's songs,
+// an album's, an artist's page, a new folder), every window opened
 // (`opened`), each move by the server it lands on (`moves`: what
 // applyServerContext syncs the switcher and the side-nav to) and each
 // list by the server it is drawn as (`drawn`: printdir marks every row
@@ -168,7 +182,18 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
   els['browse-head'].classes.add('super-hide');
   const titles = [node(), node()];
   titles.forEach((el) => { el.innerHTML = explorerTitle(peer); });
-  const listing = (dir) => (dir === '~' ? LIBRARIES : { path: `/${dir}`, directories: [], files: [] });
+  // a folder's listing, as the server asked (by name) answers it: its own
+  // libraries and their folders, and a path in another server's library
+  // with a 404
+  const listing = (server, dir) => {
+    const libraries = LIBRARIES[server] || [];
+    if (dir === '~' && libraries.length === 1) { return Promise.resolve({ path: `/${libraries[0]}/`, directories: [], files: [] }); }
+    if (dir === '~' || dir === '/') { return Promise.resolve({ path: '/', directories: libraries.map((name) => ({ name })), files: [] }); }
+    if (!libraries.includes(dir.split('/')[0])) {
+      return Promise.reject(Object.assign(new Error(`${server} has no folder ${dir}: a 404`), { status: 404, body: { error: 'Not Found' } }));
+    }
+    return Promise.resolve({ path: `/${dir}`, directories: [], files: [] });
+  };
   const dz = { files: [], on: (type, fn) => { dz.handlers[type] = fn; }, handlers: {} };
   // as Dropzone's own addFile: the file is taken, then 'addedfile'
   dz.addFile = (file) => { dz.files.push(file); dz.handlers.addedfile(file); };
@@ -188,10 +213,10 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
     escapeHtml: (s) => String(s),
     MSTREAMAPI: {
       currentServer: { token: 'TOK', ytdl: 1, noUpload: false, transcode: true, vpaths: ['demo', 'other'], noMkdir: false, ...server },
-      dirparser: (dir) => { asked.push(['folder', dir]); return Promise.resolve(listing(dir)); },
+      dirparser: (dir) => { asked.push(['folder', dir]); return listing('this server', dir); },
       loadFileplaylist: (dir) => { asked.push(['m3u', dir]); return Promise.resolve({ files: [], skipped: 0 }); },
       mkdir: (dir) => { asked.push(['mkdir', dir]); return Promise.resolve({}); },
-      peer: { dirparser: (id, dir) => { asked.push(['folder', dir]); return Promise.resolve(listing(dir)); } },
+      peer: { dirparser: (id, dir) => { asked.push(['folder', dir]); return listing(id === SAM.id ? SAM.name : `peer ${id}`, dir); } },
     },
     browseApi: (name) => { asked.push([name]); return slow ? new Promise((answer) => late.push(() => answer([]))) : Promise.resolve([]); },
     myModal: { open: (id) => { opened.push(id); }, close: () => { seen.closed++; } },
@@ -209,7 +234,7 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
   const S = new Function(...Object.keys(globals), `
     'use strict';
     let peerContext = ${JSON.stringify(peer)};
-    let programState = ${JSON.stringify([ROOT_ENTRY, ...dirs.map(() => FOLDER)])};
+    let programState = ${JSON.stringify([ROOT_ENTRY, ...dirs.map(() => FOLDER)].map((entry) => ({ ...entry, peer })))};
     let fileExplorerArray = ${JSON.stringify(dirs)};
     let currentBrowsingList = [];
     let browseGeneration = 0;
@@ -484,6 +509,85 @@ describe('Back from a page opened over the folder', () => {
     await settle();
     assert.deepEqual([c.S.peer(), c.els.filelist.innerHTML, c.headerUp(), c.S.state().pop()], [null, 'the rows, this server\'s', false, 'fileExplorer .m3u'],
       'Sam\'s album answering late: dropped, the .m3u stays');
+  });
+
+  // The explorer opened at its root (loadFileExplorer), then a folder's
+  // row at a time: each entry on the stack made as the app makes it.
+  const browse = async (c, rows, peer) => {
+    c.S.loadFileExplorer();
+    await settle();
+    for (const dir of rows) {
+      c.S.handleDirClick(elWith({ 'data-directory': dir, ...onPeer(peer) }));
+      await settle();
+    }
+  };
+
+  test('from a page that followed a song onto a connected server, over this server\'s folder: home first, the folder listed on this server', async () => {
+    const pages = [
+      // [page, open, Backs to the folder]
+      ['Sam\'s song\'s album (the now-playing card, the song window\'s View album)', (c) => openAlbum(c, SAM), 1],
+      ['Sam\'s song\'s artist (the now-playing card, the song window\'s View artist)', (c) => openArtist(c, SAM), 1],
+      ['Sam\'s artist from Sam\'s album, Back twice', async (c) => { await openAlbum(c, SAM); await openArtist(c, SAM); }, 2],
+    ];
+    for (const [page, open, backs] of pages) {
+      const c = makeColumn({ dirs: [] });
+      await browse(c, IN_FOLDER);
+      c.els.filelist.scrollTop = 130;
+      await open(c);
+      assert.deepEqual([c.S.peer(), c.moves], [SAM, ['Sam']], `${page}: the page, on Sam`);
+      for (let i = 0; i < backs; i++) { await c.S.onBackButton(); }
+      assert.deepEqual([c.S.peer(), c.moves, c.listed(), c.drawn.at(-1), c.S.dirs(), c.S.state(), c.els.filelist.scrollTop],
+        [null, ['Sam', 'this server'], FOLDER_LISTED, 'this server', IN_FOLDER, ['fileExplorer', 'fileExplorer', 'fileExplorer', 'fileExplorer'], 130],
+        `${page}: Back moves the app home (the switcher, the side-nav), then lists the folder on this server where it was left — never asks Sam, who has no such folder (a 404)`);
+      assert.deepEqual([c.title(), c.headerUp(), c.shown()], [explorerTitle(null), false, ['upload_btn', 'mkdir_btn']],
+        `${page}: the column's title the explorer's, this server's; no Keep a copy header; the folder's Upload and Create Folder`);
+      await c.S.onBackButton();
+      assert.deepEqual([c.S.peer(), c.moves.length, c.listed(), c.drawn.at(-1)], [null, 2, ['folder', 'demo/ALM/'], 'this server'],
+        `${page}: the next Back, one folder up, on this server`);
+    }
+    // the explorer's root, this server's libraries
+    const root = makeColumn({ dirs: [] });
+    await browse(root, []);
+    await openAlbum(root, SAM);
+    await root.S.onBackButton();
+    assert.deepEqual([root.S.peer(), root.moves, root.listed(), root.drawn.at(-1), root.S.state()],
+      [null, ['Sam', 'this server'], ['folder', '/'], 'this server', ['fileExplorer']], 'over the library list: this server\'s libraries again, never Sam\'s');
+  });
+
+  test('from a page that followed a song home, over a connected server\'s folder: onto that server again, the folder listed there', async () => {
+    const pages = [
+      ['this server\'s song\'s album (the now-playing card)', (c) => openAlbum(c), 1],
+      ['this server\'s song\'s artist (the now-playing card)', (c) => openArtist(c), 1],
+      ['this server\'s artist from its album, Back twice', async (c) => { await openAlbum(c); await openArtist(c); }, 2],
+    ];
+    for (const [page, open, backs] of pages) {
+      // Sam's '~' opens its one library, music
+      const c = makeColumn({ dirs: [], peer: SAM });
+      await browse(c, ['Rock'], SAM);
+      await open(c);
+      assert.deepEqual([c.S.peer(), c.moves], [null, ['this server']], `${page}: the page, home`);
+      for (let i = 0; i < backs; i++) { await c.S.onBackButton(); }
+      assert.deepEqual([c.S.peer(), c.moves, c.listed(), c.drawn.at(-1), c.S.dirs(), c.title(), c.shown()],
+        [SAM, ['this server', 'Sam'], ['folder', 'music/Rock/'], 'Sam', ['music', 'Rock'], explorerTitle(SAM), []],
+        `${page}: Back moves the app onto Sam, then lists its folder there — never asks this server, which has no such folder (a 404); no Upload or Create Folder on Sam's`);
+    }
+  });
+
+  test('Back within one server never moves the app, whichever way its folder was opened: the explorer\'s root, the library \'~\' opened, a row', async () => {
+    const c = makeColumn({ dirs: [], peer: SAM });
+    await browse(c, ['Rock'], SAM);
+    await openAlbum(c, SAM);
+    await c.S.onBackButton();
+    assert.deepEqual([c.listed(), c.drawn.at(-1)], [['folder', 'music/Rock/'], 'Sam'], 'Sam\'s album over its folder: the folder, on Sam');
+    await c.S.onBackButton();
+    assert.deepEqual([c.listed(), c.drawn.at(-1)], [['folder', 'music/'], 'Sam'], 'the library Sam\'s \'~\' opened');
+    await c.S.onBackButton();
+    assert.deepEqual([c.listed(), c.drawn.at(-1), c.S.state()], [['folder', '/'], 'Sam', ['fileExplorer']], 'Sam\'s root: its libraries');
+    assert.deepEqual([c.S.peer(), c.moves], [SAM, []], 'never a move');
+    // Sam's root under a page of this server's: onto Sam again
+    await openAlbum(c);
+    await c.S.onBackButton();
+    assert.deepEqual([c.S.peer(), c.moves, c.listed(), c.drawn.at(-1)], [SAM, ['this server', 'Sam'], ['folder', '/'], 'Sam'], 'the root\'s entry is Sam\'s too');
   });
 
   test('as before: Back from a folder or from an .m3u lists the folder holding it', async () => {
