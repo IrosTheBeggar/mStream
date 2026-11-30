@@ -2797,7 +2797,8 @@ async function onBackButton() {
     // path: a page opened over one (an album from the now-playing card or
     // the song window, an artist) put none on it, and the folder under it
     // is listed again, not its parent.
-    if (thisState.state === 'fileExplorer') { fileExplorerArray.pop(); }
+    const fromPage = thisState.state !== 'fileExplorer';
+    if (!fromPage) { fileExplorerArray.pop(); }
     // The folder is listed on its own server, its entry's `peer` (an
     // .m3u's is this one, whose file it is). A page that followed a song
     // onto another server (the now-playing card's album or artist, the
@@ -2808,12 +2809,17 @@ async function onBackButton() {
     // server instead, the path is a 404, and the page that failure puts
     // back (browseKeepBack) holds Back where it is.
     const server = backState.peer || null;
-    if ((server ? server.id : null) !== (peerContext ? peerContext.id : null)) {
+    const moved = (server ? server.id : null) !== (peerContext ? peerContext.id : null);
+    if (moved) {
       peerContext = server;
       browseGeneration++;
       applyServerContext();
-      setBrowserRootPanel('panel.fileExplorer');
     }
+    // A page opened over the folder drew the column as its own (an
+    // artist's titled it Albums, and senddir titles nothing): the
+    // explorer's chrome again, its title the folder's server's. Back from
+    // a folder keeps the chrome it is in.
+    if (moved || fromPage) { setBrowserRootPanel('panel.fileExplorer'); }
     if (backState.m3u === true) {
       // An .m3u's songs under it: the playlist read again, its entry put
       // back as it was (a folder listing of the file is a 404).

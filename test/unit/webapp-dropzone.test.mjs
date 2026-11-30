@@ -43,7 +43,10 @@
  *     stayed on the page); from a page that followed a song home, over a
  *     connected server's folder, the app moves onto that server again;
  *     within one server it never moves, however the folder was opened
- *     (the explorer's root, the library '~' opened, a row).
+ *     (the explorer's root, the library '~' opened, a row);
+ *   - from an artist's page (titled Albums), the column's title is the
+ *     explorer's again on the folder or the .m3u under it, after the
+ *     connected server's name on that server's folder.
  *
  * m.js's own Dropzone block runs over a stub Dropzone that keeps its
  * handlers, as webapp-transfer-toasts.test.mjs runs its 'error' handler.
@@ -122,8 +125,10 @@ const onPeer = (peer) => (peer ? { 'data-peer': String(peer.id) } : {});
 const nowPlayingAlbum = (peer) => elWith({ 'data-album': 'Free Instrumentals Vol.1', 'data-year': '2014', ...onPeer(peer) });
 const nowPlayingArtist = (peer) => elWith({ 'data-artist': 'ALM', ...onPeer(peer) });
 const m3uRow = () => elWith({ 'data-directory': 'mix.m3u' });
-// the column's title over the explorer (setBrowserRootPanel)
-const explorerTitle = (peer) => `${peer ? `${peer.name} &middot; ` : ''}<span data-i18n="panel.fileExplorer">${tEn('panel.fileExplorer')}</span>`;
+// the column's title over a panel (setBrowserRootPanel): the explorer, or
+// an artist's albums
+const columnTitle = (key, peer) => `${peer ? `${peer.name} &middot; ` : ''}<span data-i18n="${key}">${tEn(key)}</span>`;
+const explorerTitle = (peer) => columnTitle('panel.fileExplorer', peer);
 
 // The bar's ways into the folder, hidden until a folder shows them
 // (index.html), and every element the column's code below reaches.
@@ -588,6 +593,32 @@ describe('Back from a page opened over the folder', () => {
     await openAlbum(c);
     await c.S.onBackButton();
     assert.deepEqual([c.S.peer(), c.moves, c.listed(), c.drawn.at(-1)], [SAM, ['this server', 'Sam'], ['folder', '/'], 'Sam'], 'the root\'s entry is Sam\'s too');
+  });
+
+  test('from an artist\'s page, titled Albums: the column\'s title the explorer\'s again on the folder or the .m3u under it', async () => {
+    const pages = [
+      // [page, the column, open, Backs to the folder]
+      ['this server\'s artist (the now-playing card)', {}, (c) => openArtist(c), 1],
+      ['an artist from the album\'s page (its window\'s View artist), Back twice', {}, async (c) => { await openAlbum(c); await openArtist(c); }, 2],
+      ['Sam\'s artist over Sam\'s folder', { dirs: ['music', 'Rock'], peer: SAM }, (c) => openArtist(c, SAM), 1],
+    ];
+    for (const [page, column, open, backs] of pages) {
+      const c = makeColumn(column);
+      await c.S.senddir();
+      await open(c);
+      assert.equal(c.title(), columnTitle('panel.albums', column.peer), `${page}: the artist's page`);
+      for (let i = 0; i < backs; i++) { await c.S.onBackButton(); }
+      assert.deepEqual([c.title(), c.S.state().pop(), c.moves], [explorerTitle(column.peer), 'fileExplorer', []],
+        `${page}: back on the folder, the explorer's title (the server's name before it, a connected server's)`);
+    }
+    // an .m3u's songs under this server's artist
+    const c = makeColumn();
+    await c.S.senddir();
+    await c.S.onFilePlaylistClick(m3uRow());
+    await openArtist(c);
+    await c.S.onBackButton();
+    assert.deepEqual([c.title(), c.S.state().pop(), c.shown()], [explorerTitle(null), 'fileExplorer .m3u', []],
+      'back on the .m3u\'s songs, the explorer\'s title; no Upload or Create Folder');
   });
 
   test('as before: Back from a folder or from an .m3u lists the folder holding it', async () => {
