@@ -1,0 +1,464 @@
+# Multiroom (synced playback on Sendspin): build plan
+
+Written 2026-12-01. The Phase 0 spike has been run (section 11) and Phase 1's first PR is built (section 7); nothing else is. Choices marked **default** are proposals, not decisions; section 9 lists the ones worth a second look.
+
+## 1. Summary
+
+- **What ships:** the server owns a play queue and sends the same audio, time-stamped, to any number of speakers, which play it in sync. A speaker is a browser tab, the server's own sound card, or (later) a third-party device. The wire protocol is [Sendspin](https://github.com/Sendspin/spec).
+- **What it replaces:** Jukebox mode and Server Audio. Both are remote-control layers over a single player; neither can sync two devices. Their code goes: five source files (about 1,900 lines) and eight test files (1,760 lines), plus edits elsewhere. Six things they depend on stay (section 2.4).
+- **Shape:**
+  - A JavaScript playback engine in its own child process, started on first use.
+  - Browsers reach it through the main port. The main server checks the mStream login, then relays messages without reading them.
+  - The server's sound card is driven by `mstream-player` in a new `speaker` mode. It plays what the server sends and holds no queue.
+  - Decoding and encoding stay in ffmpeg child processes.
+- **Why Sendspin even before any third-party device:** the hard part of synced audio is on the client (clock filter, drift correction, scheduling in the browser). `sendspin-js` and `sendspin-rs` already do it. We write the server.
+- **Order of work:**
+
+| Phase | What | Estimate |
+|---|---|---|
+| 0 | Spike: prove browser sync against a minimal server | about 1 week |
+| 1 | Engine and protocol core, no UI | 4–6 weeks |
+| 2 | Web UI, guest remote, server speaker, then remove the old features | 4–6 weeks |
+| 3 | Third-party Sendspin devices (LAN port, mDNS, pairing) | 5–8 weeks |
+| 4 | Rest of the spec and playback extras | 3–5 weeks |
+
+  Phases 0–2 are the replacement (9–13 weeks). Phases 3–4 make mStream a full Sendspin server. The estimates are mine, in weeks of focused work, give or take half.
+
+## 2. What exists today
+
+### 2.1 Jukebox
+
+- A browser tab opens a WebSocket to the server (`src/api/remote.js:56`) and gets an 8-character code plus a restricted token (`jukebox: true`).
+- Another device opens `/remote/<code>` (`remote.js:224`). It browses the library with the restricted token and posts commands to `/api/v1/jukebox/push-to-client` (`remote.js:123`). The server forwards each command over the WebSocket and the tab runs it on its own player (`webapp/assets/js/mstream.jukebox.js:83-193`).
+- To show the queue, the remote asks the tab to post its queue to the server, waits 800 ms, then fetches it (`webapp/remote/index.html`).
+- Audio plays in that one tab. The queue lives in the tab and dies with it.
+
+### 2.2 Server audio
+
+- With `autoBootServerAudio` on, the server spawns `mstream-player --port 3333` and proxies 17 routes under `/api/v1/server-playback/*` to its loopback HTTP API (`src/api/server-playback.js:251-269`). The queue lives in the Rust process.
+- While the desktop player window is open, the server uses it as the engine instead (`src/state/server-audio.js:280-307`, the `desktop-player.json` claim).
+- `/server-remote` serves `index.html` with `mstream.player.js` swapped for `mstream.server-audio.js` (`server-playback.js:181-201`). That file implements the web player's `MSTREAMPLAYER` interface over the API and polls `/status` twice a second.
+- Access is per user: `users.allow_server_audio`, admins always.
+- Gaps today: no Opus files, no Auto DJ, no ReplayGain, insert-at-position is a TODO, and the client lacks eight members of the interface (among them `hotkeys`, which `webapp/alpha/m.js:1032` calls unguarded).
+
+### 2.3 Who calls these APIs
+
+Only mStream's own web pages. The phone app (`mstream_music`) calls neither; it only mentions jukebox sessions in comments. The terminal player hosts the control API but never calls mStream's.
+
+### 2.4 Is "rip it all out" right?
+
+Yes for the feature code. These stay, because something else needs them:
+
+| Stays | Why |
+|---|---|
+| `mstream-player` binary delivery (`src/util/mstream-player-bootstrap.js`, `bin/mstream-player/manifest.json`, staging in `scripts/build-bun.mjs`) | The same binary is the setup wizard, the Quick Connect page and the desktop player. It also gets the new speaker mode. |
+| The restricted guest token (`buildJukeboxUser`, `src/api/auth.js:187-206`) and `refuseJukebox` on eight route prefixes | A guest with a code still needs a token that can browse but not write. Renamed and tied to a group. |
+| The `/remote/<code>` page (`webapp/remote/`) | Same UI, pointed at the new API. |
+| The page-swap trick (`rewriteIndexForServerAudio`) and the idea of its test, which pins it against the real `index.html` | Rewritten for group mode. |
+| `ws`, `qr.js`, the upgrade forwarding in `src/util/bridge-listener.js` | `ws` carries `/sendspin`; Quick Connect uses `qr.js`. |
+| The per-user permission | Renamed. |
+
+### 2.5 Old to new
+
+| Today | After |
+|---|---|
+| Jukebox: one tab plays, other devices send it commands | A group: the server owns the queue; browsers play it in sync or only control it |
+| Jukebox code and `/remote/<code>` | Group invite code and the same page |
+| `/server-remote` and `/api/v1/server-playback/*` | Group mode page and `/api/v1/multiroom/*`; the server's sound card is one speaker in a group |
+| `mstream-player --port N`, holding the queue | `mstream-player speaker`, holding no queue |
+| Desktop player adopted as the engine | Dropped. The desktop player is an ordinary client. |
+| `autoBootServerAudio`, `rustPlayerPort` | `multiroom.serverSpeaker`; no port setting |
+| `allow_server_audio` | Same column, renamed |
+
+## 3. Decisions
+
+Each is a default this plan builds on.
+
+1. **Protocol.** Sendspin, pinned to one spec commit and to `@sendspin/sendspin-js` 6.1.0. The vendored web client and the server ship in the same mStream release, so our own clients never drift from the server.
+2. **Language and process.** JavaScript, in a child process started with `launchWorker` (`src/util/worker-process.js:19`) under a new role `multiroom`. The main thread runs every database query synchronously; a separate process keeps the engine's timers and time stamps out of that.
+3. **Names.** "Rooms" already means the terminal player's admin panels, so: feature "Multiroom", outputs "speakers", a set of speakers sharing one queue a "group" (Sendspin's own word). API under `/api/v1/multiroom/`.
+4. **Browser path.** Browser → main port → relay → engine. The relay passes whole WebSocket messages, which works on Node and on both Bun versions tested. A raw byte pipe is cheaper for the main thread and works on Node and Bun 1.4.4, but not on Bun 1.3.14 (appendix A); it can replace the relay later if the cost ever matters.
+5. **Trust for our own clients.** Sendspin encrypts every connection, and lets a server play to an unpaired client once the server's operator has approved it and the client allows it (`sendspin-js` does by default). For our clients the mStream login is that approval: the relay only carries connections whose token the main server verified. So phases 1–2 need none of Sendspin's pairing, and open no new port.
+6. **Audio.** One ffmpeg decodes the current track to PCM. PCM goes to speakers as is, or through one ffmpeg encoder per format in use. FLAC frames are cut out of ffmpeg's output in JavaScript (verified lossless, appendix A). No new encoder dependency.
+7. **One sample rate per group in v1:** 44.1 kHz, 16-bit, stereo, since most libraries are CD rips; other rates are resampled at decode. Native-rate and 24-bit streams are phase 4.
+8. **Server speaker.** `mstream-player speaker`, built on the `sendspin` Rust crate. See risk 2.
+9. **Permissions.** Any account may create a group and add its own browsers. Adding a speaker that is not yours (the server's sound card, later a paired device) needs the renamed flag; admins always pass. Guests control one group and cannot be speakers.
+10. **Clean break.** `/api/v1/jukebox/*` and `/api/v1/server-playback/*` are removed in the release where multiroom becomes the default, with no aliases.
+11. **State reaches the UI by long-poll.** `GET /api/v1/multiroom/state?since=<rev>` answers when the revision changes or after 25 s. It replaces the 500 ms poll, needs no second WebSocket, and works through every proxy and tunnel that plain HTTP does.
+12. **Play counts** go to the user who queued the track; a guest's go to the group's owner.
+
+## 4. Architecture
+
+### 4.1 Processes
+
+```
+ browser tab ── ws/wss ──▶ main server (Express, the normal port)
+  sendspin-js               │ verifies the mStream token on the upgrade
+                            │ relays whole messages, never reads them
+                            ▼ loopback WebSocket
+                    playback process   (child, role "multiroom")
+                      protocol, groups, queue, scheduler
+                      ├─ ffmpeg: track → PCM          one per playing group
+                      └─ ffmpeg: PCM → FLAC           one per format in use
+                            ▲ loopback WebSocket
+ mstream-player speaker ────┘   (child of the main server; the sound card)
+
+ main server ◀── JSON lines on stdin/stdout ──▶ playback process
+```
+
+- The child starts on the first `/sendspin` connection or API call, and at boot when the server speaker is on. It exits when its stdin closes, so it cannot outlive the server (as the p2p sidecar does, `src/state/discovery-p2p.js:15`).
+- A soft reboot stops it. Groups come back paused with their queues; browsers reconnect by themselves.
+- If it crashes, the main server restarts it with backoff and logs why.
+
+### 4.2 Modules
+
+| File | Job |
+|---|---|
+| `src/state/multiroom.js` | Main side: start, stop, restart, the request/reply client, event fan-out |
+| `src/state/multiroom-speaker.js` | Main side: spawn and watch `mstream-player speaker` (takes over the binary lookup from `server-audio.js:200-222`) |
+| `src/api/multiroom.js` | Routes, permission checks, library path → file path, the `/sendspin` relay, long-poll |
+| `src/multiroom/process.mjs` | Child entry: payload, crash and signal handling, then hands over to the engine |
+| `src/multiroom/engine.js` | The engine's top level: commands, state, clean shutdown |
+| `src/multiroom/ipc.js` | The main ↔ engine line protocol: framing, requests, replies |
+| `src/util/loop-lag.js` | The blocked-thread monitor both processes run |
+| `src/multiroom/noise.js` | The Noise KKpsk2 handshake and both cipher suites |
+| `src/multiroom/wire.js` | Message encode/decode, fragmentation, the audio chunk header |
+| `src/multiroom/connection.js` | One client: handshake, hello, activation, time sync, role dispatch |
+| `src/multiroom/group.js` | Members, queue, repeat, shuffle, the group volume rule |
+| `src/multiroom/scheduler.js` | The timeline: what to send to whom, and when |
+| `src/multiroom/pipeline/` | `decoder.js`, `encoders.js`, `flac-split.js` |
+| `src/multiroom/roles/` | `controller.js`, `metadata.js`; later `artwork.js` and the rest |
+| `src/multiroom/store.js` | Saved state and the server's identity key |
+
+Crypto: X25519, SHA-256 and AES-GCM from `node:crypto`. ChaCha20-Poly1305 from `node:crypto` under Node and from `@noble/ciphers` under Bun, which has no native one. `sendspin-js` (Apache-2.0) has a handshake class for both sides that can be ported.
+
+### 4.3 Main ↔ child messages
+
+- **Requests** (main → child, each answered): create or delete a group, set its speakers, queue add / remove / move / play / clear, play, pause, stop, next, previous, seek, repeat, shuffle, group volume, speaker volume / mute / rename / forget, get state.
+- **Events** (child → main): `ready` (its loopback port), `state` (revision + snapshot, debounced), `track-started` and `track-finished` (for play counts and scrobbling), `log`.
+- **The child never opens the database.** The main server resolves each queue item before sending it: file path, library path, title, artist, album, duration, art file, who queued it. Clients only ever see library paths.
+
+### 4.4 A connection, start to finish
+
+1. The upgrade arrives on `/sendspin?token=…&group=…`. The main server turns the token into a user and refuses guest, federation and shared-playlist tokens. It opens the loopback leg with a per-boot secret and the user's name in headers, and drops any `x-mstream-*` header the client sent.
+2. The client sends `client/init` (its public key and cipher choice). The child answers `server/init` and the first handshake message. The client answers the second. Everything after is encrypted.
+3. `server/hello`, `client/hello` (roles, formats, buffer size), `server/activate`, `group/update`.
+4. The client measures the clock offset in bursts of `client/time`, then sends `client/state`.
+5. When the group plays: `stream/start` (format, FLAC header), then audio chunks, each `[4][time to play, µs][lead, µs][audio]`.
+6. Pause ends the stream. Seek and skip clear it. A track change sends nothing: the stream continues, so playback is gapless.
+
+### 4.5 Rules the scheduler must follow
+
+From the spec's player role:
+
+- A chunk is 15–150 ms. FLAC: one 4096-sample frame, 93 ms. PCM: 50 ms (the server's cost is per message, so not 20 ms).
+- After a start or a clear, the first chunk is stamped at least `min_buffer_ms + output_delay_ms` ahead; a group uses the largest value among its speakers.
+- Never send more than a speaker's `buffer_capacity` holds, counting every chunk whose play time has not passed.
+- A speaker that joins late gets only chunks stamped in the future. So the engine keeps the next 30 s of PCM and encoded frames in memory per group (under 10 MB).
+- Time stamps come from sample counts on the group's timeline, not from when data arrived.
+- `client/time` is stamped first thing in the message handler and answered before other work.
+- Filling a buffer is sliced: at most about 2 ms of work per tick. Unsliced, 30 s to 10 speakers blocked the thread for 133 ms.
+- Group volume moves every speaker by the same amount, spreading what a clamped speaker could not take.
+- Scheduled metadata (a `server/state` stamped in the future) goes out one update at a time: a client holds one pending update and a second replaces it. Send the next only after the previous one's time has passed. (Found in Phase 0.)
+
+### 4.6 Groups and saved state
+
+- Every connected client is in exactly one group. One that nobody grouped sits alone in a stopped group.
+- A group has a name, members, a queue of items with stable ids, a position, repeat, shuffle, and a state. On the wire there are only "playing" and "stopped"; a paused group reports stopped.
+- Each user gets a default group on first use.
+- Saved by the child to `<dbDirectory>/multiroom/state.json` through `src/util/atomic-json.js`: groups, queues, positions, known speakers. The server's Sendspin identity key sits beside it, owner-readable only. Losing that key makes the server look new to every client, which matters once devices are paired (phase 3).
+
+### 4.7 HTTP API (working shape)
+
+All under `/api/v1/multiroom`, behind the auth wall unless noted.
+
+| Route | Does |
+|---|---|
+| `GET /state?since=<rev>` | Groups and speakers; long-poll |
+| `POST /groups`, `DELETE /groups/:gid` | Create, delete |
+| `POST /groups/:gid/speakers` | `{add, remove}` |
+| `POST /groups/:gid/play`, `pause`, `stop`, `next`, `previous` | Transport |
+| `POST /groups/:gid/seek` | `{positionMs}` |
+| `POST /groups/:gid/repeat`, `shuffle`, `volume` | Modes; group volume 0–100 |
+| `POST /groups/:gid/queue/add` | `{files, at?, play?}` |
+| `POST /groups/:gid/queue/remove`, `move`, `play`, `clear` | By item id, not index |
+| `POST /speakers/:sid/volume`, `mute`, `rename`, `forget` | One speaker |
+| `POST /groups/:gid/invite` | A guest code |
+| `POST /guest/redeem` (before the auth wall) | Code → guest token |
+
+Queue items carry ids because several remotes edit one queue; index-based calls race.
+
+### 4.8 Limits and hardening
+
+- Size caps from the spec: `client/hello` at most 16,384 bytes and 10 levels deep; a small cap on the cleartext handshake messages; a cap on reassembled fragments; 30 s handshake timeouts. A protocol error closes the connection.
+- Images are never decoded in the server process (the rule in `src/util/image-thumbs.js`). Artwork is scaled by ffmpeg.
+- The child's loopback listener accepts only the relay's secret or the speaker's token.
+- Caps on connections per user and on groups playing at once.
+- A blocked-thread monitor in both processes: a timer that measures its own lateness and logs past a threshold. `monitorEventLoopDelay` is no use on Windows; in the earlier benchmarks it read back the 15.6 ms timer tick.
+
+## 5. Clients
+
+### 5.1 Web
+
+- `webapp/assets/js/mstream.group-player.js` implements `MSTREAMPLAYER` over the API, replacing `mstream.server-audio.js`. A unit test compares its public member names with `mstream.player.js` so the two cannot drift apart again.
+- `/group/<gid>` serves `index.html` with that script swapped in, the way `/server-remote` does today. Every existing "play" and "add to queue" button then targets the group.
+- A Speakers panel replaces the Jukebox sidebar item: groups, speakers with volume sliders, "Play on this device", the invite code and QR.
+- "Play on this device" starts a `SendspinPlayer` from `sendspin-js` on `/sendspin`, with the AES-GCM suite (native on the server under Bun). The click handler must call `unlock()` first or the browser will not start audio.
+- `sendspin-js` is an ES module with four dependencies and the webapp has no build step. A script bundles the pinned version into `webapp/assets/js/lib/sendspin.js`, committed with its licence notice; a test checks the file matches the pin.
+- Not in v1, as in server-audio mode today: Auto DJ, ReplayGain, playback rate, visualizer, live playlist. New in v1: Opus files play, insert-at-position works, the queue survives a restart.
+
+### 5.2 Guest remote
+
+- The group's owner creates an invite; the code and QR open `/remote/<code>`.
+- The page redeems the code for a guest token: the owner's libraries, no writes, never admin, valid while the invite lives. This is today's jukebox token under a new name, with `refuseJukebox` renamed on the same eight route prefixes.
+- A guest can browse, add, play, pause, skip, jump, remove and set volume, as now. The 800 ms round trips go; the state is on the server.
+
+### 5.3 Server speaker (player repo)
+
+- New subcommand `mstream-player speaker --url ws://127.0.0.1:<port>/sendspin --name <name>`, token in the environment. Player role only, PCM, its identity key under the data home.
+- The main server spawns it when `multiroom.serverSpeaker` is on, restarts it with backoff, and kills it on exit.
+- Needs a player release, then the pin PR from `update-mstream-player-manifest.yml`.
+- Unavailable where the player cannot run: musl and Docker images, and headless Linux without ALSA. The admin card says which.
+- The launcher stops passing `--serve-port`. The desktop player's lock and `desktop-player.json` stay; the launcher uses them to focus the window.
+
+### 5.4 Admin
+
+One card: multiroom on/off, server speaker on/off with its status, the list of known speakers (rename, forget), and the per-user permission as a translated label (today's is hard-coded English).
+
+### 5.5 Later
+
+- Phone app: remote control first (plain HTTP, cheap). Being a speaker needs native Sendspin libraries on Android and iOS; there is no Dart one.
+- Desktop player as a speaker.
+
+## 6. Removal inventory
+
+### 6.1 Delete
+
+| File | Lines |
+|---|---|
+| `src/api/remote.js` | 243 |
+| `src/api/server-playback.js` | 302 |
+| `src/state/server-audio.js` | 663 |
+| `webapp/assets/js/mstream.jukebox.js` | 218 |
+| `webapp/assets/js/mstream.server-audio.js` | 492 |
+| `test/integration/jukebox-ws-handshake.test.mjs`, `server-audio-admin.test.mjs`, `server-playback-routes.test.mjs` | 336 |
+| `test/unit/server-playback-routes.test.mjs`, `server-playback-vpath.test.mjs`, `server-remote-rewrite.test.mjs`, `server-audio-client.test.mjs`, `server-audio-lifecycle.test.mjs` | 1,424 |
+
+### 6.2 Edit
+
+- **Server:** `src/server.js` (two imports, five call sites); `src/api/auth.js:92-95` and `:187-206` (jukebox → guest); `refuseJukebox` in `src/api/discovery-plugin-jobs.js` and its eight callers; three admin endpoints and the user fields in `src/api/admin.js`; two helpers in `src/util/admin.js`.
+- **Web:** `webapp/index.html:73` and the sidebar item at `:651-654`; the jukebox panel in `webapp/alpha/m.js:9421-9475` and the `serverAudioMode` check at `:896`; `webapp/remote/`; the server-audio card, port modal and user checkbox in `webapp/admin/index.js`.
+- **Locales:** about 17 keys in each of the 12 files. They must change together; a test pins every locale to `en.json`.
+- **Docs:** in `docs/openapi.yaml` the Server Playback and Jukebox blocks (≈ lines 7586–7993), three admin endpoints (≈ 9204–9279), and "jukebox session" wording on about 16 other routes; `docs/install.md:216-224`; the Jukebox bullet in `README.md:107` and nine translations.
+- **Launcher:** the `--serve-port` plumbing in `rust-launcher/src/paths.rs:408-450`, `platform.rs:1435` and `tray_app.rs`, with their tests; `test/smoke/player-open-smoke.sh:254`, `:332`, `:363` expect the flag.
+- **CI:** `.github/workflows/build-bun.yml:945` starts the staged player with `--port 3391`. Replace with a check of the speaker mode.
+- **Tests that mint a jukebox token over the WebSocket:** `api-server-info`, `discovery-owned`, `discovery-peer-recs`, `discovery-plugin-jobs`, `discovery-taste`, `ytdl-jobs`. They mint a guest token from an invite instead. Also `framework-rejections.test.mjs:88`, `test/db/render-metadata-by-ids.test.mjs:78`, `test/helpers/server.mjs`, `test/smoke/api-error-codes-smoke.mjs:254`.
+
+### 6.3 Migrations
+
+- **Config.** The loader validates with unknown keys allowed and already strips retired settings (`src/state/config.js`, the block near line 1018). Add: `autoBootServerAudio: true` becomes `multiroom.serverSpeaker: true`; both old keys are removed with one log line.
+- **Database, V81.** `ALTER TABLE users RENAME COLUMN allow_server_audio TO allow_shared_speakers`. Values carry over. The column is named in `src/db/manager.js:535-539`, `src/api/auth.js:164` and `:203`, `src/api/federation-auth.js:195`, `src/util/admin.js` (`addUser`, `editUserAccess`) and the admin user routes.
+- **Changelog.** A "Removed" entry for both features and both API families, and an upgrade note.
+
+## 7. Phases
+
+### Phase 0: spike (about 1 week)
+
+Throwaway branch, engine inside the main process, one track, PCM only. It answers:
+
+1. Does `sendspin-js` 6.1.0 finish the handshake against our server and play?
+2. How closely do two browsers and a phone stay together, by ear and by recording both with one microphone? Does a phone keep playing with its screen locked (iOS Safari, Android Chrome)?
+3. Does the `sendspin` crate's example player stay in sync with the browsers, on Windows and Linux?
+4. Does the relay work over Quick Connect, through `bridge-listener.js`?
+5. Do the relay and the JavaScript ChaCha fallback behave on Bun 1.4.4 as on 1.3.14? (Needs the 1.4.4 download, about 115 MB.)
+
+Out: written results and a go or no-go. A bad answer to 2 or 3 changes the plan before any real code exists.
+
+### Phase 1: engine and protocol core (4–6 weeks)
+
+Lands dark: `multiroom.enabled` off, no UI.
+
+| PR | Contents |
+|---|---|
+| 1 | Worker role, lifecycle, main ↔ child messages, saved state, blocked-thread monitor |
+| 2 | Noise handshake (both suites), message codec, fragmentation, with published test vectors |
+| 3 | Connection state machine, time sync, the `/sendspin` relay |
+| 4 | Decoder, PCM chunks, FLAC encoder and frame splitter |
+| 5 | Groups, queue, scheduler: start, pause, seek, skip, gapless track change, late join, buffer accounting |
+| 6 | HTTP API, long-poll, permissions, OpenAPI, play-count events |
+
+**PR 1 is built** (2026-12-01, branch `claude/multiroom-playback-worker`). What it settled beyond the table:
+
+- The engine is the worker role `multiroom`, off unless `multiroom.enabled` is set, and even then started by the first request, not at boot. It leaves when its input pipe closes, so it cannot outlive the server; a test kills the owning process the hard way and watches the engine go.
+- Restart rule: an engine that was running and died comes back on a ladder (1, 2, 5, 15, 30 s; reset after a minute of uptime). A first start that fails is just the caller's 503, and the next request tries again. That keeps a broken install from retrying forever.
+- The main thread's stall monitor runs only while multiroom is on, so nothing changes for anyone else. Each report says how much CPU the process used during the gap, which separates a busy thread from a slow disk or a laptop that slept.
+- No route reaches the engine yet. Its commands are `ping`, `status`, `state.get` and `shutdown`; the state document is defined (`version`, `groups`, `speakers`) and nothing fills it until PR 5.
+
+Done when, driven by curl and a test page:
+- three browsers play an album in sync;
+- pause, seek and skip take under a second;
+- killing the child brings the group back paused with its queue;
+- with the main thread blocked 1 s in every 4, nothing is audible;
+- every test passes on the Node and Bun legs.
+
+### Phase 2: replace Jukebox and Server Audio (4–6 weeks)
+
+| PR | Contents |
+|---|---|
+| 7 | Group mode page, Speakers panel, vendored `sendspin-js` |
+| 8 | Guest invites, the remote page, the guest token rename |
+| 9 | Player repo: `speaker` subcommand, release, pin bump. Server: spawner and admin card |
+| 10 | Controller and metadata roles |
+| 11 | Removal: Jukebox |
+| 12 | Removal: Server Audio, launcher flag, CI step, config and database migration, docs, locales |
+
+PRs 11 and 12 merge only after this checklist passes on Windows, Linux and the big server:
+
+| Was possible | Now |
+|---|---|
+| Control a browser's playback from a phone with a code | Guest remote on a group that browser plays |
+| Guest adds, plays, pauses, skips, jumps, removes, sets volume | Same |
+| Play through the server's sound card from any device | Server speaker in a group |
+| Per-user permission for that | Renamed flag |
+| Desktop player takes over as the engine | Gone, and stated in the changelog |
+
+### Phase 3: third-party Sendspin devices (5–8 weeks)
+
+Start when the spec is final. It was tagged 1.0.0-rc1 in September, then took about 25 normative changes between late October and late November.
+
+- A plain `ws://` LAN listener in the child (default port 8927), advertised over mDNS as `_sendspin-server._tcp`; browsing `_sendspin._tcp` and dialling out to devices that advertise themselves. `src/discovery/mdns.js` already has the packet helpers.
+- An approval screen for unpaired devices, and the three pairing methods (token, fixed code, one-time code), pairing records and the key switch that follows pairing.
+- The artwork role; every required format (44.1 and 48 kHz, 16 and 24-bit, mono and stereo) with per-format resampling; group switching; devices that go busy.
+- The Sendspin conformance suite.
+- Docker needs host networking or a published port plus mDNS, as DLNA does.
+
+### Phase 4: rest of the spec, playback extras (3–5 weeks, by demand)
+
+- Opus streams for remote and mobile data; native-rate and 24-bit streams; ReplayGain at decode; crossfade; Auto DJ run by the server.
+- Source (line-in), visualizer and colour roles. The spec requires a server to implement all seven roles, so full compliance needs these.
+- Phone app remote; desktop player as a speaker; switching output inside the web app without a reload.
+
+## 8. Testing
+
+- **Unit:** Noise against published KKpsk2 vectors for both suites; message codec and fragmentation; the FLAC splitter (round trip back to PCM); the group volume rule; the scheduler on a fake clock; buffer accounting.
+- **Integration, Node and Bun legs:** boot the server, create a group through the API, connect a test client built from the same `noise.js` and `wire.js` in the client role. Check the handshake, time replies, chunk time stamps across pause, seek, skip, track change and late join, and recovery after the child is killed.
+- **Interop:** the real `sendspin-js` in headless Chrome as a gated smoke, not on every run.
+- **By hand, each phase:** two browsers and a phone; the server speaker with a browser; the main thread blocked on purpose.
+- **Review:** this is a new network-facing parser plus hand-written crypto plumbing. PRs 2, 3 and 8 warrant an adversarial review pass; the UI PRs do not.
+
+## 9. Open questions
+
+Each has the default the plan builds on.
+
+1. **Names.** "Multiroom", "speakers", "groups", `/api/v1/multiroom/`, `allow_shared_speakers`. All working names.
+2. **Removal timing.** Default: remove the old features in the release where multiroom turns on by default. Alternative: one release with both.
+3. **Old API.** Default: clean break. Alternative: keep `/api/v1/server-playback/*` for one release as aliases onto the caller's default group, for anyone scripting against it.
+4. **Sample rate.** Default: 44.1 kHz per group, resample the rest.
+5. **Who may do what.** Decision 9 is a guess at what a household wants.
+6. **Phase 3 timing.** Default: wait for the final spec.
+7. **The player's `serve` mode.** mStream stops using it. Whether the player repo keeps it as a standalone feature is a separate call.
+
+## 10. Risks
+
+1. **The spec is still moving.** In phases 0–2 we ship both ends, so a spec change is a choice of when to update, not a break. Phase 3 is where it bites, hence the wait.
+2. **The Rust crate behind the server speaker is unfinished.** Its README says work in progress; encryption reached its main branch on 2026-11-30 and no published version has it. Phase 0 ran it on Windows: it handshakes, plays without underruns and corrects itself well under 1 ms by its own log, but one of its messages still has pre-release field names (section 11, point 8). Not yet done: listening to it next to a browser, and Linux (ALSA). If it disappoints there, the fallback is writing the timed output on the player's own audio engine, which is more work (that engine is paced by the sound device, not by time stamps).
+3. **Browser sync and phone background playback are unverified.** Phase 0, questions 2.
+4. **The scheduler is the hard part.** Queue edits after audio has been sent, speakers joining mid-track, and per-speaker formats all meet there. The Python reference server's stream module alone is 158 KB.
+5. **A blocked main thread.** Browser audio crosses the main thread in the relay. Measured: sync holds with the thread blocked 1 s in every 4, and breaks only when it is blocked almost continuously; audio is buffered many seconds ahead. mStream has had blocks of 20 s and more, since fixed. The monitor makes the next one visible.
+6. **Bun differences.** No native ChaCha20-Poly1305 (still missing in the pinned 1.4.4; the pure-JavaScript fallback costs about 200 µs per 9.6 kB chunk against 25 µs for native AES-GCM, so our own clients ask for AES-GCM); no raw upgrade pipe before 1.4.4; and a 1.5 ms pause on the first allocation after an idle on Windows (reuse buffers). Phase 0 ran the handshake, the relay and the fallback on 1.3.14 and 1.4.4.
+7. **Small servers.** Nothing here is measured on a Raspberry Pi. The JavaScript cost is per message and small, and ffmpeg does the heavy work, but it needs a real run.
+8. **Two repos.** The server speaker needs a player release before the server PR can merge.
+9. **A documented API disappears.** Anyone scripting against `/api/v1/server-playback/*` breaks at the removal release.
+
+## 11. Phase 0 results (2026-12-01)
+
+The spike is throwaway code and is not on this branch: it is commit `a2b84a0c` on the branch `claude/snapcast-mstream-integration-a47a18`, under `spike/multiroom/` (about 2,500 lines; its README has the run steps). It is a real, if minimal, Sendspin server: handshake, clock replies, one group, PCM and FLAC, pause / seek, group volume, metadata.
+
+**Verdict so far: go on the protocol and on the architecture.** The two answers that need ears are still open.
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Does `sendspin-js` 6.1.0 finish the handshake against our server and play? | **Yes.** Both cipher suites; headless in Node and in real Chromium tabs; server on Node 24, Bun 1.3.14 and Bun 1.4.4. |
+| 2 | How closely do browsers and a phone stay together? Does a locked phone keep playing? | **Open: needs listening.** What scripts could measure is below. |
+| 3 | Does the Rust crate's example player work against our server? | **Yes, with one catch.** It completes the encrypted handshake, obeys a volume command and plays steadily (below). But it still sends `client/state` in a shape the spec has since changed, so a strict server would send it no audio. How it sounds next to a browser is open. |
+| 4 | Does the relay work over Quick Connect? | **The mechanism does.** A WebSocket whose upgrade arrived on a second listener and was forwarded to the main one is accepted on Node and both Bun versions. A real Quick Connect tunnel was not run. |
+| 5 | Do the relay and the JavaScript ChaCha fallback behave on Bun 1.4.4? | **Yes**, as on 1.3.14. And the raw byte pipe, which fails on 1.3.14, works on 1.4.4. |
+
+### What the scripts checked
+
+All with the real `sendspin-js` client code, not a stand-in:
+
+- Our handshake against `sendspin-js`'s own implementation, each side in each role, both suites; a wrong key and a changed init message are both rejected.
+- Two clients, one per suite: clocks sync, audio arrives gap-free in 50 ms chunks, a client that joins late gets only future-stamped audio, and both receive identical audio for identical time stamps.
+- Pause, resume, seek, the looping track, metadata position, and the spec's group volume rule (40 and 80, asked for 90, gives 80 and 100).
+- The server keeps each client 29.9 s ahead, inside the 5.76 MB buffer it advertises.
+- Browser tabs reconnect by themselves after a server restart and resume in time.
+- FLAC the way decision 6 proposes: ffmpeg encodes, `lib/flac.mjs` cuts the frames. A browser tab played the FLAC stream in the same group as a PCM tab, and Chromium decoded single frames from the start, middle and end of the stream (header plus one frame, as the client does it) to exactly 4,800 samples matching the source to within one 16-bit step. Firefox is untested; Safari has no FLAC.
+
+### What the scripts measured
+
+| Measurement | Result |
+|---|---|
+| Two clients' estimates of the server clock | within 0.04–0.07 ms of each other (headless); 0.06 ms between two browser tabs |
+| Server reply to a clock ping | under 0.3 ms on Node, under 2.2 ms on Bun |
+| Clock of a relayed client against a direct one, relay idle | worst 0.22 ms across Node and both Bun versions |
+| Same, relay thread blocked 1 s in every 4 | worst 0.15 ms; audio still arrives 28.9 s before it is due |
+| Same, relay thread blocked 3 s in every 5 | worst 0.11 ms; audio still 26.8 s early; two clock pings timed out and were skipped |
+| Browser tab in front, server thread blocked 1 s in every 4, 60 s | played throughout, no hard resync |
+| Building and encrypting one 9.6 kB chunk | Node: 60–70 µs with either suite. Bun: 24–28 µs with AES-GCM (native), 200–230 µs with ChaCha (JavaScript) |
+| The SDK's own estimate of its playback error, quiet machine, 100 s | Front tab: 87% of samples within 2 ms (10th to 90th percentile −1.2 to +2.8 ms), no hard resync. Background tab, timers throttled: 61% within 2 ms (−5.3 to +4.4 ms), no hard resync. Both tabs were silent, and this is the SDK grading itself; it is not a measurement of sound. |
+| The Rust player's own log, 90 s, quiet machine | No underruns. One correction of 0.85 ms at start, settled to 0.09 ms within 4 s, none after. Output delay measured at 49 ms. |
+
+### What changes in the plan
+
+1. **Scheduled metadata goes out one update at a time.** A client holds one pending scheduled update; a second replaces it. My first draft sent "the loop restarts in 4 s" before "audio starts in 0.5 s" had taken effect, and the track position froze after every resume. The rule is in the spec; it is now in section 4.5.
+2. **The raw byte pipe is available on the pinned Bun** (decision 4, updated).
+3. **Our web client asks for AES-GCM.** Already the plan; the cost difference on Bun is now measured.
+4. **A silent background tab is not a fair test.** Chromium throttles its timers to once a second, and the SDK then resyncs hard. Background and locked-screen behaviour has to be judged with sound on.
+5. **A busy client machine resyncs.** One tab logged 23 hard resyncs while the same laptop compiled Rust on every core. Worth knowing for a server that also runs a browser speaker.
+6. **Slice the buffer fill finer.** Sending 8 chunks per speaker per 20 ms pass cost 1–5 ms per pass with two speakers. The real engine should cap a pass by time, as section 4.5 says.
+7. **`SendspinCore` runs headless in Node**, so Phase 1's integration tests can use the real client instead of a hand-written one. (PCM only: its FLAC path needs a browser.)
+8. **The Rust crate is behind the spec in one message.** Its `client/state` (git main, 2026-11-30) sends `"state": "synchronized"` where the spec now has `"available": true`, leaves it out of later updates where the spec requires it every time, uses `static_delay_ms` / `set_static_delay` for `output_delay_ms` / `set_output_delay`, and lists volume and mute support in `client/hello` instead. `sendspin-js` 6.1.0 uses the current names. For the server speaker this means either a small upstream fix or a server that accepts both; the spike does the latter in about ten lines. It is also the spec churn of risk 1, seen first-hand.
+9. **Hold audio until a speaker confirms its volume.** The spike's `--start-volume` sends nothing to a speaker until its own state report shows the requested volume. The real server speaker should start the same way, so a restart never plays at whatever level the device was left on.
+
+### Still to do in Phase 0
+
+These need a person and real devices; the spike's `README.md` lists the steps.
+
+- Two browsers and a phone, by ear; a locked phone; a background tab with sound on.
+- The Rust player next to a browser, by ear. A built copy is at `%TEMP%\ss-target\release\examples\player.exe` (from `Sendspin/sendspin-rs` at e9a2cdb).
+- A real Quick Connect tunnel, and a Linux run.
+
+## Appendix A: measurements
+
+All on one Windows laptop (i7-8650U), loopback, synthetic clients, Node 24.13 and Bun 1.3.14.
+
+**Send path, share of one thread (Node).** Build, encrypt and send, per player:
+
+| Players | FLAC, 93 ms frames | 20 ms chunks |
+|---|---|---|
+| 1 | 0.4% | about 1% |
+| 10 | 1.1% | about 3% |
+| 50 | 2.8% | 8–9% |
+| 200 | 9.3% | 25–33% |
+
+**Sync error between two rooms against a stalled server thread** (2 ms network delay each way):
+
+| Server thread | Worst error |
+|---|---|
+| Idle | 0.015 ms |
+| 100 ms stalls a third of the time | 0.010 ms |
+| 1 s stall every 4 s | 0.009 ms |
+| Blocked 99%, 50 ms stalls | 0.97 ms |
+| Blocked about 100%, 500 ms stalls | 13.6 ms |
+
+**Passing a browser's WebSocket to the child process** (2026-12-01):
+
+| Method | Node 24 | Bun 1.3.14 | Bun 1.4.4 (pinned) |
+|---|---|---|---|
+| Raw byte pipe from the `upgrade` event | Works | Fails: bytes written to the upgraded socket never reach the client | Works |
+| Relay whole messages over a second loopback WebSocket | Works | Works | Works |
+
+Relay round trip, client → main → child → main → client: median 0.14–0.28 ms. Frames from 1 byte to 300 kB arrive intact and in order.
+
+**FLAC out of an ffmpeg pipe** (2026-12-01, the pinned ffmpeg): 60 s of audio at 44.1 and 48 kHz was cut into frames by sync code, header CRC-8 and frame CRC-16. Header plus frames decoded back to the original PCM, byte for byte. The header is 42 bytes; the largest frame was 15.9 kB against a 65.5 kB message limit. Cutting costs 0.1% of one thread per stream. Fed at real-time rate, the encoder runs one frame (85 ms) behind.

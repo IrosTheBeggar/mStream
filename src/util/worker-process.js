@@ -24,6 +24,13 @@ export function launchWorker(role, scriptPath, payload, extraOpts = {}) {
   return child.fork(scriptPath, [payload], { silent: true, ...extraOpts });
 }
 
+// extraOpts for a worker the server also WRITES to: a long-lived service that
+// takes requests on its stdin (the multiroom engine). fork({ silent: true })
+// already pipes all three streams; the standalone spawn above ignores stdin
+// unless asked. Kept here so the difference between the two launch modes stays
+// in this file.
+export const SERVICE_WORKER_OPTS = isBunStandalone ? { stdio: ['pipe', 'pipe', 'pipe'] } : {};
+
 // launchWorker's blocking twin, for a short check whose answer the caller
 // needs before it can go on (journal-mode.js's lock probe, run inside the
 // synchronous initDB). Same dispatch; returns spawnSync's result, stdout and
@@ -65,6 +72,7 @@ export async function maybeRunWorker(argv = process.argv) {
     case 'lock-probe':     await import('../db/lock-probe.mjs'); break;
     case 'ssl-test':       await import('./ssl-test.js'); break;
     case 'iroh-selftest':  await import('./iroh-selftest.js'); break;
+    case 'multiroom':      await import('../multiroom/process.mjs'); break;
     default:
       console.error(`Unknown mStream worker role: ${role}`);
       process.exit(1);
