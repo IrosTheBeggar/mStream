@@ -426,7 +426,7 @@ All with the real `sendspin-js` client code, not a stand-in:
 These need a person and real devices; the spike's `README.md` lists the steps.
 
 - Two browsers and a phone, by ear; a locked phone; a background tab with sound on.
-- The Rust player next to a browser, by ear. A built copy is at `%TEMP%ss-targeteleaseexamplesplayer.exe` (from `Sendspin/sendspin-rs` at e9a2cdb).
+- The Rust player next to a browser, by ear. A built copy is at `%TEMP%\ss-target\release\examples\player.exe` (from `Sendspin/sendspin-rs` at e9a2cdb).
 - A real Quick Connect tunnel, and a Linux run.
 
 ## Appendix A: measurements
