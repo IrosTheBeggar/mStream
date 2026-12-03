@@ -1,0 +1,552 @@
+/**
+ * src/state/multiroom.js — the multiroom playback engine's lifecycle, driven
+ * through createController() with a fake spawner, so no process is started.
+ * (test/integration/multiroom-engine.test.mjs does it with the real child.)
+ *
+ * What these pin:
+ *
+ *   - OFF MEANS OFF: with multiroom disabled nothing is spawned, armed or
+ *     logged, and a request is a typed 503
+ *   - LAZY: nothing is spawned until the first request, even when enabled
+ *   - concurrent starts share ONE spawn
+ *   - a request resolves with the engine's result; the engine saying "no" is a
+ *     plain error with its message; the engine being absent, silent or dead is
+ *     a 503, whichever way it failed
+ *   - an engine that never reports ready is killed, and that failed start is
+ *     the caller's error, not the start of a retry loop
+ *   - an engine that WAS running and died is brought back on a backoff ladder,
+ *     including when the restart itself fails; a stop ends that for good
+ *   - stop() asks politely (closes stdin), waits, kills an engine that will
+ *     not go, and its death is not reported as a failure
+ *   - a stop() landing mid-start wins, and a stale engine's late exit cannot
+ *     touch its successor
+ *   - the engine's log events, stray output and stderr all reach the log
+ */
+
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import winston from 'winston';
+
+import { createController } from '../../src/state/multiroom.js';
+import { createLineDecoder, encodeLine } from '../../src/multiroom/ipc.js';
+import WebError from '../../src/util/web-error.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const is503 = (err) => err instanceof WebError && err.status === 503;
+
+async function until(check, label, ms = 2000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = check();
+    if (value) { return value; }
+    if (Date.now() > end) { throw new Error(`timed out waiting for ${label}`); }
+    await sleep(5);
+  }
+}
+
+let nextPid = 40000;
+
+// A stand-in for the engine process: the three pipes, 'close' / 'error', and
+// kill(). Unless told otherwise it behaves like the real one: says ready,
+// answers ping, exits when its stdin closes or when it is killed.
+class FakeEngine extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    this.options = { ready: true, answers: true, exitsOnStdinEnd: true, exitsOnKill: true, brokenPipe: false, ...options };
+    this.pid = nextPid++;
+    this.stdout = new PassThrough();
+    this.stderr = new PassThrough();
+    this.requests = [];
+    this.killed = false;
+    this.stdinEnded = false;
+    this.exited = false;
+    const decoder = createLineDecoder((m) => this.onRequest(m));
+    const self = this;
+    this.stdin = new Writable({
+      write(chunk, _encoding, done) {
+        if (self.options.brokenPipe) { done(new Error('write EPIPE')); return; }
+        decoder.push(chunk);
+        done();
+      },
+      final(done) {
+        self.stdinEnded = true;
+        done();
+        if (self.options.exitsOnStdinEnd) { setImmediate(() => self.exit(0)); }
+      },
+    });
+    if (this.options.ready) { setImmediate(() => this.say({ event: 'ready', pid: this.pid, protocol: 1, state: 'missing' })); }
+  }
+  say(message) { if (!this.exited) { this.stdout.write(encodeLine(message)); } }
+  onRequest(m) {
+    this.requests.push(m);
+    if (!this.options.answers) { return; }
+    if (m.cmd === 'ping') { this.say({ id: m.id, ok: true, result: { pong: true, pid: this.pid } }); }
+    else if (m.cmd === 'refuse') { this.say({ id: m.id, ok: false, error: 'no such group' }); }
+    else if (m.cmd === 'hang') { /* never answers */ }
+    else { this.say({ id: m.id, ok: false, error: `unknown command: ${m.cmd}` }); }
+  }
+  kill() {
+    this.killed = true;
+    if (this.options.exitsOnKill) { setImmediate(() => this.exit(null, 'SIGTERM')); }
+    return true;
+  }
+  // The process ends: its pipes close, then 'close' fires.
+  exit(code, signal = null) {
+    if (this.exited) { return; }
+    this.exited = true;
+    this.stdout.end();
+    this.stderr.end();
+    setImmediate(() => this.emit('close', code, signal));
+  }
+}
+
+// deps with short timings. `plan` is consumed one entry per spawn: an options
+// object for a FakeEngine, or an Error for a spawn that throws.
+function makeDeps(overrides = {}, plan = []) {
+  const spawned = [];
+  const deps = {
+    spawn: (payload) => {
+      const next = plan.shift();
+      if (next instanceof Error) { spawned.push({ payload, error: next }); throw next; }
+      const engine = new FakeEngine(next || {});
+      spawned.push({ payload, engine });
+      return engine;
+    },
+    enabled: () => true,
+    dataDir: () => '/data/db/multiroom',
+    readyTimeoutMs: 80,
+    stopWaitMs: 80,
+    requestTimeoutMs: 80,
+    restartDelaysMs: [20, 40],
+    stableAfterMs: 60000,
+    mainLagWarnMs: 1000,
+    ...overrides,
+  };
+  return { deps, spawned };
+}
+
+// Capture winston output for the duration of `fn`.
+async function withLogs(fn) {
+  const lines = { info: [], warn: [], error: [], debug: [] };
+  const real = { info: winston.info, warn: winston.warn, error: winston.error, debug: winston.debug };
+  for (const level of Object.keys(lines)) { winston[level] = (line) => { lines[level].push(String(line)); }; }
+  try { await fn(lines); } finally { Object.assign(winston, real); }
+  return lines;
+}
+
+describe('multiroom lifecycle: off and lazy', () => {
+  test('off means off: nothing is spawned, armed or logged, and a request is a 503', async () => {
+    const { deps, spawned } = makeDeps({ enabled: () => false });
+    const c = createController(deps);
+    const logs = await withLogs(async () => {
+      c.arm();
+      await assert.rejects(c.start(), is503);
+      await assert.rejects(c.request('ping'), (err) => is503(err) && /turned off/.test(err.message));
+      await c.stop();
+    });
+    assert.equal(spawned.length, 0);
+    assert.deepEqual(logs, { info: [], warn: [], error: [], debug: [] }, 'off is not worth a log line');
+    const s = c.status();
+    assert.equal(s.enabled, false);
+    assert.equal(s.running, false);
+    assert.equal(s.mainThread, null, 'the stall monitor is not armed either');
+  });
+
+  test('lazy: enabled spawns nothing until the first request', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    c.arm();
+    await sleep(30);
+    assert.equal(spawned.length, 0);
+    assert.equal(c.status().running, false);
+    assert.deepEqual(await c.request('ping'), { pong: true, pid: spawned[0].engine.pid });
+    assert.equal(spawned.length, 1);
+    assert.deepEqual(JSON.parse(spawned[0].payload), { dataDir: '/data/db/multiroom' });
+    await c.stop();
+  });
+
+  test('arm() follows the setting: the main-thread monitor runs while multiroom is on', async () => {
+    let on = true;
+    const { deps } = makeDeps({ enabled: () => on });
+    const c = createController(deps);
+    c.arm();
+    assert.deepEqual(c.status().mainThread, { blocks: 0, worstMs: 0, lastMs: 0 });
+    c.arm();   // a second boot does not stack a second monitor
+    on = false;
+    c.arm();
+    assert.equal(c.status().mainThread, null);
+    await c.stop();
+  });
+});
+
+describe('multiroom lifecycle: starting and asking', () => {
+  test('concurrent starts and requests share one spawn', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    const results = await Promise.all([c.start(), c.request('ping'), c.start(), c.request('ping')]);
+    assert.equal(spawned.length, 1);
+    assert.equal(results[1].pong, true);
+    await c.start();   // already up: resolves at once, spawns nothing
+    assert.equal(spawned.length, 1);
+    const s = c.status();
+    assert.equal(s.running, true);
+    assert.equal(s.pid, spawned[0].engine.pid);
+    assert.equal(s.starts, 1);
+    await c.stop();
+  });
+
+  test('the ready event is announced, with the pid', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    const seen = [];
+    c.events.on('ready', (e) => seen.push(e));
+    await c.start();
+    assert.deepEqual(seen, [{ pid: spawned[0].engine.pid }]);
+    await c.stop();
+  });
+
+  test('the engine saying no is a plain error with its message, not a 503', async () => {
+    const { deps } = makeDeps();
+    const c = createController(deps);
+    await assert.rejects(c.request('refuse'), (err) => !is503(err) && err.message === 'no such group');
+    assert.equal((await c.request('ping')).pong, true, 'and the engine is still there');
+    await c.stop();
+  });
+
+  test('an engine that does not answer is a 503 for that request only', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await assert.rejects(c.request('hang'), (err) => is503(err) && /did not answer \(hang\)/.test(err.message));
+    assert.equal((await c.request('ping')).pong, true);
+    assert.equal(spawned.length, 1, 'a slow answer is not a reason to restart the engine');
+    await c.stop();
+  });
+
+  test('a write into a dead pipe fails that request with a 503 and does not crash', async () => {
+    const { deps } = makeDeps({}, [{ brokenPipe: true }]);
+    const c = createController(deps);
+    await withLogs(async () => {
+      await assert.rejects(c.request('ping'), (err) => is503(err) && /not answering/.test(err.message));
+    });
+    await c.stop();
+  });
+
+  test('a spawn that throws is a 503, and the next request tries again', async () => {
+    const { deps, spawned } = makeDeps({}, [new Error('spawn UNKNOWN')]);
+    const c = createController(deps);
+    await assert.rejects(c.start(), (err) => is503(err) && /spawn UNKNOWN/.test(err.message));
+    assert.equal(c.status().running, false);
+    assert.equal((await c.request('ping')).pong, true);
+    assert.equal(spawned.length, 2);
+    await c.stop();
+  });
+
+  test('a child without pipes is refused instead of being talked to', async () => {
+    const { deps } = makeDeps({ spawn: () => ({ stdin: null, stdout: null, kill() {} }) });
+    const c = createController(deps);
+    await assert.rejects(c.start(), (err) => is503(err) && /no input or output pipe/.test(err.message));
+  });
+
+  test('an engine that never reports ready is killed; the failed start is not retried by itself', async () => {
+    const { deps, spawned } = makeDeps({}, [{ ready: false }]);
+    const c = createController(deps);
+    const logs = await withLogs(async () => {
+      await assert.rejects(c.start(), is503);
+      await sleep(120);   // longer than the whole restart ladder
+    });
+    assert.equal(spawned.length, 1, 'no retry loop for an engine that never came up');
+    assert.equal(spawned[0].engine.killed, true);
+    assert.equal(logs.warn.some((l) => /did not report ready within 80 ms/.test(l)), true);
+    assert.equal(c.status().recovering, false);
+    // the next request is a fresh attempt
+    assert.equal((await c.request('ping')).pong, true);
+    assert.equal(spawned.length, 2);
+    await c.stop();
+  });
+});
+
+describe('multiroom lifecycle: an engine that dies', () => {
+  test('a running engine that dies fails its pending requests and is brought back', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    const exits = [];
+    c.events.on('exit', (e) => exits.push(e));
+    await c.start();
+    const first = spawned[0].engine;
+    const logs = await withLogs(async () => {
+      const pending = c.request('hang', {}, 5000);
+      const rejected = assert.rejects(pending, (err) => is503(err) && /exited \(code 1/.test(err.message));
+      first.exit(1);
+      await rejected;
+      assert.equal(c.status().running, false);
+      await until(() => spawned.length === 2 && c.status().running, 'the replacement engine');
+    });
+    assert.deepEqual(exits, [{ code: 1, signal: null, expected: false }]);
+    assert.equal(logs.warn.some((l) => /engine exited \(code 1, signal null\) after/.test(l)), true);
+    assert.equal(logs.info.some((l) => /restarting the engine in 0\.02 s \(attempt 1\)/.test(l)), true);
+    const s = c.status();
+    assert.equal(s.unexpectedExits, 1);
+    assert.equal(s.starts, 2);
+    assert.equal(s.recovering, false, 'recovered');
+    assert.notEqual(s.pid, first.pid);
+    assert.equal(s.lastExit.expected, false);
+    await c.stop();
+  });
+
+  test('restarts climb the ladder while they keep failing, then recover', async () => {
+    // engine 1 runs and dies; 2 and 3 die before ready; 4 cannot even be spawned; 5 comes up
+    const plan = [{}, { ready: false }, { ready: false }, new Error('spawn EAGAIN'), {}];
+    const { deps, spawned } = makeDeps({ restartDelaysMs: [10, 20, 30] }, plan);
+    const c = createController(deps);
+    await c.start();
+    const logs = await withLogs(async () => {
+      spawned[0].engine.exit(1);
+      await until(() => spawned.length >= 2, 'restart 1');
+      spawned[1].engine.exit(1);
+      await until(() => spawned.length >= 3, 'restart 2');
+      spawned[2].engine.exit(1);
+      await until(() => spawned.length >= 5 && c.status().running, 'the engine that finally comes up');
+    });
+    const delays = logs.info.filter((l) => /restarting the engine/.test(l)).map((l) => /in ([\d.]+) s \(attempt (\d)\)/.exec(l).slice(1, 3));
+    assert.deepEqual(delays, [['0.01', '1'], ['0.02', '2'], ['0.03', '3'], ['0.03', '4']], 'the last rung repeats');
+    assert.equal(logs.warn.some((l) => /restart failed: .*spawn EAGAIN/.test(l)), true, 'a spawn that throws mid-recovery is logged and retried');
+    assert.equal(c.status().recovering, false);
+    assert.equal((await c.request('ping')).pong, true);
+    await c.stop();
+  });
+
+  test('an engine that stayed up long enough starts the ladder over', async () => {
+    const { deps, spawned } = makeDeps({ restartDelaysMs: [10, 500], stableAfterMs: 30 });
+    const c = createController(deps);
+    await c.start();
+    const logs = await withLogs(async () => {
+      spawned[0].engine.exit(1);                                   // died young: rung 1 (10 ms)
+      await until(() => spawned.length === 2 && c.status().running, 'restart 1');
+      await sleep(60);                                             // engine 2 is now "stable"
+      spawned[1].engine.exit(1);
+      await until(() => spawned.length === 3 && c.status().running, 'restart 2', 400);
+    });
+    const attempts = logs.info.filter((l) => /restarting the engine/.test(l)).map((l) => /attempt (\d)/.exec(l)[1]);
+    assert.deepEqual(attempts, ['1', '1'], 'back on the first rung, not the 500 ms one');
+    await c.stop();
+  });
+
+  test('a stop ends the recovery: nothing comes back afterwards', async () => {
+    const { deps, spawned } = makeDeps({ restartDelaysMs: [40] });
+    const c = createController(deps);
+    await c.start();
+    await withLogs(async () => {
+      spawned[0].engine.exit(1);
+      await until(() => c.status().restartPending, 'a scheduled restart');
+      await c.stop();
+      await sleep(120);
+    });
+    assert.equal(spawned.length, 1);
+    assert.equal(c.status().restartPending, false);
+    assert.equal(c.status().recovering, false);
+  });
+
+  test('turning multiroom off ends the recovery too', async () => {
+    let on = true;
+    const { deps, spawned } = makeDeps({ enabled: () => on, restartDelaysMs: [20] });
+    const c = createController(deps);
+    await c.start();
+    await withLogs(async () => {
+      on = false;
+      spawned[0].engine.exit(1);
+      await sleep(100);
+    });
+    assert.equal(spawned.length, 1);
+  });
+});
+
+describe('multiroom lifecycle: stopping', () => {
+  test('stop() closes the engine\'s input, waits for it, and its exit is not a failure', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    const engine = spawned[0].engine;
+    const logs = await withLogs(() => c.stop());
+    assert.equal(engine.stdinEnded, true, 'asked by closing its input');
+    assert.equal(engine.killed, false, 'a cooperative engine is not killed');
+    assert.equal(engine.exited, true, 'stop() resolved after the exit');
+    assert.deepEqual(logs.warn, []);
+    assert.equal(logs.info.some((l) => /engine stopped \(code 0\)/.test(l)), true);
+    const s = c.status();
+    assert.equal(s.running, false);
+    assert.equal(s.unexpectedExits, 0);
+    assert.equal(s.lastExit.expected, true);
+    await sleep(60);
+    assert.equal(spawned.length, 1, 'and it stays stopped');
+  });
+
+  test('an engine that ignores the request is killed after the wait', async () => {
+    const { deps, spawned } = makeDeps({}, [{ exitsOnStdinEnd: false }]);
+    const c = createController(deps);
+    await c.start();
+    const t0 = Date.now();
+    const logs = await withLogs(() => c.stop());
+    assert.equal(spawned[0].engine.killed, true);
+    assert.ok(Date.now() - t0 >= 70, 'it was given the wait first');
+    assert.equal(logs.warn.some((l) => /did not exit within 80 ms of being asked; killing it/.test(l)), true);
+  });
+
+  test('stop() gives up on an engine that survives the kill, instead of hanging', async () => {
+    const { deps } = makeDeps({}, [{ exitsOnStdinEnd: false, exitsOnKill: false }]);
+    const c = createController(deps);
+    await c.start();
+    const t0 = Date.now();
+    await withLogs(() => c.stop());
+    assert.ok(Date.now() - t0 < 3000);
+  });
+
+  test('a request after stop() starts a fresh engine', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    await c.stop();
+    assert.equal((await c.request('ping')).pid, spawned[1].engine.pid);
+    assert.equal(spawned.length, 2);
+    await c.stop();
+  });
+
+  test('the next engine is not spawned until the previous one has exited', async () => {
+    const { deps, spawned } = makeDeps({ stopWaitMs: 300 }, [{ exitsOnStdinEnd: false }]);
+    const c = createController(deps);
+    await c.start();
+    const first = spawned[0].engine;
+    const stopping = c.stop();          // first is asked, and takes its time
+    const starting = c.start();
+    await sleep(40);
+    assert.equal(spawned.length, 1, 'two engines must never share one state file');
+    first.exit(0);
+    await stopping;
+    await starting;
+    assert.equal(spawned.length, 2);
+    await c.stop();
+  });
+
+  test('a stop() landing mid-start wins: the start is refused and the engine told to go', async () => {
+    const { deps, spawned } = makeDeps({}, [{ ready: false }]);
+    const c = createController(deps);
+    const starting = c.start();
+    const refused = assert.rejects(starting, is503);
+    await sleep(10);
+    await c.stop();
+    await refused;
+    assert.equal(spawned[0].engine.stdinEnded, true);
+    assert.equal(c.status().running, false);
+    assert.equal(c.status().unexpectedExits, 0, 'an exit we asked for');
+  });
+
+  test('a stale engine exiting late cannot touch its successor', async () => {
+    // the first engine ignores both the request and the kill, and only exits much later
+    const { deps, spawned } = makeDeps({ stopWaitMs: 20 }, [{ exitsOnStdinEnd: false, exitsOnKill: false }]);
+    const c = createController(deps);
+    await c.start();
+    const stale = spawned[0].engine;
+    await withLogs(() => c.stop());       // gives up on it after the kill
+    await c.start();
+    const fresh = spawned[1].engine;
+    assert.equal(c.status().pid, fresh.pid);
+    await withLogs(async () => {
+      stale.exit(0);
+      await sleep(30);
+    });
+    assert.equal(c.status().running, true, 'the successor is untouched');
+    assert.equal(c.status().pid, fresh.pid);
+    assert.equal((await c.request('ping')).pid, fresh.pid);
+    await c.stop();
+  });
+
+  test('restart() is a stop and a start', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    await c.restart();
+    assert.equal(spawned.length, 2);
+    assert.equal(spawned[0].engine.exited, true);
+    assert.equal(c.status().pid, spawned[1].engine.pid);
+    await c.stop();
+  });
+
+  test('killSync() closes the input and kills at once, without waiting', async () => {
+    const { deps, spawned } = makeDeps({}, [{ exitsOnStdinEnd: false }]);
+    const c = createController(deps);
+    await c.start();
+    c.killSync();
+    assert.equal(spawned[0].engine.stdinEnded || spawned[0].engine.stdin.writableEnded, true);
+    assert.equal(spawned[0].engine.killed, true);
+    assert.equal(c.status().running, false);
+    await sleep(30);
+  });
+});
+
+describe('multiroom lifecycle: what the engine says', () => {
+  test('log events go to the log at their level; unknown levels are info', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    const engine = spawned[0].engine;
+    const logs = await withLogs(async () => {
+      engine.say({ event: 'log', level: 'warn', msg: 'saved state is unusable' });
+      engine.say({ event: 'log', level: 'debug', msg: 'stopping' });
+      engine.say({ event: 'log', level: 'shout', msg: 'odd level' });
+      await sleep(20);
+    });
+    assert.deepEqual(logs.warn, ['[multiroom] saved state is unusable']);
+    assert.deepEqual(logs.debug, ['[multiroom] stopping']);
+    assert.deepEqual(logs.info, ['[multiroom] odd level']);
+    await c.stop();
+  });
+
+  test('other events are handed on as they came', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    const seen = [];
+    c.events.on('engine-event', (m) => seen.push(m));
+    spawned[0].engine.say({ event: 'state', rev: 3 });
+    await until(() => seen.length === 1, 'the event');
+    assert.deepEqual(seen, [{ event: 'state', rev: 3 }]);
+    await c.stop();
+  });
+
+  test('stray output on the protocol stream is logged, and does not break it', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    const engine = spawned[0].engine;
+    const logs = await withLogs(async () => {
+      engine.stdout.write('(node:1) Warning: something wrote to stdout\n');
+      engine.say({ id: 999, ok: true, result: 'nobody asked' });
+      await sleep(20);
+      assert.equal((await c.request('ping')).pong, true);
+    });
+    assert.equal(logs.warn.length, 1);
+    assert.match(logs.warn[0], /unexpected engine output \(not JSON\): \(node:1\) Warning/);
+    assert.equal(logs.debug.some((l) => /unmatched engine message/.test(l)), true);
+    await c.stop();
+  });
+
+  test('stderr is logged line by line as errors, including a last line with no newline', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.start();
+    const engine = spawned[0].engine;
+    const logs = await withLogs(async () => {
+      engine.stderr.write('multiroom engine crashed: TypeError: x is not a function\n    at run (engine.js:10:3)\n');
+      engine.stderr.write('last words');
+      engine.exit(1);
+      await until(() => c.status().unexpectedExits === 1, 'the exit');
+      await c.stop();
+    });
+    assert.deepEqual(logs.error, [
+      '[multiroom] multiroom engine crashed: TypeError: x is not a function',
+      '[multiroom]     at run (engine.js:10:3)',
+      '[multiroom] last words',
+    ]);
+  });
+});

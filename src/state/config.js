@@ -861,6 +861,14 @@ const lyricsOptions = Joi.object({
   backfillMaxPerRun: Joi.number().integer().min(1).max(10000).default(100),
 });
 
+// Multiroom: synced playback to several speakers at once, being built in
+// stages (docs/multiroom-plan.md). Off by default until it is usable; while
+// off, nothing of it runs (src/state/multiroom.js). Turning it on today only
+// makes the playback engine startable: no route or page uses it yet.
+const multiroomOptions = Joi.object({
+  enabled: Joi.boolean().default(false),
+});
+
 const schema = Joi.object({
   address: Joi.string().ip({ cidr: 'forbidden' }).default('::'),
   port: Joi.number().default(3000),
@@ -960,6 +968,7 @@ const schema = Joi.object({
   dlna: dlnaOptions.default(dlnaOptions.validate({}).value),
   discovery: discoveryOptions.default(discoveryOptions.validate({}).value),
   torrent: torrentOptions.default(torrentOptions.validate({}).value),
+  multiroom: multiroomOptions.default(multiroomOptions.validate({}).value),
   autoBootServerAudio: Joi.boolean().default(false),
   rustPlayerPort: Joi.number().integer().min(1).max(65535).default(3333),
   // true  - trust X-Forwarded-For header for client IP address

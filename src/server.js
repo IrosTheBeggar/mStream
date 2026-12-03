@@ -62,6 +62,7 @@ import * as dlnaServer from './dlna/dlna-server.js';
 import * as mdns from './discovery/mdns.js';
 import * as serverPlaybackApi from './api/server-playback.js';
 import * as serverAudio from './state/server-audio.js';
+import * as multiroom from './state/multiroom.js';
 import * as albumArtApi from './api/album-art.js';
 import * as waveformApi from './api/waveform.js';
 import * as scanApi from './api/scan.js';
@@ -950,6 +951,11 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     // Boot server audio — the mstream-player engine, and only when
     // autoBootServerAudio is on; otherwise this starts nothing.
     serverAudio.boot().catch(() => {});
+
+    // Multiroom: the playback engine is NOT started here, it waits for its
+    // first request. This only makes the main thread's stall monitor follow
+    // the multiroom.enabled setting just read.
+    multiroom.arm();
   };
 
   if (keepListener) {
@@ -1129,6 +1135,9 @@ export function reboot() {
     // restart.
     mdns.stop();
     serverAudio.stop().catch(() => {});
+    // The multiroom engine goes down with the app it served; the next request
+    // after the reboot starts a fresh one, which reloads its saved state.
+    multiroom.stop().catch(() => {});
     // Tear down the /remote WebSocket server: it detaches its upgrade/error
     // listeners from the HTTP server (serveIt attaches a fresh one) and closes
     // its clients — an open WS client would otherwise keep a recycled listener
