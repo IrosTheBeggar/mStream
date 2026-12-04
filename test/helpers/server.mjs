@@ -377,7 +377,21 @@ export async function startServer(opts = {}) {
       // stack degrades exactly like the missing-binary case). Suites that
       // exercise the fetch itself bring their own loopback store and
       // override this via `env`.
-      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', MSTREAM_SIDECAR_BASE: 'http://127.0.0.1:9', MSTREAM_PLAYER_BASE: 'http://127.0.0.1:9', ...env },
+      //
+      // MSTREAM_FFMPEG_MIRROR → the same dead port. Every test server
+      // resolves the checkout's bin/ffmpeg, the one pair the whole suite
+      // shares, with the real installer (src/util/ffmpeg-bootstrap.js). A
+      // pair with no install receipt beside it — two binaries copied into a
+      // fresh worktree, or the build test.yml puts there in CI — reads as an
+      // install that predates the receipts, so a server still up 30 s after
+      // boot went and fetched the manifest's pinned build (about 200 MB, from
+      // GitHub) to swap it in under the tests that were running: one such
+      // download per server process, all into the same staging directory.
+      // With the dead mirror that refresh, and a first-boot download into a
+      // folder with no ffmpeg in it, fail at once and locally, and the pair
+      // stays the one that was put there. A suite that exercises a download
+      // brings its own loopback mirror through `env`.
+      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', MSTREAM_SIDECAR_BASE: 'http://127.0.0.1:9', MSTREAM_PLAYER_BASE: 'http://127.0.0.1:9', MSTREAM_FFMPEG_MIRROR: 'http://127.0.0.1:9', ...env },
     },
   );
   live.add(proc);
