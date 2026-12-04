@@ -694,22 +694,98 @@ async function swapInBinaries(pairs) {
 const VERSION_PROBE_TIMEOUT_MS = Math.max(100, Number(process.env.MSTREAM_TEST_FFMPEG_PROBE_TIMEOUT_MS) || 10000);
 const VERSION_PROBE_RETRY_TIMEOUT_MS = VERSION_PROBE_TIMEOUT_MS * 6;
 
-// `error` (when the binary could not be run at all) is why — EACCES for a
-// noexec mount or a missing exec bit, ENOENT — so a failed install
-// verification can say more than "(no output)".
+// Running out of time is not the only way a probe ends without having said
+// anything about the binary. Any ending without a version used to read as
+// "unusable", which unlinks an install mStream made, and two of them have
+// nothing to do with the binary:
+//   - The machine has no memory left for the probe. On Windows that is a
+//     synchronous "spawn UNKNOWN" (EUNKNOWN under Bun), or a process that
+//     starts and is gone at once with 0xC000012D (STATUS_COMMITMENT_LIMIT),
+//     0xC0000017 or 0xC0000409 and no output. Elsewhere it is EAGAIN or
+//     ENOMEM, or the OOM killer.
+//   - The probe is killed. A stop that takes the whole process tree works
+//     from the leaves up (`taskkill /T /F`, tree-kill), and on a loaded
+//     machine a parent can outlive its child for long enough to see it die:
+//     a signal on POSIX, on Windows exit code 1 and no output.
+// Those endings are `noVerdict`, like a timeout: callers leave the binary
+// where it is. And no probe without a version is believed the first time
+// (probeVersion). Every other ending still counts against the binary: an
+// answer that is no usable version, a file the system will not run as a
+// program, a crash, an exit without a word.
+
+// spawn() errors that are the machine's, not the file's: no memory, no
+// process or file slot left, or the file held busy by another process.
+const NO_ROOM_SPAWN_ERRORS = new Set(['EAGAIN', 'ENOMEM', 'EMFILE', 'ENFILE', 'EBUSY', 'ETXTBSY']);
+// The spawn error libuv has no name for (Bun spells it EUNKNOWN). Windows
+// reports "no memory to start this" through it, and also a file that does
+// not begin like a program, such as one a crash left zero-filled: the two
+// are told apart by looking at the file (hasImageHeader).
+const UNNAMED_SPAWN_ERRORS = new Set(['UNKNOWN', 'EUNKNOWN']);
+// Signals somebody sends, as opposed to the ones a broken build raises
+// against itself (SIGSEGV, SIGBUS, SIGILL, ...). SIGKILL is the OOM killer's,
+// but not on macOS, where it is also how the kernel ends a binary whose code
+// signature no longer matches, which is a damaged file.
+const SENT_SIGNALS = new Set(['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', ...(process.platform === 'darwin' ? [] : ['SIGKILL'])]);
+// Windows has no signals. A probe that was killed, one the system starved as
+// it started and one that crashed all leave an exit code and nothing else,
+// and the starved one's code varies (three were seen), so the list is of the
+// crashes: an access violation (what a full-size binary with a zeroed tail
+// dies of) and an illegal instruction.
+const WINDOWS_CRASH_EXITS = new Set([0xC0000005, 0xC000001D]);
+
+// Whether `file` begins like a Windows program: "MZ", and "PE\0\0" where its
+// header says. Tells the two meanings of an unnamed spawn error apart. A file
+// that cannot be read at all is given the benefit of the doubt.
+function hasImageHeader(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const head = Buffer.alloc(4096);
+      const read = fs.readSync(fd, head, 0, head.length, 0);
+      if (read < 64 || head.toString('latin1', 0, 2) !== 'MZ') { return false; }
+      const at = head.readUInt32LE(0x3c);
+      return at + 4 > read || head.toString('latin1', at, at + 4) === 'PE\0\0';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    winston.warn(`[ffmpeg-bootstrap] could not read ${file} to check it: ${err.message}`);
+    return true;
+  }
+}
+
+// A probe that could not be started. `error` is the spawn error's code.
+function notStarted(err, binPath) {
+  const code = String(err?.code || err?.message || 'unknown error');
+  const noVerdict = NO_ROOM_SPAWN_ERRORS.has(code)
+    || (process.platform === 'win32' && UNNAMED_SPAWN_ERRORS.has(code) && (!path.isAbsolute(binPath) || hasImageHeader(binPath)));
+  return { major: 0, versionLine: '', error: code, ...(noVerdict ? { noVerdict: true } : {}) };
+}
+
+// Whether a probe that started, and printed nothing, was ended from outside.
+function endedFromOutside(code, signal) {
+  if (signal) { return SENT_SIGNALS.has(signal); }
+  return process.platform === 'win32' && !WINDOWS_CRASH_EXITS.has(code >>> 0);
+}
+
+// Resolves { major, versionLine } for a binary that printed a version line
+// (major 99 for a snapshot build). Without one, major is 0 and the rest says
+// how the probe ended: timedOut, error (it never started), or exitCode and
+// signal. noVerdict marks an ending that says nothing about the binary.
 function getFfmpegVersion(binPath, timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
   return new Promise(resolve => {
     let p;
     try {
       p = spawn(binPath, ['-version'], { stdio: ['ignore', 'pipe', 'ignore'] });
     } catch (e) {
-      // Windows throws SYNCHRONOUSLY ("spawn UNKNOWN") when the file is not a
-      // valid executable image (e.g. a corrupt/truncated binary), instead of
-      // emitting the async 'error' event other spawn failures use. Without
-      // this guard the executor throw rejects the promise — violating the
-      // "always resolves" contract — and a corrupt binary on disk would crash
-      // resolution instead of triggering the unlink-and-refresh path.
-      return resolve({ major: 0, versionLine: '', error: e.code || e.message });
+      // Windows throws SYNCHRONOUSLY ("spawn EFTYPE", "spawn UNKNOWN") when
+      // the file is not a valid executable image (e.g. a corrupt/truncated
+      // binary) or there is no memory to start it, instead of emitting the
+      // async 'error' event other spawn failures use. Without this guard the
+      // executor throw rejects the promise — violating the "always resolves"
+      // contract — and a corrupt binary on disk would crash resolution
+      // instead of triggering the unlink-and-refresh path.
+      return resolve(notStarted(e, binPath));
     }
     let o = '';
     let timer = null;
@@ -722,10 +798,10 @@ function getFfmpegVersion(binPath, timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
     };
     timer = setTimeout(() => {
       p.kill('SIGKILL');
-      finish({ major: 0, versionLine: '', timedOut: true });
+      finish({ major: 0, versionLine: '', timedOut: true, noVerdict: true });
     }, timeoutMs);
     p.stdout.on('data', d => { o += d; });
-    p.on('close', () => {
+    p.on('close', (code, signal) => {
       const line = o.split('\n')[0] || '';
       // Git/snapshot builds (BtbN, martin-riedl snapshot) print "version N-<n>"
       // with no semantic major — treat as newest. Checked first so the stable
@@ -736,26 +812,42 @@ function getFfmpegVersion(binPath, timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
       // case-insensitively, and don't require the program-name token.
       const m = line.match(/version\s+n?(\d+)/i);
       if (m) { return finish({ major: parseInt(m[1], 10), versionLine: line }); }
-      finish({ major: 0, versionLine: line });
+      // No version. A whole line of something else is still an answer;
+      // without one it depends on how the probe ended.
+      const noVerdict = !o.includes('\n') && endedFromOutside(code, signal);
+      finish({ major: 0, versionLine: line, exitCode: code, signal, ...(noVerdict ? { noVerdict: true } : {}) });
     });
-    p.on('error', e => finish({ major: 0, versionLine: '', error: e.code || e.message }));
+    p.on('error', e => finish(notStarted(e, binPath)));
   });
 }
 
-// getFfmpegVersion() with one retry when the first attempt ran out of time
-// (see VERSION_PROBE_TIMEOUT_MS). A second timeout still only means "did not
-// answer": callers must leave that binary in place, never delete it.
+// getFfmpegVersion() with one retry when the first attempt gave no version,
+// whatever the reason: out of time (see VERSION_PROBE_TIMEOUT_MS), killed,
+// never started, or gone without a word. A server that was being stopped is
+// itself gone before the second answer, a machine short of memory may have
+// some by then, and a healthy binary answers. The second attempt's result
+// stands. When that is still `noVerdict` it only means "did not answer":
+// callers must leave that binary in place, never delete it.
 async function probeVersion(binPath) {
   const first = await getFfmpegVersion(binPath);
-  if (!first.timedOut) { return first; }
-  winston.warn(`[ffmpeg-bootstrap] ${binPath} gave no version within ${VERSION_PROBE_TIMEOUT_MS / 1000}s, retrying with ${VERSION_PROBE_RETRY_TIMEOUT_MS / 1000}s`);
+  if (first.major > 0) { return first; }
+  // The system-PATH rung probes bare command names. Not being on PATH is the
+  // usual answer there, and asking twice changes nothing.
+  if (first.error === 'ENOENT' && !path.isAbsolute(binPath)) { return first; }
+  const why = first.timedOut ? `within ${VERSION_PROBE_TIMEOUT_MS / 1000}s` : `(${probeVerdict(first)})`;
+  winston.warn(`[ffmpeg-bootstrap] ${binPath} gave no version ${why}, retrying with ${VERSION_PROBE_RETRY_TIMEOUT_MS / 1000}s`);
   return getFfmpegVersion(binPath, VERSION_PROBE_RETRY_TIMEOUT_MS);
 }
 
 // What a failed probe says, for the logs.
 function probeVerdict(result) {
   if (result.timedOut) { return 'no answer to -version in time'; }
-  return result.versionLine || (result.error ? `could not run it (${result.error})` : '(no output)');
+  if (result.error) { return `could not start it: ${result.error}`; }
+  if (result.versionLine) { return result.versionLine; }
+  if (result.signal) { return `no output, ended by ${result.signal}`; }
+  // Windows crash and resource codes are only recognisable in hex.
+  const code = result.exitCode > 255 ? `0x${(result.exitCode >>> 0).toString(16)}` : result.exitCode;
+  return `no output, exit code ${code}`;
 }
 
 // ── Core download + verify ──────────────────────────────────────────────────
@@ -932,12 +1024,14 @@ async function installInto(dir) {
  * _resolvedFfmpegPath / _resolvedFfprobePath / _resolvedSource.
  *
  * Binaries are deleted or downloaded over only when they are definitely
- * broken AND mStream installed them (isManagedDir). A probe that times out
- * proves nothing (see VERSION_PROBE_TIMEOUT_MS): those binaries stay, nothing
- * is downloaded anywhere, and the chain falls through to the system PATH. An
- * operator's binaries in a custom ffmpegDirectory are never touched either;
- * when they cannot be used, the default directory stands in as described
- * above (on musl, which has nothing to install, it is the system PATH).
+ * broken AND mStream installed them (isManagedDir). A probe that times out,
+ * is killed, or finds the machine with no room to start it proves nothing
+ * (see VERSION_PROBE_TIMEOUT_MS and SENT_SIGNALS): those binaries stay,
+ * nothing is downloaded anywhere, and the chain falls through to the system
+ * PATH. An operator's binaries in a custom ffmpegDirectory are never touched
+ * either; when they cannot be used, the default directory stands in as
+ * described above (on musl, which has nothing to install, it is the system
+ * PATH).
  *
  * A chain that a reset() overtakes (soft reboot mid-resolution) runs to its
  * end — its download is the shared single-flight one — but as a bystander: it
@@ -1005,21 +1099,28 @@ export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
         // ffmpeg would otherwise resolve here and fail later in the waveform /
         // DLNA paths. Every other resolution path checks both. Skipped when
         // ffmpeg gave no answer: nothing below would use the result.
-        const fp = ff.timedOut ? null : await probeVersion(bundledFfprobe);
+        const fp = ff.noVerdict ? null : await probeVersion(bundledFfprobe);
         if (ff.major >= MIN_FFMPEG_MAJOR && fp?.major >= MIN_FFMPEG_MAJOR) {
           return resolved(bundledFfmpeg, bundledFfprobe, 'bundled', ff.versionLine);
         }
-        if (ff.timedOut || fp?.timedOut) {
-          // Slow is not broken (see VERSION_PROBE_TIMEOUT_MS). Keep them, and
-          // don't download over them; transcode's retry probes them again.
-          // No stand-in either: nothing has shown this directory unusable, and
-          // a second build fetched because a probe was slow helps nobody.
-          winston.warn(`[ffmpeg-bootstrap] ${ff.timedOut ? 'ffmpeg' : 'ffprobe'} in ${dir} gave no version in time; leaving the binaries in place`);
+        if (ff.noVerdict || fp?.noVerdict) {
+          // Slow, killed or starved is not broken (see SENT_SIGNALS). Keep
+          // them, and don't download over them; transcode's retry probes them
+          // again. No stand-in either: nothing has shown this directory
+          // unusable, and a second build fetched because a probe got no answer
+          // helps nobody.
+          const [name, probe] = ff.noVerdict ? ['ffmpeg', ff] : ['ffprobe', fp];
+          winston.warn(`[ffmpeg-bootstrap] ${name} in ${dir} gave no version (${probeVerdict(probe)}); leaving the binaries in place`);
           leftInPlace = dir;
           break;
         }
         if (await isManagedDir(dir, defaultDir)) {
-          winston.warn(`[ffmpeg-bootstrap] ffmpeg v${ff.major || '?'} / ffprobe v${fp.major || '?'} in ${dir} is unusable, refreshing`);
+          // Say what each probe returned: "v? / v?" alone does not tell a
+          // truncated file from a probe that died.
+          const said = [['ffmpeg', ff], ['ffprobe', fp]]
+            .filter(([, probe]) => probe.major < MIN_FFMPEG_MAJOR)
+            .map(([name, probe]) => `${name}: ${probeVerdict(probe)}`).join('; ');
+          winston.warn(`[ffmpeg-bootstrap] ffmpeg v${ff.major || '?'} / ffprobe v${fp.major || '?'} in ${dir} is unusable (${said}), refreshing`);
           await fsp.unlink(bundledFfmpeg).catch(() => {});
           await fsp.unlink(bundledFfprobe).catch(() => {});
         } else {
@@ -1061,10 +1162,10 @@ export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
         if (ff.major >= MIN_FFMPEG_MAJOR) {
           return resolved(bundledFfmpeg, bundledFfprobe, 'bundled', ff.versionLine);
         }
-        if (ff.timedOut) {
-          // installInto() ran this very build in staging moments ago, so a slow
+        if (ff.noVerdict) {
+          // installInto() ran this very build in staging moments ago, so no
           // answer now is the machine, not the binary: keep it for the retry.
-          winston.warn('[ffmpeg-bootstrap] Downloaded ffmpeg gave no version in time; keeping it, trying system fallback');
+          winston.warn(`[ffmpeg-bootstrap] Downloaded ffmpeg gave no version (${probeVerdict(ff)}); keeping it, trying system fallback`);
         } else {
           winston.warn(`[ffmpeg-bootstrap] Downloaded ffmpeg won't execute (likely libc mismatch), trying system fallback`);
           await fsp.unlink(bundledFfmpeg).catch(() => {});

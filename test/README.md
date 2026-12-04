@@ -46,6 +46,9 @@ folders boot a server and/or generate fixtures, so they need:
 
 - **ffmpeg** at `bin/ffmpeg/` — used to synthesize the fixture library. A fresh
   git worktree won't have it; copy `bin/ffmpeg/` from your main checkout.
+  Servers started through the harness ([helpers/server.mjs](helpers/server.mjs))
+  use that pair as it is: the harness points the installer's download mirror at
+  a dead local port, so they fetch and swap in nothing during a run.
 - **rust-parser** (optional) at `bin/rust-parser/` or `rust-parser/target/release/`.
   Scanner-parity tests skip cleanly when it's absent and fall back to the JS scanner.
 
