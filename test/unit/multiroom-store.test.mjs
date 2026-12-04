@@ -22,6 +22,17 @@ import { createStore, emptyState, whyUnusable, STATE_VERSION, STATE_FILE } from 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Wait for something that happens "shortly after", up to a limit, instead of
+// sleeping a fixed time and hoping. A save is a timer, a temporary file and a
+// rename, and on a busy disk that has outlasted a 120 ms sleep.
+async function until(check, what, limitMs = 5000) {
+  const end = Date.now() + limitMs;
+  while (!(await check())) {
+    if (Date.now() > end) { assert.fail(`${what}: still waiting after ${limitMs} ms`); }
+    await sleep(10);
+  }
+}
+
 let dir;
 beforeEach(async () => { dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-multiroom-store-')); });
 afterEach(async () => { await fs.rm(dir, { recursive: true, force: true }); });
@@ -116,7 +127,8 @@ describe('multiroom store: saving', () => {
     assert.equal(rev, 1);
     assert.equal(store.unsaved, true);
     assert.equal(await exists(file), false, 'not written synchronously');
-    await sleep(120);
+    // The file appears when the rename has happened, so what is read is whole.
+    await until(() => exists(file), 'the save reaching the disk');
     assert.deepEqual(await readJson(file), { version: STATE_VERSION, groups: [{ id: 'g1' }], speakers: [] });
     assert.equal(store.unsaved, false);
   });
