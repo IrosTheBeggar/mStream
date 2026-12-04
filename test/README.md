@@ -46,9 +46,12 @@ folders boot a server and/or generate fixtures, so they need:
 
 - **ffmpeg** at `bin/ffmpeg/` — used to synthesize the fixture library. A fresh
   git worktree won't have it; copy `bin/ffmpeg/` from your main checkout.
-  Servers started through the harness ([helpers/server.mjs](helpers/server.mjs))
-  use that pair as it is: the harness points the installer's download mirror at
-  a dead local port, so they fetch and swap in nothing during a run.
+  Test servers use that pair as it is: the harness
+  ([helpers/server.mjs](helpers/server.mjs)) and the suites that spawn their
+  own server point the installer's download mirror at a dead local port
+  ([helpers/server-env.mjs](helpers/server-env.mjs)), so nothing is fetched or
+  swapped in during a run. A new suite that spawns `cli-boot-wrapper.js` itself
+  has to spread `FFMPEG_OFFLINE_ENV` into its `env` too.
 - **rust-parser** (optional) at `bin/rust-parser/` or `rust-parser/target/release/`.
   Scanner-parity tests skip cleanly when it's absent and fall back to the JS scanner.
 

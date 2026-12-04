@@ -13,6 +13,12 @@
  * such download ends at once and locally. This boots a server whose
  * ffmpegDirectory is empty (the one case that downloads right away) and
  * reads what its installer logged.
+ *
+ * About twenty suites boot a server of their own instead, with a config the
+ * harness does not build. Those servers resolve the same shared pair, so each
+ * suite spreads the same guard (helpers/server-env.mjs) into the environment
+ * it spawns with. That one is read from the sources: a server without the
+ * guard only shows when the pair has no receipt and the server outlives 30 s.
  */
 
 import { describe, before, after, test } from 'node:test';
@@ -20,7 +26,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startServer } from '../helpers/server.mjs';
+
+const TEST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // musl never downloads ffmpeg (it goes straight to the system PATH).
 const isMusl = process.platform === 'linux' && !(process.report?.getReport?.()?.header?.glibcVersionRuntime);
@@ -76,4 +85,22 @@ describe('test harness: a test server cannot fetch ffmpeg', { skip: isMusl && 'm
     const left = fs.existsSync(ffmpegDir) ? fs.readdirSync(ffmpegDir) : [];
     assert.deepEqual(left, [], 'nothing was installed, and no staging directory is left behind');
   });
+});
+
+// A server boot, as the suites write it: the wrapper spawned with a config.
+// (`--boot-probe`, `--help` and a config that cannot parse never reach the
+// installer, so the suites that only run those are not servers here.)
+const BOOTS_A_SERVER = /cli-boot-wrapper\.js['"],\s*['"]-j['"]/;
+const SPREADS_THE_GUARD = /\.\.\.FFMPEG_OFFLINE_ENV\b/;
+
+test('every suite that boots its own server spreads the same guard into its environment', () => {
+  const suites = fs.readdirSync(TEST_ROOT, { recursive: true })
+    .filter((file) => file.endsWith('.test.mjs'))
+    .map((file) => ({ file: file.split(path.sep).join('/'), source: fs.readFileSync(path.join(TEST_ROOT, file), 'utf8') }))
+    .filter(({ source }) => BOOTS_A_SERVER.test(source));
+  assert.ok(suites.length > 0, 'no suite matches the server-boot pattern any more: the pattern has to follow how they spawn');
+
+  const unguarded = suites.filter(({ source }) => !SPREADS_THE_GUARD.test(source)).map(({ file }) => file);
+  assert.deepEqual(unguarded, [],
+    'these spawn cli-boot-wrapper.js without ...FFMPEG_OFFLINE_ENV (test/helpers/server-env.mjs) in the env');
 });
