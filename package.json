@@ -59,6 +59,7 @@
   "homepage": "https://mstream.io/",
   "license": "GPL-3.0",
   "dependencies": {
+    "@noble/ciphers": "^2.4.0",
     "archiver": "^8.0.0",
     "busboy": "^1.6.0",
     "chokidar": "^6.0.0",
