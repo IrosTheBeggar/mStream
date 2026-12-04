@@ -115,7 +115,12 @@ myDropzone.on('error', (err, msg, xhr) => {
 var fileExplorerArray = [];
 // Stores an array of searchable objects
 var currentBrowsingList = [];
-// This variable tracks the state of the explorer column
+// This variable tracks the state of the explorer column. Each entry Back
+// draws again (a folder or an .m3u; an album's, an artist's, a genre's or
+// a playlist's page; the Albums, Artists, Genres, Playlists, Rated,
+// Recently Played, Most Played and Recently Added lists; a search)
+// carries `peer`: the server it is on, null for this one, so Back draws it
+// there (onBackButton). An entry without one leaves the app where it is.
 var programState = [];
 
 let curFileTracker;
@@ -493,7 +498,7 @@ function setBrowserRootPanel(panelKey, showBar) {
 ///////////////// File Explorer
 function loadFileExplorer() {
   setBrowserRootPanel('panel.fileExplorer');
-  programState = [{ state: 'fileExplorer' }];
+  programState = [{ state: 'fileExplorer', peer: peerContext }];
 
   // Reset file explorer vars
   fileExplorerArray = [];
@@ -523,6 +528,7 @@ async function senddir(root) {
       fileExplorerArray.push(response.path.replaceAll('/', ''));
       programState.push({
         state: 'fileExplorer',
+        peer: peerContext,
         previousScroll: 0,
         previousSearch: ''
       });
@@ -622,6 +628,7 @@ function handleDirClick(el){
   fileExplorerArray.push(el.getAttribute('data-directory'));
   programState.push({
     state: 'fileExplorer',
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   });
@@ -717,10 +724,12 @@ async function onFilePlaylistClick(el, entry) {
   try {
     if (!entry) { fileExplorerArray.push(el.getAttribute("data-directory")); }
     // `m3u`: the explorer shows a playlist's songs, no folder to add into
-    // (ytdlExplorerFolder) — Add from YouTube here and its strip go
+    // (ytdlExplorerFolder) — Add from YouTube here and its strip go. The
+    // file is this server's (printdir lists no .m3u on a connected one).
     programState.push(entry || {
       state: 'fileExplorer',
       m3u: true,
+      peer: null,
       previousScroll: document.getElementById('filelist').scrollTop,
       previousSearch: document.getElementById('search_folders').value
     });
@@ -2774,6 +2783,27 @@ async function onBackButton() {
   const thisState = programState.pop();
   const backState = programState[programState.length - 1];
 
+  // The page under is drawn on its own server, the one its entry names
+  // (`peer`; this one for an .m3u, the playlists and the play and rating
+  // lists, which are this server's alone).
+  // A page that followed a song onto another server (the now-playing
+  // card's album or artist, the song window's View album or View artist,
+  // a connected server's search hit) moves the app back onto it first, as
+  // Discover's page comes home: the switcher, the side-nav, the column's
+  // title and the page's Keep a copy header that server's again, its rows
+  // never drawn as the page's. Asked of the page's server instead, a
+  // folder's path is a 404 (and the page that failure puts back,
+  // browseKeepBack, holds Back where it is), a list is that server's own
+  // and a search runs there alone. An entry that names no server leaves
+  // the app where it is (Discover's page comes home itself).
+  const moved = backState.peer !== undefined
+    && (backState.peer ? backState.peer.id : null) !== (peerContext ? peerContext.id : null);
+  if (moved) {
+    peerContext = backState.peer;
+    browseGeneration++;
+    applyServerContext();
+  }
+
   if (backState.state === 'allPlaylists') {
     await getAllPlaylists(undefined);
   } else if (backState.state === 'allAlbums') {
@@ -2791,22 +2821,16 @@ async function onBackButton() {
     // path: a page opened over one (an album from the now-playing card or
     // the song window, an artist) put none on it, and the folder under it
     // is listed again, not its parent.
-    if (thisState.state === 'fileExplorer') { fileExplorerArray.pop(); }
+    const fromPage = thisState.state !== 'fileExplorer';
+    if (!fromPage) { fileExplorerArray.pop(); }
+    // A page opened over the folder drew the column as its own (an
+    // artist's titled it Albums, and senddir titles nothing), and a move
+    // left it the other server's: the explorer's chrome again, its title
+    // the folder's server's. Back from a folder keeps the chrome it is in.
+    if (moved || fromPage) { setBrowserRootPanel('panel.fileExplorer'); }
     if (backState.m3u === true) {
       // An .m3u's songs under it: the playlist read again, its entry put
-      // back as it was (a folder listing of the file is a 404) — on this
-      // server, whose file it is (printdir lists no .m3u on a connected
-      // server). A page that followed a song onto a connected server (the
-      // now-playing card's album or artist, the song window's View album
-      // or View artist) comes home first, as Discover's page does: the
-      // switcher, the column's title and the page's Keep a copy header
-      // this server's again, and the songs never drawn as that server's.
-      if (peerContext) {
-        peerContext = null;
-        browseGeneration++;
-        applyServerContext();
-        setBrowserRootPanel('panel.fileExplorer');
-      }
+      // back as it was (a folder listing of the file is a 404).
       programState.pop();
       await onFilePlaylistClick(null, backState);
     } else {
@@ -2816,12 +2840,27 @@ async function onBackButton() {
     setupSearchPanel(backState.searchTerm, undefined);
   } else if (backState.state === 'album') {
     // An album page under the one left (its window's View artist): drawn
-    // again from what it was opened with, its header and credit too.
+    // again from what it was opened with, its header and credit too. It
+    // titles nothing itself, so after a move the column is the albums'
+    // again, under its own server's name rather than the page left's.
+    if (moved) { setBrowserRootPanel('panel.albums'); }
     programState.pop();
     await getAlbumSongs(backState.name, backState.artist, backState.year, backState.albumArtist, backState);
   } else if (backState.state === 'discovery') {
     // An album opened from the Discover page: back to the page as it was.
     discoveryPanel({ keep: true });
+  } else if (backState.state === 'playlist') {
+    // A playlist's songs under the page left (the now-playing card's
+    // album or artist): read again, its entry put back as it was.
+    programState.pop();
+    await onPlaylistClick(null, backState);
+  } else if (PANELS_BY_STATE[backState.state]) {
+    // A list with no branch of its own here (Rated, Recently Played, Most
+    // Played, Recently Added): drawn again as its nav entry opens it, as a
+    // move between servers draws it. Without this nothing was drawn: the
+    // page left stayed on screen over a stack with nothing under it, and
+    // Back went nowhere.
+    await PANELS_BY_STATE[backState.state]();
   }
 
   // Fill in Search Bar
@@ -2841,7 +2880,8 @@ async function getAllPlaylists() {
   setBrowserRootPanel('panel.playlists');
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `<input class="newPlaylistButton btn green" style="height:24px;" value="${t('label.newPlaylist')}" type="button" onclick="openNewPlaylistModal();">`;
-  programState = [ {state: 'allPlaylists' }];
+  // this server's playlists: a connected server's are never browsed
+  programState = [{ state: 'allPlaylists', peer: null }];
 
   try {
     const response = await MSTREAMAPI.getAllPlaylists();
@@ -2964,15 +3004,19 @@ function renamePlaylist(el) {
   });
 }
 
-async function onPlaylistClick(el) {
+// `entry`: the playlist's programState entry, put back as it was (Back,
+// from a page opened over its songs).
+async function onPlaylistClick(el, entry) {
   try {
-    const playlistname = decodeURIComponent(el.getAttribute('data-playlistname'));
+    const playlistname = entry ? entry.name : decodeURIComponent(el.getAttribute('data-playlistname'));
     document.getElementById('directoryName').innerHTML = 'Playlist: ' + escapeHtml(playlistname);
     document.getElementById('filelist').innerHTML = getLoadingSvg();
     currentBrowsingList = [];
-    programState.push({
+    // this server's playlist: a connected server's are never browsed
+    programState.push(entry || {
       state: 'playlist',
       name: playlistname,
+      peer: null,
       previousScroll: document.getElementById('filelist').scrollTop,
       previousSearch: document.getElementById('localSearchBar').value
     });
@@ -3211,7 +3255,7 @@ async function getAllArtists(opts) {
   // A mood-filter change asks again in place: the bar and its open panel stay.
   if (opts?.refresh) { currentBrowsingList = []; } else { setBrowserRootPanel('panel.artists'); }
   document.getElementById('filelist').innerHTML = getLoadingSvg();
-  programState = [{ state: 'allArtists' }];
+  programState = [{ state: 'allArtists', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -3243,6 +3287,7 @@ function getArtistz(el) {
   programState.push({
     state: 'artist',
     name: artist,
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   });
@@ -3573,7 +3618,7 @@ function showGenreSourceSwitch(active) {
 async function getAllGenres() {
   setBrowserRootPanel('panel.genres');
   document.getElementById('filelist').innerHTML = getLoadingSvg();
-  programState = [{ state: 'allGenres' }];
+  programState = [{ state: 'allGenres', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -3624,6 +3669,7 @@ function getGenreSongsList(el) {
     state: 'genre',
     name: genre,
     source,
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   });
@@ -3669,7 +3715,7 @@ async function getAllAlbums(opts) {
   if (opts?.refresh) { currentBrowsingList = []; } else { setBrowserRootPanel('panel.albums'); }
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   
-  programState = [{ state: 'allAlbums' }];
+  programState = [{ state: 'allAlbums', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -3746,6 +3792,7 @@ async function getAlbumSongs(album, artist, year, albumArtist, entry, compilatio
     albumArtist,
     year,
     compilation: compilation === true,
+    peer: peerContext,
     previousScroll: document.getElementById('filelist').scrollTop,
     previousSearch: document.getElementById('localSearchBar').value
   };
@@ -3794,7 +3841,8 @@ async function getRatedSongs(opts) {
   // A mood-filter change asks again in place: the bar and its open panel stay.
   if (opts?.refresh) { currentBrowsingList = []; } else { setBrowserRootPanel('panel.starred'); }
   document.getElementById('filelist').innerHTML = getLoadingSvg();
-  programState = [{ state: 'allRated' }];
+  // this server's ratings: a connected server's are never browsed
+  programState = [{ state: 'allRated', peer: null }];
 
   const gen = browseGeneration;
   try {
@@ -3845,12 +3893,14 @@ function getRecentlyPlayed() {
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `Get last &nbsp;&nbsp;<input onkeydown="submitRecentlyPlayed();" onfocusout="redoRecentlyPlayed();" id="recently-played-limit" class="recently-added-input" type="number" min="1" step="1" value="100">&nbsp;&nbsp; ${t('label.getLastSongs', { count: 2 })}`;
 
-  redoRecentlyPlayed();
+  // (awaited by Back, which puts the list's scroll back once it is drawn)
+  return redoRecentlyPlayed();
 }
 
 async function redoRecentlyPlayed() {
   currentBrowsingList = [];
-  programState = [{ state: 'recentlyPlayed'}];
+  // this server's plays: a connected server's are never browsed
+  programState = [{ state: 'recentlyPlayed', peer: null }];
 
   const gen = browseGeneration;
   try {
@@ -3900,12 +3950,14 @@ function getMostPlayed() {
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `Get last &nbsp;&nbsp;<input onkeydown="submitMostPlayed();" onfocusout="redoMostPlayed();" id="most-played-limit" class="recently-added-input" type="number" min="1" step="1" value="100">&nbsp;&nbsp; ${t('label.getLastSongs', { count: 2 })}`;
 
-  redoMostPlayed();
+  // (awaited by Back, which puts the list's scroll back once it is drawn)
+  return redoMostPlayed();
 }
 
 async function redoMostPlayed() {
   currentBrowsingList = [];
-  programState = [{ state: 'mostPlayed'}];
+  // this server's plays: a connected server's are never browsed
+  programState = [{ state: 'mostPlayed', peer: null }];
 
   const gen = browseGeneration;
   try {
@@ -3955,14 +4007,15 @@ function getRecentlyAdded() {
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `Get last &nbsp;&nbsp;<input onkeydown="submitRecentlyAdded();" onfocusout="redoRecentlyAdded();" id="recently-added-limit" class="recently-added-input" type="number" min="1" step="1" value="100">&nbsp;&nbsp; ${t('label.getLastSongs', { count: 2 })}`;
 
-  redoRecentlyAdded();
+  // (awaited by Back, which puts the list's scroll back once it is drawn)
+  return redoRecentlyAdded();
 }
 
 async function redoRecentlyAdded() {
   // asked again from the page itself (its limit): the page held as it is
   browseKeepHold(false);
   currentBrowsingList = [];
-  programState = [{ state: 'recentlyAdded' }];
+  programState = [{ state: 'recentlyAdded', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
@@ -4178,11 +4231,11 @@ function openFileExplorerAt(parts) {
   const nav = document.querySelector('.side-nav-item[data-panel="fileExplorer"]');
   if (nav) { nav.classList.add('select'); }
   setBrowserRootPanel('panel.fileExplorer');
-  programState = [{ state: 'fileExplorer' }];
+  programState = [{ state: 'fileExplorer', peer: null }];
   fileExplorerArray = [];
   for (const part of parts) {
     fileExplorerArray.push(part);
-    programState.push({ state: 'fileExplorer', previousScroll: 0, previousSearch: '' });
+    programState.push({ state: 'fileExplorer', peer: null, previousScroll: 0, previousSearch: '' });
   }
   // (awaited by Add from YouTube's Show in folder, which rings the row)
   return senddir();
@@ -9658,7 +9711,7 @@ const searchMap = {
 function setupSearchPanel(searchTerm) {
   setBrowserRootPanel('panel.searchDB');
   document.getElementById('local_search_btn').style.display = 'none';
-  programState = [{ state: 'searchPanel' }];
+  programState = [{ state: 'searchPanel', peer: peerContext }];
 
   let valString = '';
   // escapeHtml matters: searchTerm is the user's PREVIOUS query replayed
