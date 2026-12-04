@@ -54,7 +54,14 @@
  *     this server and titled as its own (Sam was asked, and it read "Sam ·
  *     Albums"); the other way round, onto that server again. An album's
  *     page, which titles nothing itself, takes the albums' title on its
- *     own server. Within one server Back never moves.
+ *     own server. Within one server Back never moves;
+ *   - Back onto Rated, Recently Played, Most Played or Recently Added,
+ *     which had no branch (the page left stayed on screen over a stack
+ *     with nothing under it, and Back went nowhere), draws the list again
+ *     as its nav entry opens it, under its own title and on its own
+ *     server (this server's, but for Recently Added), and puts its scroll
+ *     back once it is drawn; onto a playlist's page, the playlist is read
+ *     again, its entry as it was, then the Playlists under it.
  *
  * m.js's own Dropzone block runs over a stub Dropzone that keeps its
  * handlers, as webapp-transfer-toasts.test.mjs runs its 'error' handler.
@@ -122,6 +129,15 @@ function findFn(name) {
   throw new Error(`could not find the end of ${name}()`);
 }
 
+// …and its top-level object consts (webapp-panel-title.test.mjs's
+// sliceConst).
+function findConst(name) {
+  const lines = SRC.split('\n');
+  const start = lines.findIndex((l) => l.startsWith(`const ${name} = {`));
+  assert.ok(start >= 0, `m.js no longer defines const ${name} at top level — update this test`);
+  return lines.slice(start, lines.indexOf('};', start) + 1).join('\n');
+}
+
 const settle = async () => { for (let i = 0; i < 5; i++) { await new Promise((r) => setImmediate(r)); } };
 const IN_FOLDER = ['demo', 'ALM', 'Free Instrumentals Vol.1'];
 const elWith = (attrs) => ({ getAttribute: (n) => (n in attrs ? attrs[n] : null), hasAttribute: (n) => n in attrs });
@@ -144,11 +160,13 @@ const WAYS_IN = ['upload_btn', 'mkdir_btn', 'ytdl_btn', 'ytdl_strip'];
 const COLUMN_IDS = ['directory_bar', 'directoryName', 'filelist', 'localSearchBar', 'search_folders', 'upload-progress-inner',
   'upload_filepath', 'upload_file_input', 'torrent_file_input', 'torrent_magnet', 'torrent_directory', 'torrent_file_name',
   'torrent_destination_preview', 'torrent_preflight_msg', 'torrent_rename_root', 'mkdir_filepath', 'mkdir_name', 'mkdir_submit',
-  'local_search_btn', 'browse-head', 'pop-f', 'live-playlist-select', 'search-term', ...WAYS_IN];
+  'local_search_btn', 'browse-head', 'pop-f', 'live-playlist-select', 'search-term', 'recently-played-limit', 'most-played-limit',
+  'recently-added-limit', 'playlist_name', ...WAYS_IN];
 const COLUMN_FNS = ['peerOf', 'adoptPeer', 'browseApi', 'setBrowserRootPanel', 'loadFileExplorer', 'getFileExplorerPath', 'senddir', 'handleDirClick',
   'onFilePlaylistClick', 'getAlbumsOnClick', 'getAlbumSongs', 'getArtistz', 'getArtistsAlbums', 'getGenreSongsList', 'getGenreSongs', 'getAllAlbums',
-  'getAllArtists', 'getAllGenres', 'getAllPlaylists', 'setupSearchPanel', 'federatedSearchOffered', 'onBackButton', 'ytdlServerAllows', 'ytdlAllowed',
-  'ytdlExplorerFolder', 'ytdlRefreshExplorer', 'openUploadModal', 'handleFileUpload', 'openMkdirModal', 'submitMkdir'];
+  'getAllArtists', 'getAllGenres', 'getAllPlaylists', 'onPlaylistClick', 'getRatedSongs', 'getRecentlyPlayed', 'redoRecentlyPlayed', 'getMostPlayed',
+  'redoMostPlayed', 'getRecentlyAdded', 'redoRecentlyAdded', 'setupSearchPanel', 'federatedSearchOffered', 'onBackButton', 'ytdlServerAllows',
+  'ytdlAllowed', 'ytdlExplorerFolder', 'ytdlRefreshExplorer', 'openUploadModal', 'handleFileUpload', 'openMkdirModal', 'submitMkdir'];
 // What a browse call answers (m.js's browseApi, this server's or a
 // connected one's): an empty list of its kind.
 const BROWSE_ANSWERS = { albums: { albums: [] }, artists: { artists: [] }, genres: { genres: [] }, artistAlbums: { albums: [] }, albumSongs: [], genreSongs: [] };
@@ -199,6 +217,8 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
   };
   const els = Object.fromEntries(COLUMN_IDS.map((id) => [id, node()]));
   WAYS_IN.forEach((id) => els[id].classes.add('super-hide'));
+  // the lists' "Get last" fields, as their pages write them
+  ['recently-played-limit', 'most-played-limit', 'recently-added-limit'].forEach((id) => { els[id].value = '100'; });
   // a connected server's page header (#browse-head), and the column's
   // title: the h5 and the phone's tab (panel_one_name)
   els['browse-head'].classes.add('super-hide');
@@ -224,6 +244,12 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
     return slow ? new Promise((done) => late.push(() => done(answer))) : Promise.resolve(answer);
   };
   const peerName = (id) => (id === SAM.id ? SAM.name : `peer ${id}`);
+  // a list that is not a browse call (the ratings and plays, this
+  // server's alone; Recently Added, either server's), answered empty
+  const list = (name, by) => {
+    answered.push([name, by]);
+    return slow ? new Promise((done) => late.push(() => done([]))) : Promise.resolve([]);
+  };
   const dz = { files: [], on: (type, fn) => { dz.handlers[type] = fn; }, handlers: {} };
   // as Dropzone's own addFile: the file is taken, then 'addedfile'
   dz.addFile = (file) => { dz.files.push(file); dz.handlers.addedfile(file); };
@@ -248,9 +274,15 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
       mkdir: (dir) => { asked.push(['mkdir', dir]); return Promise.resolve({}); },
       // the playlists are this server's alone
       getAllPlaylists: () => { answered.push(['playlists', 'this server']); return Promise.resolve([]); },
+      loadPlaylist: (name) => { asked.push(['playlist', name]); return list('playlist', 'this server'); },
+      getRated: () => list('rated', 'this server'),
+      getRecentlyPlayed: () => list('recentlyPlayed', 'this server'),
+      getMostPlayed: () => list('mostPlayed', 'this server'),
+      getRecentlyAdded: () => list('recentlyAdded', 'this server'),
       ...Object.fromEntries(Object.keys(BROWSE_ANSWERS).map((name) => [name, () => serve(name, 'this server')])),
       peer: {
         dirparser: (id, dir) => { asked.push(['folder', dir]); return listing(peerName(id), dir); },
+        recentlyAdded: (id) => list('recentlyAdded', peerName(id)),
         ...Object.fromEntries(Object.keys(BROWSE_ANSWERS).map((name) => [name, (id) => serve(name, peerName(id))])),
       },
     },
@@ -269,6 +301,8 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
     albumCredit: () => ({ albumArtist: null, line: null }), artistsBody: () => ({}), moodFilterBody: () => null, showMoodFilters: noop,
     localIgnoreVPaths: () => undefined, preferredGenreSource: () => 'tag', showGenreSourceSwitch: noop, browseKeepCards: noop,
     browseKeepObserve: noop, browseArtistHead: () => showHead(true), VUEPLAYERCORE: { playlists: [] }, searchToggles: {},
+    artImgAttr: () => '', moodSorted: (_list, songs) => songs, songListMoods: () => false, renderFileWithMetadataHtml: () => '',
+    browseKeepHold: noop, MSTREAMPLAYER: { ignoreVPaths: {} },
     YTDLUI: { renderStrip: noop, unmountPanel: noop },
     Event: class { constructor(type) { this.type = type; } },
   };
@@ -297,11 +331,13 @@ function makeColumn({ dirs = IN_FOLDER, peer = null, server = {}, slow = false }
     }
     ${BLOCK}
     ${COLUMN_FNS.map(findFn).join('\n')}
+    ${findConst('PANELS_BY_STATE')}
     return {
       ${COLUMN_FNS.join(', ')},
       peer: () => peerContext,
       dirs: () => fileExplorerArray.slice(),
       state: () => programState.map((s) => s.state + (s.m3u === true ? ' .m3u' : '')),
+      top: () => structuredClone(programState[programState.length - 1]),
     };
   `)(...Object.values(globals));
   // the bar's Upload and Create Folder that show; the column's last list;
@@ -765,6 +801,118 @@ describe('Back onto a list or a page, across servers', () => {
         assert.deepEqual([c.moves, c.answered.at(-1), c.title(), c.S.state().at(-1)], [[], [asks, by], columnTitle(key, peer), state],
           `${by}'s album over ${under} on ${by}`);
       }
+    }
+  });
+});
+
+describe('Back onto Rated, Recently Played, Most Played, Recently Added or a playlist\'s page', () => {
+  const openAlbum = async (c, peer) => { c.S.getAlbumsOnClick(nowPlayingAlbum(peer)); await settle(); };
+  const openArtist = async (c, peer) => { c.S.getArtistz(nowPlayingArtist(peer)); await settle(); };
+  // Each list as its nav entry opens it: [the list, open, what it asks,
+  // its title's key, its state]
+  const LISTS = [
+    ['Rated', (c) => c.S.getRatedSongs(), 'rated', 'panel.starred', 'allRated'],
+    ['Recently Played', (c) => c.S.getRecentlyPlayed(), 'recentlyPlayed', 'panel.recentlyPlayed', 'recentlyPlayed'],
+    ['Most Played', (c) => c.S.getMostPlayed(), 'mostPlayed', 'panel.mostPlayed', 'mostPlayed'],
+    ['Recently Added', (c) => c.S.getRecentlyAdded(), 'recentlyAdded', 'panel.recentlyAdded', 'recentlyAdded'],
+  ];
+  // The column's list as a browser keeps it: drawing it again starts it
+  // at the top (the spinner is short), and each draw and scroll is logged.
+  const watchList = (c) => {
+    const log = [];
+    let html = c.els.filelist.innerHTML;
+    let top = c.els.filelist.scrollTop;
+    Object.defineProperty(c.els.filelist, 'innerHTML', { get: () => html, set: (v) => { html = v; top = 0; log.push('draw'); } });
+    Object.defineProperty(c.els.filelist, 'scrollTop', { get: () => top, set: (v) => { top = v; log.push(`scroll ${v}`); } });
+    return log;
+  };
+
+  test('the list under the page left (an album or an artist from the now-playing card) drawn again as its nav entry opens it, where it was left — Back no longer stays on the page', async () => {
+    for (const [list, open, asks, key, state] of LISTS) {
+      for (const [page, follow] of [['an album', (c) => openAlbum(c)], ['an artist', (c) => openArtist(c)]]) {
+        const where = `${page} over ${list}`;
+        const c = makeColumn({ dirs: [] });
+        await open(c);
+        await settle();
+        c.els.filelist.scrollTop = 130;
+        await follow(c);
+        await c.S.onBackButton();
+        await settle();
+        assert.deepEqual([c.answered.at(-1), c.title(), c.S.state(), c.els.filelist.scrollTop, c.moves],
+          [[asks, 'this server'], columnTitle(key, null), [state], 130, []], `${where}: Back asks for the list again and draws it under its own title, where it was left`);
+        await c.S.onBackButton();
+        assert.deepEqual(c.S.state(), [state], `${where}: the list is the root; a further Back stays on it`);
+      }
+    }
+  });
+
+  test('Back waits for the list before it puts the list\'s scroll back', async () => {
+    for (const [list, open] of LISTS) {
+      const c = makeColumn({ dirs: [], slow: true });
+      open(c);
+      await settle();
+      c.land();
+      await settle();
+      c.els.filelist.scrollTop = 130;
+      c.S.getAlbumsOnClick(nowPlayingAlbum());
+      await settle();
+      c.land();
+      await settle();
+      const log = watchList(c);
+      const back = c.S.onBackButton();
+      await settle();
+      c.land();
+      await back;
+      assert.deepEqual([c.els.filelist.scrollTop, log.slice(log.lastIndexOf('draw'))], [130, ['draw', 'scroll 130']],
+        `${list}: the list drawn, then its scroll put back (${log.join(', ')})`);
+    }
+  });
+
+  test('from a page that followed a song onto a connected server: home first for this server\'s own lists; Recently Added on its own server', async () => {
+    for (const [list, open, asks, key, state] of LISTS) {
+      const c = makeColumn({ dirs: [] });
+      await open(c);
+      await settle();
+      await openAlbum(c, SAM);
+      await c.S.onBackButton();
+      await settle();
+      assert.deepEqual([c.S.peer(), c.moves, c.answered.at(-1), c.title(), c.S.state()],
+        [null, ['Sam', 'this server'], [asks, 'this server'], columnTitle(key, null), [state]],
+        `Sam's album over ${list}: Back moves the app home, then draws this server's ${list}`);
+    }
+    // Sam's Recently Added (a connected server's own list), this server's
+    // album over it
+    const sam = makeColumn({ dirs: [], peer: SAM });
+    await sam.S.getRecentlyAdded();
+    await settle();
+    await openAlbum(sam);
+    await sam.S.onBackButton();
+    await settle();
+    assert.deepEqual([sam.S.peer(), sam.moves, sam.answered.at(-1), sam.title()],
+      [SAM, ['this server', 'Sam'], ['recentlyAdded', 'Sam'], columnTitle('panel.recentlyAdded', SAM)], 'Sam\'s Recently Added again, on Sam');
+  });
+
+  test('a playlist\'s page under the page left: read again, its entry as it was (this server\'s); the next Back, the Playlists where they were left', async () => {
+    for (const [page, follow, moves] of [['this server\'s album', (c) => openAlbum(c), []], ['Sam\'s album', (c) => openAlbum(c, SAM), ['Sam', 'this server']]]) {
+      const c = makeColumn({ dirs: [] });
+      await c.S.getAllPlaylists();
+      await settle();
+      c.els.filelist.scrollTop = 70;
+      await c.S.onPlaylistClick(elWith({ 'data-playlistname': encodeURIComponent('Road trip') }));
+      await settle();
+      const entry = c.S.top();
+      assert.deepEqual([entry.state, entry.name, entry.peer, entry.previousScroll], ['playlist', 'Road trip', null, 70], 'the playlist\'s entry, this server\'s');
+      c.els.filelist.scrollTop = 40;
+      await follow(c);
+      await c.S.onBackButton();
+      await settle();
+      assert.deepEqual([c.S.peer(), c.moves, c.asked.filter(([kind]) => kind === 'playlist'), c.els.directoryName.innerHTML, c.S.state(), c.S.top(), c.els.filelist.scrollTop],
+        [null, moves, [['playlist', 'Road trip'], ['playlist', 'Road trip']], 'Playlist: Road trip', ['allPlaylists', 'playlist'], entry, 40],
+        `${page} over the playlist: Back reads the playlist again (on this server), its entry as it was, where it was left`);
+      await c.S.onBackButton();
+      await settle();
+      assert.deepEqual([c.answered.at(-1), c.title(), c.S.state(), c.els.filelist.scrollTop],
+        [['playlists', 'this server'], columnTitle('panel.playlists', null), ['allPlaylists'], 70], `${page}: the next Back, the Playlists, where they were left`);
     }
   });
 });

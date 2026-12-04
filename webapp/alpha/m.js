@@ -116,10 +116,11 @@ var fileExplorerArray = [];
 // Stores an array of searchable objects
 var currentBrowsingList = [];
 // This variable tracks the state of the explorer column. Each entry Back
-// draws again (a folder or an .m3u, an album's, an artist's or a genre's
-// page, the Albums, Artists, Genres and Playlists lists, a search) carries
-// `peer`: the server it is on, null for this one, so Back draws it there
-// (onBackButton). An entry without one leaves the app where it is.
+// draws again (a folder or an .m3u; an album's, an artist's, a genre's or
+// a playlist's page; the Albums, Artists, Genres, Playlists, Rated,
+// Recently Played, Most Played and Recently Added lists; a search)
+// carries `peer`: the server it is on, null for this one, so Back draws it
+// there (onBackButton). An entry without one leaves the app where it is.
 var programState = [];
 
 let curFileTracker;
@@ -2783,7 +2784,8 @@ async function onBackButton() {
   const backState = programState[programState.length - 1];
 
   // The page under is drawn on its own server, the one its entry names
-  // (`peer`; an .m3u's and Playlists' are this one, whose files they are).
+  // (`peer`; this one for an .m3u, the playlists and the play and rating
+  // lists, which are this server's alone).
   // A page that followed a song onto another server (the now-playing
   // card's album or artist, the song window's View album or View artist,
   // a connected server's search hit) moves the app back onto it first, as
@@ -2847,6 +2849,18 @@ async function onBackButton() {
   } else if (backState.state === 'discovery') {
     // An album opened from the Discover page: back to the page as it was.
     discoveryPanel({ keep: true });
+  } else if (backState.state === 'playlist') {
+    // A playlist's songs under the page left (the now-playing card's
+    // album or artist): read again, its entry put back as it was.
+    programState.pop();
+    await onPlaylistClick(null, backState);
+  } else if (PANELS_BY_STATE[backState.state]) {
+    // A list with no branch of its own here (Rated, Recently Played, Most
+    // Played, Recently Added): drawn again as its nav entry opens it, as a
+    // move between servers draws it. Without this nothing was drawn: the
+    // page left stayed on screen over a stack with nothing under it, and
+    // Back went nowhere.
+    await PANELS_BY_STATE[backState.state]();
   }
 
   // Fill in Search Bar
@@ -2990,15 +3004,19 @@ function renamePlaylist(el) {
   });
 }
 
-async function onPlaylistClick(el) {
+// `entry`: the playlist's programState entry, put back as it was (Back,
+// from a page opened over its songs).
+async function onPlaylistClick(el, entry) {
   try {
-    const playlistname = decodeURIComponent(el.getAttribute('data-playlistname'));
+    const playlistname = entry ? entry.name : decodeURIComponent(el.getAttribute('data-playlistname'));
     document.getElementById('directoryName').innerHTML = 'Playlist: ' + escapeHtml(playlistname);
     document.getElementById('filelist').innerHTML = getLoadingSvg();
     currentBrowsingList = [];
-    programState.push({
+    // this server's playlist: a connected server's are never browsed
+    programState.push(entry || {
       state: 'playlist',
       name: playlistname,
+      peer: null,
       previousScroll: document.getElementById('filelist').scrollTop,
       previousSearch: document.getElementById('localSearchBar').value
     });
@@ -3823,7 +3841,8 @@ async function getRatedSongs(opts) {
   // A mood-filter change asks again in place: the bar and its open panel stay.
   if (opts?.refresh) { currentBrowsingList = []; } else { setBrowserRootPanel('panel.starred'); }
   document.getElementById('filelist').innerHTML = getLoadingSvg();
-  programState = [{ state: 'allRated' }];
+  // this server's ratings: a connected server's are never browsed
+  programState = [{ state: 'allRated', peer: null }];
 
   const gen = browseGeneration;
   try {
@@ -3874,12 +3893,14 @@ function getRecentlyPlayed() {
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `Get last &nbsp;&nbsp;<input onkeydown="submitRecentlyPlayed();" onfocusout="redoRecentlyPlayed();" id="recently-played-limit" class="recently-added-input" type="number" min="1" step="1" value="100">&nbsp;&nbsp; ${t('label.getLastSongs', { count: 2 })}`;
 
-  redoRecentlyPlayed();
+  // (awaited by Back, which puts the list's scroll back once it is drawn)
+  return redoRecentlyPlayed();
 }
 
 async function redoRecentlyPlayed() {
   currentBrowsingList = [];
-  programState = [{ state: 'recentlyPlayed'}];
+  // this server's plays: a connected server's are never browsed
+  programState = [{ state: 'recentlyPlayed', peer: null }];
 
   const gen = browseGeneration;
   try {
@@ -3929,12 +3950,14 @@ function getMostPlayed() {
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `Get last &nbsp;&nbsp;<input onkeydown="submitMostPlayed();" onfocusout="redoMostPlayed();" id="most-played-limit" class="recently-added-input" type="number" min="1" step="1" value="100">&nbsp;&nbsp; ${t('label.getLastSongs', { count: 2 })}`;
 
-  redoMostPlayed();
+  // (awaited by Back, which puts the list's scroll back once it is drawn)
+  return redoMostPlayed();
 }
 
 async function redoMostPlayed() {
   currentBrowsingList = [];
-  programState = [{ state: 'mostPlayed'}];
+  // this server's plays: a connected server's are never browsed
+  programState = [{ state: 'mostPlayed', peer: null }];
 
   const gen = browseGeneration;
   try {
@@ -3984,14 +4007,15 @@ function getRecentlyAdded() {
   document.getElementById('filelist').innerHTML = getLoadingSvg();
   document.getElementById('directoryName').innerHTML = `Get last &nbsp;&nbsp;<input onkeydown="submitRecentlyAdded();" onfocusout="redoRecentlyAdded();" id="recently-added-limit" class="recently-added-input" type="number" min="1" step="1" value="100">&nbsp;&nbsp; ${t('label.getLastSongs', { count: 2 })}`;
 
-  redoRecentlyAdded();
+  // (awaited by Back, which puts the list's scroll back once it is drawn)
+  return redoRecentlyAdded();
 }
 
 async function redoRecentlyAdded() {
   // asked again from the page itself (its limit): the page held as it is
   browseKeepHold(false);
   currentBrowsingList = [];
-  programState = [{ state: 'recentlyAdded' }];
+  programState = [{ state: 'recentlyAdded', peer: peerContext }];
 
   const gen = browseGeneration;
   try {
