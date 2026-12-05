@@ -24,7 +24,7 @@
 
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,13 +59,31 @@ function run(execPath, args, { timeoutMs = 60000 } = {}) {
   });
 }
 
+// The command line of a live process, or '' when it cannot be had.
+function commandLineOf(pid) {
+  const [cmd, args] = process.platform === 'win32'
+    ? ['powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`]]
+    : ['ps', ['-o', 'args=', '-p', String(pid)]];
+  const found = spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  return found.status === 0 ? String(found.stdout) : '';
+}
+
 function scenario(execPath) {
   let dir;
   const strays = [];   // pids to make sure of at the end, whatever a test did
 
   before(async () => { dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-multiroom-int-')); });
   after(async () => {
-    for (const pid of strays) { if (alive(pid)) { try { process.kill(pid); } catch (_err) { /* gone meanwhile */ } } }
+    // A pid is only a number. An engine that has gone leaves its number free,
+    // and by now the system may have given it to another process, a test file
+    // running beside this one among them. So one that is alive is ended only
+    // if it is still an engine of THIS run: every engine started here was
+    // handed a data directory under `dir`, and that is on its command line.
+    const mine = path.basename(dir);
+    for (const pid of strays) {
+      if (!alive(pid) || !commandLineOf(pid).includes(mine)) { continue; }
+      try { process.kill(pid); } catch (_err) { /* gone meanwhile */ }
+    }
     await fs.rm(dir, { recursive: true, force: true });
   });
 
@@ -191,8 +209,13 @@ function scenario(execPath) {
     assert.equal(r.engine.pid, r.pid);
     assert.equal(r.engine.stateSource, 'missing');
     assert.equal(r.goneAfterStop, true);
-    // the engine created its data directory where the plan says it lives, and wrote nothing yet
-    assert.deepEqual(await fs.readdir(path.join(dbDirectory, 'multiroom')), []);
+    // the engine created its data directory where the plan says it lives. Its
+    // identity key is there from the first start; no state has been saved yet
+    assert.deepEqual(await fs.readdir(path.join(dbDirectory, 'multiroom')), ['identity.json']);
+    // ... which is the server's private key: readable by its owner and nobody else, whichever runtime wrote it
+    if (process.platform !== 'win32') {
+      assert.equal((await fs.stat(path.join(dbDirectory, 'multiroom', 'identity.json'))).mode & 0o777, 0o600);
+    }
     assert.doesNotMatch(r.logs.join('\n'), /unexpected engine output|error:/);
   });
 

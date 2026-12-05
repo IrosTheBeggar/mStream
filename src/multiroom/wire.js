@@ -66,11 +66,12 @@ function textBytes(value, name) {
   return typeof value === 'string' ? Buffer.from(value, 'utf8') : asBuffer(value, name);
 }
 
-// Text from the peer on its way into an error message: cut short, quoted, and
-// with everything but printable ASCII spelled as an escape, so it can neither
-// forge a log line nor drive a terminal. What is not text is not converted to
-// it: a parsed object decides for itself what String() does with it.
-function quoted(text) {
+// Text from the peer on its way into an error message or a log line: cut
+// short, quoted, and with everything but printable ASCII spelled as an escape,
+// so it can neither forge a log line nor drive a terminal. What is not text is
+// not converted to it: a parsed object decides for itself what String() does
+// with it.
+export function quoted(text) {
   if (typeof text !== 'string') { return 'something that is not text'; }
   return JSON.stringify(text.slice(0, 64)).replace(/[^\x20-\x7e]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
@@ -91,9 +92,11 @@ const validUtf8 = typeof buffer.isUtf8 === 'function'
 export const MAX_JSON_DEPTH = 64;
 
 // How deep the brackets of a JSON text nest, read off the bytes without
-// parsing. Brackets inside strings do not count. For text that is not JSON the
-// answer means nothing, and JSON.parse refuses it next anyway.
-function nestingDepth(bytes) {
+// parsing: 1 for an object or list with nothing nested in it, as the spec
+// counts a message's levels. Brackets inside strings do not count. For text
+// that is not JSON the answer means nothing, and JSON.parse refuses it next
+// anyway.
+export function nestingDepth(bytes) {
   let depth = 0;
   let deepest = 0;
   let inString = false;

@@ -9,6 +9,7 @@ import * as config from '../state/config.js';
 import * as db from '../db/manager.js';
 import { joiValidate } from '../util/validation.js';
 import WebError from '../util/web-error.js';
+import { isSendspinPath } from '../multiroom/relay-protocol.js';
 
 // list of currently connected clients (users)
 const clients = {};
@@ -37,23 +38,32 @@ const allowedCommands = [
 // never completes its reboot step — user-visible as "server stopped
 // but never came back up".
 let wss = null;
+// The public listener and the 'upgrade' handler this module put on it, so
+// stop() can take the handler off again: a soft reboot may keep the listener.
+let attached = null;
 
 export function stop() {
+  if (attached) { attached.server.off('upgrade', attached.onUpgrade); attached = null; }
   if (!wss) { return; }
   try {
     // Gracefully ask every open connection to close, then terminate
     // any stragglers after a short grace period so reboot isn't
     // blocked by a misbehaving client.
     for (const client of wss.clients) {
-      try { client.close(); } catch (_) {}
+      try { client.close(); } catch (err) { winston.debug(`WebSocket client did not close cleanly: ${err.message}`); }
     }
     wss.close();
-  } catch (_) {}
+  } catch (err) {
+    winston.warn(`WebSocket server did not stop cleanly: ${err.message}`);
+  }
   wss = null;
 }
 
 export function setupAfterAuth(mstream, server) {
-  wss = new WebSocketServer({ server: server, verifyClient: (info, cb) => {
+  // noServer: this module routes the upgrades itself (below), because the
+  // public listener now has two WebSocket endpoints. Handed the listener, ws
+  // would answer every upgrade on it, the multiroom relay's included.
+  wss = new WebSocketServer({ noServer: true, verifyClient: (info, cb) => {
     try {
       let decoded;
       const allUsers = db.getAllUsers ? db.getAllUsers() : [];
@@ -80,14 +90,23 @@ export function setupAfterAuth(mstream, server) {
     }
   }});
 
-  // ws forwards the wrapped HTTP server's 'error' events onto the wss (and
-  // adds its own). With no listener here, that re-emit throws mid-dispatch —
-  // killing the process before server.js's own 'error' handler (registered
-  // after this setup runs) ever sees the original event. Log only: fatal
-  // server errors are the HTTP handler's job.
+  // An 'error' on the wss with no listener would throw mid-dispatch and kill
+  // the process. Log only: fatal server errors are the HTTP handler's job.
   wss.on('error', (err) => {
     winston.error(`WebSocket server error: ${err.message}`);
   });
+
+  // Every WebSocket upgrade on the public listener is the jukebox's, except
+  // /sendspin, which belongs to the multiroom relay (src/api/multiroom.js) and
+  // is left untouched here for its handler to take.
+  if (attached) { attached.server.off('upgrade', attached.onUpgrade); }   // never two handlers for one upgrade
+  const active = wss;
+  const onUpgrade = (req, socket, head) => {
+    if (isSendspinPath(req.url)) { return; }
+    active.handleUpgrade(req, socket, head, (connection) => { active.emit('connection', connection, req); });
+  };
+  server.on('upgrade', onUpgrade);
+  attached = { server, onUpgrade };
 
   wss.on('connection', (connection, req) => {
     const code = nanoid(8);

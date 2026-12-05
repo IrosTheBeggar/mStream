@@ -14,6 +14,8 @@
  *     a 503, whichever way it failed
  *   - an engine that never reports ready is killed, and that failed start is
  *     the caller's error, not the start of a retry loop
+ *   - relayTarget(), where speakers connect, is the port and secret of the
+ *     engine running NOW; an engine that does not say where is handed none
  *   - an engine that WAS running and died is brought back on a backoff ladder,
  *     including when the restart itself fails; a stop ends that for good
  *   - stop() asks politely (closes stdin), waits, kills an engine that will
@@ -76,7 +78,12 @@ class FakeEngine extends EventEmitter {
         if (self.options.exitsOnStdinEnd) { setImmediate(() => self.exit(0)); }
       },
     });
-    if (this.options.ready) { setImmediate(() => this.say({ event: 'ready', pid: this.pid, protocol: 1, state: 'missing' })); }
+    // Where this engine says it takes speakers. options.relay replaces it: null
+    // leaves it out of the ready event, anything else is sent as given.
+    this.relay = { port: 20000 + (this.pid % 20000), secret: `relay-secret-of-${this.pid}` };
+    const ready = { event: 'ready', pid: this.pid, protocol: 1, state: 'missing' };
+    if (this.options.relay === undefined) { ready.relay = this.relay; } else if (this.options.relay !== null) { ready.relay = this.options.relay; }
+    if (this.options.ready) { setImmediate(() => this.say(ready)); }
   }
   say(message) { if (!this.exited) { this.stdout.write(encodeLine(message)); } }
   onRequest(m) {
@@ -87,9 +94,10 @@ class FakeEngine extends EventEmitter {
     else if (m.cmd === 'hang') { /* never answers */ }
     else { this.say({ id: m.id, ok: false, error: `unknown command: ${m.cmd}` }); }
   }
-  kill() {
+  kill(signal = 'SIGTERM') {
     this.killed = true;
-    if (this.options.exitsOnKill) { setImmediate(() => this.exit(null, 'SIGTERM')); }
+    this.killSignal = signal;
+    if (this.options.exitsOnKill) { setImmediate(() => this.exit(null, signal)); }
     return true;
   }
   // The process ends: its pipes close, then 'close' fires.
@@ -258,10 +266,97 @@ describe('multiroom lifecycle: starting and asking', () => {
     });
     assert.equal(spawned.length, 1, 'no retry loop for an engine that never came up');
     assert.equal(spawned[0].engine.killed, true);
+    assert.equal(spawned[0].engine.killSignal, 'SIGKILL', 'not a signal an engine stuck in its start-up could put off');
     assert.equal(logs.warn.some((l) => /did not report ready within 80 ms/.test(l)), true);
     assert.equal(c.status().recovering, false);
     // the next request is a fresh attempt
     assert.equal((await c.request('ping')).pong, true);
+    assert.equal(spawned.length, 2);
+    await c.stop();
+  });
+});
+
+describe('multiroom lifecycle: where speakers connect', () => {
+  const targetOf = (fake) => ({ host: '127.0.0.1', port: fake.relay.port, secret: fake.relay.secret });
+  const GOOD_SECRET = 'a-secret-of-the-right-kind';
+
+  test('relayTarget() starts the engine and gives its loopback port and secret', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    const [a, b] = await Promise.all([c.relayTarget(), c.relayTarget()]);
+    assert.equal(spawned.length, 1, 'two speakers arriving together share one spawn');
+    assert.deepEqual(a, targetOf(spawned[0].engine));
+    assert.deepEqual(b, a);
+    assert.deepEqual(await c.relayTarget(), a, 'and a third finds the engine up');
+    assert.equal(spawned.length, 1);
+    await c.stop();
+  });
+
+  test('off means off for speakers too: a 503, and nothing is spawned', async () => {
+    const { deps, spawned } = makeDeps({ enabled: () => false });
+    const c = createController(deps);
+    await assert.rejects(c.relayTarget(), (err) => is503(err) && /turned off/.test(err.message));
+    assert.equal(spawned.length, 0);
+  });
+
+  test('an engine that cannot be started is a 503 for the speaker, and the next one tries again', async () => {
+    const { deps, spawned } = makeDeps({}, [new Error('spawn UNKNOWN')]);
+    const c = createController(deps);
+    await assert.rejects(c.relayTarget(), (err) => is503(err) && /spawn UNKNOWN/.test(err.message));
+    assert.deepEqual(await c.relayTarget(), targetOf(spawned[1].engine));
+    await c.stop();
+  });
+
+  for (const [what, relay] of [
+    ['nothing about it', null],
+    ['port 0', { port: 0, secret: GOOD_SECRET }],
+    ['a port past 65535', { port: 65536, secret: GOOD_SECRET }],
+    ['a port that is not a whole number', { port: 8080.5, secret: GOOD_SECRET }],
+    ['a port as text', { port: '8080', secret: GOOD_SECRET }],
+    ['an empty secret', { port: 8080, secret: '' }],
+    ['a secret that is not text', { port: 8080, secret: 5 }],
+    ['a secret too short to be one', { port: 8080, secret: 'short' }],
+    ['a secret no header could carry', { port: 8080, secret: [GOOD_SECRET, 'x-injected: 1'].join(String.fromCharCode(13, 10)) }],
+    ['something that is not an object', 'ws://127.0.0.1:8080'],
+  ]) {
+    test(`an engine whose ready event says ${what} is handed no speakers: a 503, and it still answers requests`, async () => {
+      const { deps } = makeDeps({}, [{ relay }]);
+      const c = createController(deps);
+      await assert.rejects(c.relayTarget(), (err) => is503(err) && /did not say where it takes speakers/.test(err.message));
+      assert.equal((await c.request('ping')).pong, true);
+      await c.stop();
+    });
+  }
+
+  test('speakers are sent to this machine and nowhere else, whatever the engine says about a host', async () => {
+    const { deps } = makeDeps({}, [{ relay: { host: 'elsewhere.example', port: 8080, secret: GOOD_SECRET } }]);
+    const c = createController(deps);
+    assert.deepEqual(await c.relayTarget(), { host: '127.0.0.1', port: 8080, secret: GOOD_SECRET });
+    await c.stop();
+  });
+
+  test('an engine that came back after dying is reached at ITS port, with ITS secret', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    const before = await c.relayTarget();
+    await withLogs(async () => {
+      spawned[0].engine.exit(1);
+      await until(() => spawned.length === 2 && c.status().running, 'the replacement engine');
+    });
+    const after = await c.relayTarget();
+    assert.deepEqual(after, targetOf(spawned[1].engine));
+    assert.notEqual(after.port, before.port);
+    assert.notEqual(after.secret, before.secret, 'the secret of the engine that died opens nothing');
+    await c.stop();
+  });
+
+  test('after a stop, the next speaker starts a fresh engine', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    await c.relayTarget();
+    await withLogs(() => c.stop());
+    assert.equal(c.status().running, false);
+    assert.deepEqual(await c.relayTarget(), targetOf(spawned[1].engine));
     assert.equal(spawned.length, 2);
     await c.stop();
   });
@@ -330,6 +425,59 @@ describe('multiroom lifecycle: an engine that dies', () => {
     });
     const attempts = logs.info.filter((l) => /restarting the engine/.test(l)).map((l) => /attempt (\d)/.exec(l)[1]);
     assert.deepEqual(attempts, ['1', '1'], 'back on the first rung, not the 500 ms one');
+    await c.stop();
+  });
+
+  test('a caller does not jump the ladder: while a dead engine waits out its delay, requests and speakers are told to come back', async () => {
+    const { deps, spawned } = makeDeps({ restartDelaysMs: [1500] });
+    const c = createController(deps);
+    await c.start();
+    await withLogs(async () => {
+      spawned[0].engine.exit(1);
+      await until(() => c.status().restartPending, 'a scheduled restart');
+      await assert.rejects(c.request('ping'), (err) => is503(err) && /is being restarted; try again shortly/.test(err.message));
+      await assert.rejects(c.relayTarget(), (err) => is503(err) && /is being restarted/.test(err.message));
+      await assert.rejects(c.start(), is503);
+      assert.equal(spawned.length, 1, 'nobody started an engine ahead of the ladder');
+      assert.equal(c.status().restartPending, true, 'and the restart is still on its way');
+      await until(() => spawned.length === 2 && c.status().running, 'the ladder to bring the engine back', 5000);
+    });
+    assert.equal((await c.request('ping')).pong, true);
+    await c.stop();
+  });
+
+  test('an engine that dies whenever it is used comes back at the pace of the ladder, however often a speaker asks', async () => {
+    const delays = [60, 120, 240];
+    const { deps, spawned } = makeDeps({ restartDelaysMs: delays });
+    const c = createController(deps);
+    await c.start();
+    let asking = true;
+    let refusals = 0;
+    const speaker = (async () => {
+      while (asking) {
+        await c.relayTarget().catch(() => { refusals += 1; });
+        await sleep(5);
+      }
+    })();
+    const waits = [];
+    const logs = await withLogs(async () => {
+      for (let i = 0; i < delays.length; i++) {
+        const diedAt = Date.now();
+        spawned[i].engine.exit(1);
+        await until(() => spawned.length === i + 2, `restart ${i + 1}`, 5000);
+        waits.push(Date.now() - diedAt);
+        await until(() => c.status().running, 'the new engine to be ready');
+      }
+    });
+    asking = false;
+    await speaker;
+    for (const [i, waited] of waits.entries()) {
+      assert.ok(waited >= delays[i] - 10, `restart ${i + 1} came ${waited} ms after the engine died; the ladder says ${delays[i]}`);
+    }
+    assert.equal(spawned.length, delays.length + 1, 'one engine per rung, and none in between');
+    assert.ok(refusals > 0, 'the speaker was told to come back while the engine was down');
+    const attempts = logs.info.filter((l) => /restarting the engine/.test(l)).map((l) => /attempt (\d)/.exec(l)[1]);
+    assert.deepEqual(attempts, ['1', '2', '3'], 'the rungs climb: asking does not start the ladder over');
     await c.stop();
   });
 
