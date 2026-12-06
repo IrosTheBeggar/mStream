@@ -8,6 +8,7 @@ import {
   detectSupervisor,
   backgroundStageWanted,
   autoAppliesUnasked,
+  ownsBootRecords,
 } from '../../src/util/update-check.js';
 
 // ── compareVersions ──────────────────────────────────────────────────────────
@@ -298,6 +299,38 @@ test('auto mode applies managed and inno on its own, never a pkg', () => {
   assert.equal(autoAppliesUnasked('pkg'), false);
   for (const method of ['deb-rpm', 'docker', 'npm-source', 'portable', null]) {
     assert.equal(autoAppliesUnasked(method), false, String(method));
+  }
+});
+
+// ── ownsBootRecords ─────────────────────────────────────────────────────────
+// Whose boot counts for the boot-failure records in the data home: the holds
+// (update-hold.json). Everything that writes them acts on a managed layout
+// only, and the file sits in a data home every instance of the user shares:
+// a source run or a portable copy that boots a newer version says nothing
+// about the bundle that failed. inno and pkg installs download updates too,
+// but nothing ever writes a hold for them. (End to end:
+// test/integration/update-hold-prune.test.mjs.)
+
+const OTHER_METHODS = ['inno', 'pkg', 'deb-rpm', 'docker', 'npm-source', 'portable', null];
+
+test('only the script-managed install owns the boot-failure records', () => {
+  assert.equal(ownsBootRecords({ method: 'managed' }), true);
+  for (const method of OTHER_METHODS) {
+    assert.equal(ownsBootRecords({ method }), false, String(method));
+    assert.equal(ownsBootRecords({ method, guardManaged: false }), false, String(method));
+  }
+});
+
+// The two detectors disagree at the edges, and an install that either calls
+// managed keeps what it did before. The updater's knows the macOS
+// ~/Applications copy, where the guard's geometry walk finds nothing; the
+// guard's acts on a managed layout inside a container, which the updater
+// calls docker before it looks at geometry.
+test('managed as the updater sees it, or as the boot guard does', () => {
+  assert.equal(ownsBootRecords({ method: 'managed', guardManaged: false }), true, 'the updater alone');
+  assert.equal(ownsBootRecords({ method: 'managed', guardManaged: true }), true, 'both');
+  for (const method of OTHER_METHODS) {
+    assert.equal(ownsBootRecords({ method, guardManaged: true }), true, `the guard alone: ${String(method)}`);
   }
 });
 

@@ -124,7 +124,10 @@ story).
 Reading the field when something went wrong: the admin panel shows held
 versions; `update-hold.json` and `boot-attempts.json` sit in the data home
 beside `update-status.json`; the tray's `launcher.log` narrates a rollback
-("update watchdog: ... rolling back to ...").
+("update watchdog: ... rolling back to ..."). The holds belong to the
+installed copy. Another mStream of the same user (a source checkout, a
+second portable copy, a container that mounts the same home) shares that
+data home and reads them, but only the install's own boots clear a hold.
 
 Pre-release checklist, beyond green CI (which already covers the installer
 contracts, the launcher's rollback/apply smokes, and a real pkg install
