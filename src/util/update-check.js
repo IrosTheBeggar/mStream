@@ -538,15 +538,17 @@ function detectInstall() {
 
 // ownsBootRecords for this process. Asked by pruneHolds, and by server.js
 // before a listen acknowledges the boot (markBootOk in boot-watchdog.js).
-export function isBootRecordOwner() {
+// Never throws: server.js asks from its listen callback. The two detectors'
+// answers are parameters for the unit tests only.
+export function isBootRecordOwner({ method = detectInstall().method, guard = findManagedContext } = {}) {
   let guardManaged = false;
   try {
-    guardManaged = findManagedContext() !== null;
+    guardManaged = guard() !== null;
   } catch (err) {
     // As in the guard itself: a layout that cannot be read is not ours.
     winston.warn(`[update] Could not look for a managed layout: ${err.message}`);
   }
-  return ownsBootRecords({ method: detectInstall().method, guardManaged });
+  return ownsBootRecords({ method, guardManaged });
 }
 
 // ── Checking ────────────────────────────────────────────────────────────────

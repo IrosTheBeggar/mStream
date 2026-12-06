@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import winston from 'winston';
 import {
   compareVersions,
   validateManifest,
@@ -9,6 +10,7 @@ import {
   backgroundStageWanted,
   autoAppliesUnasked,
   ownsBootRecords,
+  isBootRecordOwner,
 } from '../../src/util/update-check.js';
 
 // ── compareVersions ──────────────────────────────────────────────────────────
@@ -332,6 +334,31 @@ test('managed as the updater sees it, or as the boot guard does', () => {
   assert.equal(ownsBootRecords({ method: 'managed', guardManaged: true }), true, 'both');
   for (const method of OTHER_METHODS) {
     assert.equal(ownsBootRecords({ method, guardManaged: true }), true, `the guard alone: ${String(method)}`);
+  }
+});
+
+// The wiring pruneHolds and server.js ask. A source run can never be
+// managed for the guard without being managed for the updater too (both
+// take MSTREAM_UPDATE_ROOT), so the guard's leg has no server test: this is
+// the one that would notice if its answer stopped being passed on.
+test('isBootRecordOwner asks both detectors, and a layout it cannot read is not ours', () => {
+  const nothing = () => null;
+  const layout = () => ({ root: '/srv/mstream', currentVersion: '6.22.0', key: 'linux-x64' });
+  const unreadable = () => { throw new Error('EIO: i/o error, readlink'); };
+
+  assert.equal(isBootRecordOwner({ method: 'npm-source', guard: nothing }), false);
+  assert.equal(isBootRecordOwner({ method: 'managed', guard: nothing }), true, 'the updater alone');
+  assert.equal(isBootRecordOwner({ method: 'docker', guard: layout }), true, 'the guard alone');
+  assert.equal(isBootRecordOwner({ method: 'managed', guard: layout }), true, 'both');
+  // Asked from the listen callback: an answer, never a throw. It logs the
+  // cause, which a silent transport keeps out of the test output.
+  const quiet = new winston.transports.Console({ silent: true });
+  winston.add(quiet);
+  try {
+    assert.equal(isBootRecordOwner({ method: 'portable', guard: unreadable }), false);
+    assert.equal(isBootRecordOwner({ method: 'managed', guard: unreadable }), true);
+  } finally {
+    winston.remove(quiet);
   }
 });
 
