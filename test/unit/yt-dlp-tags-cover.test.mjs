@@ -24,6 +24,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseFile } from 'music-metadata';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 import { writeTagsAndCover } from '../../src/util/yt-dlp.js';
 
@@ -83,7 +84,7 @@ before(async () => {
     res.writeHead(200, { 'Content-Type': 'image/jpeg' });
     res.end(jpeg);
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenOnFreePort(server);
   thumbnailUrl = `http://127.0.0.1:${server.address().port}/hqdefault.jpg`;
 });
 

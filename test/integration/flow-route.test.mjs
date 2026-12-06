@@ -127,7 +127,7 @@ async function flow(srv, body, { user = 'admin', headers = {} } = {}) {
 }
 
 function plantBpmKey(srv, table) {
-  const mdb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'));
+  const mdb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
   try {
     const upd = mdb.prepare('UPDATE tracks SET bpm = ?, musical_key = ? WHERE title = ?');
     for (const [title, [bpm, key]] of Object.entries(table)) {
@@ -174,8 +174,8 @@ before(async () => {
   plantBpmKey(server, BPM_KEY);
   plantBpmKey(offServer, OFF_BPM_KEY);
 
-  const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
-  const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+  const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
+  const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
   try {
     const moods = mdb.prepare(`
       INSERT INTO track_moods (track_id, aggressive, party, danceable, relaxed, happy, sad, acoustic, instrumental)

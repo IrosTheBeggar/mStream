@@ -36,6 +36,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { applyAllMigrations } from '../helpers/apply-migrations.mjs';
 import { findRustParser, FFMPEG } from '../helpers/scanner-runner.mjs';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 import {
   initDiscoveryDb, closeDiscoveryDb, upsertDiscoveryTrack,
 } from '../../src/db/discovery-db.js';
@@ -188,7 +189,7 @@ before(async () => {
       res.end(JSON.stringify(responses[form.get('duration')] || { status: 'ok', results: [] }));
     });
   });
-  await new Promise((r) => stubServer.listen(0, '127.0.0.1', r));
+  await listenOnFreePort(stubServer);
   stubUrl = `http://127.0.0.1:${stubServer.address().port}/v2/lookup`;
 });
 

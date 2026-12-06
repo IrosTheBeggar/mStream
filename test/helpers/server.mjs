@@ -9,7 +9,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from './free-port.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
@@ -18,18 +18,6 @@ import { NO_DOWNLOADS_ENV } from './server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -188,6 +176,11 @@ async function bodyExcerpt(res) {
 // request and never answered. That last case is why each request is bounded
 // by what is left of the budget: fetch would wait five minutes on it, and the
 // ceiling would not be one.
+//
+// A request that failed is reported with its cause's code, and with the
+// cause's message when it has none. "bad port" is such a cause: fetch sending
+// nothing, because the port is on its list of ones it refuses (free-port.mjs).
+// The port the harness finds for a server never is; one a caller names can be.
 async function waitForReady(baseUrl, { timeoutMs = READY_TIMEOUT_MS, getExitError = () => null } = {}) {
   const start = Date.now();
   let last = null;
@@ -202,7 +195,8 @@ async function waitForReady(baseUrl, { timeoutMs = READY_TIMEOUT_MS, getExitErro
     } catch (err) {
       const waited = Date.now() - asked;
       if (err.name !== 'TimeoutError') {
-        last = `${err.message}${err.cause?.code ? ` (${err.cause.code})` : ''}`;
+        const why = err.cause?.code || err.cause?.message;
+        last = `${err.message}${why ? ` (${why})` : ''}`;
       } else if (!last || waited >= UNANSWERED_TELLS_MS) {
         last = `a request went ${waited}ms without an answer`;
       }
@@ -299,6 +293,10 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
  * @param {number}  [opts.readyTimeoutMs=90000]    How long the API may take to answer.
  *                                                 A ceiling, not a wait; the harness's
  *                                                 own tests shorten it.
+ * @param {number}  [opts.port]                    Port to start the server on. A free
+ *                                                 one that fetch will talk to is found
+ *                                                 when omitted, which is what a suite
+ *                                                 wants; the harness's own tests name one.
  * @param {boolean} [opts.captureLogs=false]       Pipe stdout/stderr to the test process
  * @param {string[]} [opts.extraArgs]              Extra CLI args after `-j <config>`
  *                                                 (e.g. ['--supervised'])
@@ -324,6 +322,7 @@ export async function startServer(opts = {}) {
     rustPlayerPort,
     waitForScan   = true,
     readyTimeoutMs = READY_TIMEOUT_MS,
+    port: namedPort,
     captureLogs   = false,
     extraArgs     = [],
     stdin         = 'ignore',
@@ -349,7 +348,7 @@ export async function startServer(opts = {}) {
 
   const musicDir = await ensureFixtures();
   const tmpDir   = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-test-'));
-  const port     = await findFreePort();
+  const port     = namedPort ?? await findFreePort();
 
   // Separate-port DLNA needs its own free port if the caller didn't pick one.
   const dPort = dlnaMode === 'separate-port'

@@ -47,8 +47,12 @@ import { cacheFilePath, failedMarkerPath } from '../../src/db/waveform-lib.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// A connection of the test's own to a database the server under test has
+// open. It waits for a lock the way the server's own connections do (5 s):
+// node:sqlite does not wait unless told to, and a write that meets the
+// server's write lock then fails at once with "database is locked".
 function withDb(p, fn) {
-  const db = new DatabaseSync(p);
+  const db = new DatabaseSync(p, { timeout: 5000 });
   try { return fn(db); } finally { db.close(); }
 }
 
@@ -79,7 +83,11 @@ function seedTransitions(mstreamDbPath, hops) {
   withDb(mstreamDbPath, (d) => {
     const ins = d.prepare(
       'INSERT OR REPLACE INTO hash_transitions (old_hash, new_hash) VALUES (?, ?)');
-    d.exec('BEGIN');
+    // IMMEDIATE: the write lock is taken here, where a connection may wait
+    // for it. This transaction writes first, so a plain BEGIN would wait at
+    // the INSERT just the same; one that came to read first would not wait
+    // at all (see transaction() in src/db/manager.js).
+    d.exec('BEGIN IMMEDIATE');
     try {
       for (const [oldHash, newHash] of hops) { ins.run(oldHash, newHash); }
       d.exec('COMMIT');

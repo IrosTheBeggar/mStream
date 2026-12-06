@@ -195,7 +195,7 @@ before(async () => {
     ['Highway', V.F], ['Neon', V.G1], ['Sketch 1', V.G2], ['Lib2 Song', V.L],
     ...LIB3.map(([, title, , v]) => [title, v]),
   ];
-  const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+  const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
   try {
     const ins = ddb.prepare(`
       INSERT INTO discovery_tracks
@@ -475,8 +475,7 @@ describe('less-like ordering', () => {
     // a pick serves one of them, flagged, over the clean off-range songs a
     // relaxed step would offer; a batch of three stops at the two in-range
     // songs rather than cascading to a clean off-range tail.
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
-    mdb.exec('PRAGMA busy_timeout = 5000');
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     const setBpm = (bpm) => mdb.prepare('UPDATE tracks SET bpm = ? WHERE id IN (?, ?)').run(bpm, ids.Rise, ids.Orbit);
     try {
       setBpm(120);

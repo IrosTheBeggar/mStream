@@ -37,6 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.mjs';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 import jwt from 'jsonwebtoken';
 import express from 'express';
 import { parseFederationTicket } from '../../src/state/federation.js';
@@ -468,10 +469,8 @@ describe('federation bandwidth limits e2e', () => {
       }),
     }));
     app.use((err, _req, res, _next) => res.status(err.status || 500).json({ error: err.message }));
-    const proxy = await new Promise((resolve) => {
-      const s = http.createServer(app);
-      s.listen(0, '127.0.0.1', () => resolve(s));
-    });
+    const proxy = http.createServer(app);
+    await listenOnFreePort(proxy);
     const viaProxy = (file, method = 'GET') => fetch(`http://127.0.0.1:${proxy.address().port}/stream/shared/${file}`, { method });
     const usedToday = async () => (await (await fetch(`${srv.baseUrl}/api/v1/federation/health`, { headers: fedHeaders(k.key) })).json()).allowance.usedTodayBytes;
     try {

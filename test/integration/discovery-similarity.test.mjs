@@ -83,7 +83,7 @@ async function api(route, body, user = 'admin') {
 }
 
 function openDiscovery() {
-  return new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+  return new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
 }
 
 before(async () => {
@@ -240,7 +240,7 @@ describe('POST /api/v1/discovery/local/similar/tracks', () => {
 
   test('bpmRange filters on LIVE tracks.bpm; null bpm excluded', async () => {
     // Give 'Rise' a live bpm inside the range and 'Highway' one outside.
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
       mdb.prepare("UPDATE tracks SET bpm = 120 WHERE title = 'Rise'").run();
       mdb.prepare("UPDATE tracks SET bpm = 60 WHERE title = 'Highway'").run();
@@ -473,9 +473,8 @@ describe('resolveVisible probe semantics', () => {
   const seedPath = 'testlib/Icarus/Be Somebody/01 - Be Somebody.mp3';
 
   test('genres reach results via the single-track enrichment path', async () => {
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
-      mdb.exec('PRAGMA busy_timeout = 5000');
       mdb.prepare("INSERT OR IGNORE INTO genres (name) VALUES ('Probe Genre')").run();
       const gid = mdb.prepare("SELECT id FROM genres WHERE name = 'Probe Genre'").get().id;
       const rise = mdb.prepare("SELECT id FROM tracks WHERE title = 'Rise'").get();
@@ -496,9 +495,8 @@ describe('resolveVisible probe semantics', () => {
     // (audio-hash.js always writes file_hash), so stash the originals and
     // restore them explicitly — deriving the restore from the mutated row
     // would permanently NULL the scanner's whole-file hash.
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
-      mdb.exec('PRAGMA busy_timeout = 5000');
       const orig = mdb.prepare("SELECT id, audio_hash, file_hash FROM tracks WHERE title = 'Neon'").get();
       assert.ok(orig?.audio_hash, 'fixture must have a Neon row with an audio_hash');
       try {

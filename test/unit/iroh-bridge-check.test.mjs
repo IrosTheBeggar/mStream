@@ -24,6 +24,7 @@ import net from 'node:net';
 import express from 'express';
 import winston from 'winston';
 import { localSocketPath } from '../../src/util/bridge-listener.js';
+import { findFreePort as freePort, listenOnFreePort as listen } from '../helpers/free-port.mjs';
 
 const FAKE_IROH = new URL('../helpers/fake-iroh.mjs', import.meta.url).href;
 const FAKE_STACK = new URL('../helpers/fake-discovery-stack.mjs', import.meta.url).href;
@@ -46,11 +47,6 @@ winston.configure({ transports: [new winston.transports.Console({ silent: true }
 const CONNECT_SECRET = Buffer.alloc(32, 7).toString('base64');
 const NOT_YET = { bridgeOk: null, bridgeError: null, bridgeVia: null };
 
-const listen = (srv) => new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(srv.address().port)));
-const freePort = () => new Promise((resolve) => {
-  const s = net.createServer();
-  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-});
 // performance.now(), not Date.now(): the rate-limit test mocks Date.
 async function waitFor(fn, timeoutMs = 15_000) {
   const deadline = performance.now() + timeoutMs;

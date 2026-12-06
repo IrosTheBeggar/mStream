@@ -25,7 +25,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -100,18 +100,6 @@ describe('buildArtistFilter', () => {
 // ─────────────────────────────────────────────────────────────────────
 // Integration tests — booted server.
 // ─────────────────────────────────────────────────────────────────────
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 // 90 s, not 30: the same loaded-CI-runner ceiling test/helpers/server.mjs
 // uses for this wait — a starved Windows shard has expired 30 s at boot.

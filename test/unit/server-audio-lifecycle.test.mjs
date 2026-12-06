@@ -38,6 +38,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import winston from 'winston';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 import { createController, parseClaim } from '../../src/state/server-audio.js';
 import WebError from '../../src/util/web-error.js';
@@ -380,7 +381,7 @@ describe('server-audio lifecycle', () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ via: 'rust', method: req.method, path: req.url }));
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await listenOnFreePort(server);
     const port = server.address().port;
 
     try {
@@ -412,7 +413,7 @@ describe('server-audio lifecycle', () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"ok":true}');
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await listenOnFreePort(server);
     const port = server.address().port;
 
     try {
@@ -452,7 +453,7 @@ describe('server-audio lifecycle', () => {
     // "stopped answering" line is for an engine that went quiet on its own.
     const held = [];
     const server = http.createServer((req) => { held.push(req.socket); });   // never answers
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await listenOnFreePort(server);
     const port = server.address().port;
 
     try {
@@ -535,7 +536,7 @@ async function fakeFace({ face = 'gui' } = {}) {
       res.end(JSON.stringify({ ok: true, via: 'gui' }));
     });
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenOnFreePort(server);
   const close = async () => {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));

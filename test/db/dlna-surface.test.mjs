@@ -29,6 +29,7 @@ import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 // Captured at import by dlna.js. Long enough that back-to-back browses in one
 // test stay inside the window, short enough that "aging out" is a quick sleep.
@@ -140,7 +141,7 @@ before(async () => {
   // reuses the pooled socket the server is tearing down. With no timeout a
   // kept-alive connection is never closed under a request.
   server.keepAliveTimeout = 0;
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listenOnFreePort(server);
   base = `http://127.0.0.1:${server.address().port}`;
 });
 

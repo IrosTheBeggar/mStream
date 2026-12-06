@@ -29,6 +29,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 // Read once, when transcode.js loads: short, so a regression shows as a
 // 503 after two seconds rather than a test that hangs for a minute. The
@@ -112,7 +113,7 @@ describe('transcode bulk gate', () => {
       if (typeof lateAnswer === 'function') { lateAnswer(); lateAnswer = 'a slot'; }
     });
     server = http.createServer(app);
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await listenOnFreePort(server);
     base = `http://127.0.0.1:${server.address().port}`;
   });
 

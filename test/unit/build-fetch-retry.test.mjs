@@ -23,6 +23,7 @@
 import { describe, before, after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 import { fetchBytesWithRetry, RETRY_DELAYS_MS } from '../../scripts/fetch-retry.mjs';
 
@@ -59,7 +60,7 @@ describe('fetchBytesWithRetry', () => {
       const handler = script.shift() || ok;
       handler(req, res);
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await listenOnFreePort(server);
     base = `http://127.0.0.1:${server.address().port}`;
   });
 

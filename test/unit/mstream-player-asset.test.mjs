@@ -28,6 +28,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 import {
   BINARY_RE, assetFamily, playerAssetNames, choosePlayerAsset,
@@ -248,7 +249,7 @@ describe('update-mstream-player-manifest.mjs', () => {
       }
       return send(404, 'nope');
     });
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    await listenOnFreePort(server);
     base = `http://127.0.0.1:${server.address().port}`;
   });
   after(async () => {
