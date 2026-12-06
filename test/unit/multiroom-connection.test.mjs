@@ -1,7 +1,8 @@
 /**
  * src/multiroom/connection.js: one Sendspin client on the server's side, from
- * its first message to a known, clock-synced speaker. Driven here by a client
- * in the same process (test/helpers/multiroom-client.mjs), with no socket.
+ * its first message to a known, clock-synced speaker, and what it is told
+ * while it is one. Driven here by a client in the same process
+ * (test/helpers/multiroom-client.mjs), with no socket.
  *
  * What these pin:
  *
@@ -20,6 +21,10 @@
  *   - client/state is applied whole or not at all
  *   - messages the server does not know are ignored; messages that are known
  *     but out of place close the connection
+ *   - what its group and its scheduler tell it: playback declared and dropped,
+ *     group/update on change, stream/start, audio chunks, stream/clear and
+ *     stream/end, and commands for its player role, each only where the spec
+ *     allows it
  */
 
 import { describe, test } from 'node:test';
@@ -37,7 +42,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // A connection and a client in one process. Everything the server sends lands
 // in `sent`; the helpers hand the client's messages straight to receive().
-function open({ client: clientOptions = {}, ...connectionOptions } = {}) {
+function open({ client: clientOptions = {}, buffered = undefined, ...connectionOptions } = {}) {
   const sent = [];       // { text } or { binary }, in the order the server sent them
   const logs = [];
   const events = [];
@@ -52,11 +57,12 @@ function open({ client: clientOptions = {}, ...connectionOptions } = {}) {
       sendText: (text) => sent.push({ text }),
       sendBinary: (bytes) => sent.push({ binary: bytes }),
       close: (code) => { events.push('socket closed by the server'); closeCodes.push(code); },
+      ...(buffered === undefined ? {} : { buffered }),
     },
     identity: SERVER, serverName: 'Test server', clock,
     log: (level, message) => logs.push(`${level}: ${message}`),
     user: 'paul', approved: true, joinGroup: () => GROUP,
-    onActive: () => events.push('active'), onState: () => events.push('state'), onClosed: () => events.push('closed'),
+    onActive: () => events.push('active'), onState: () => events.push('state'), onLeave: () => events.push('leave'), onClosed: () => events.push('closed'),
     ...connectionOptions,
   });
   const h = {
@@ -842,5 +848,275 @@ describe('multiroom connection: closing and faults of our own', () => {
     assert.equal(closes, 1, 'the socket is closed, once');
     h.text(h.client.clientInit);
     assert.equal(closes, 1, 'and nothing more is done with what arrives afterwards');
+  });
+});
+
+describe('multiroom connection: what its group and its scheduler tell it', () => {
+  const FLAC_STREAM = { codec: 'flac', sample_rate: 44100, channels: 2, bit_depth: 16, codec_header: 'ZkxhQw==' };
+
+  /** An active speaker that has reported its state, with everything so far taken off the wire. */
+  function speaker(options = {}, state = playerState()) {
+    const h = open(options);
+    h.activate();
+    if (state !== null) { h.send('client/state', state); }
+    return h;
+  }
+
+  test('it is a speaker, with what a scheduler needs to know of it', () => {
+    const h = open();
+    assert.deepEqual([h.connection.open, h.connection.isPlayer, h.connection.playbackCapable], [false, false, false], 'not before it is active');
+    h.activate();
+    const c = h.connection;
+    assert.deepEqual([c.open, c.isPlayer, c.playbackCapable, c.available, c.streaming], [true, true, true, false, false]);
+    assert.deepEqual([c.clientId, c.name, c.user], [h.client.clientId, 'Test speaker', 'paul']);
+    assert.equal(c.player(), null, 'its player role has said nothing yet');
+    assert.equal(c.ready(), false);
+
+    h.send('client/state', playerState({ output_delay_ms: 40 }));
+    assert.equal(c.available, true);
+    assert.deepEqual(c.player().support, {
+      formats: [{ codec: 'flac', channels: 2, sampleRate: 44100, bitDepth: 16 }, { codec: 'pcm', channels: 2, sampleRate: 44100, bitDepth: 16 }],
+      bufferCapacity: 1048576,
+    });
+    assert.deepEqual([c.player().state.outputDelayMs, c.player().state.requiredLeadTimeMs, c.player().state.minBufferMs, c.player().state.format], [40, 200, 500, null]);
+    assert.equal(c.ready(), false, 'playback has not been declared on it');
+    assert.deepEqual([c.snapshot().playback, c.snapshot().streaming], [false, false]);
+  });
+
+  test('playback is declared and dropped with server/activate, when it changes, and the roles stay as they were', () => {
+    const h = speaker();
+    assert.equal(h.connection.setPlayback(true), true);
+    assert.deepEqual(h.take(), [{ type: 'server/activate', payload: { activities: ['playback'] } }], 'active_roles is left out: it persists');
+    assert.equal(h.connection.ready(), true);
+    assert.equal(h.connection.setPlayback(true), true);
+    assert.deepEqual(h.take(), [], 'said once');
+    assert.equal(h.connection.setPlayback(false), true);
+    assert.deepEqual(h.take(), [{ type: 'server/activate', payload: { activities: [] } }]);
+    assert.equal(h.connection.ready(), false);
+    assert.equal(h.connection.setPlayback(false), true);
+    assert.deepEqual(h.take(), []);
+    assert.equal(h.connection.snapshot().playback, false);
+  });
+
+  test('a client that lands in a group that is playing has playback declared in its first server/activate', () => {
+    const playing = { ...GROUP, playbackState: 'playing' };
+    const h = open({ joinGroup: () => playing });
+    const hello = h.activate();
+    assert.deepEqual(hello.activate, { type: 'server/activate', payload: { activities: ['playback'], active_roles: ['player@v1'] } });
+    assert.deepEqual(hello.group, { type: 'group/update', payload: { playback_state: 'playing', group_id: GROUP.id, group_name: 'Kitchen' } });
+    assert.equal(h.connection.snapshot().playback, true);
+    assert.equal(h.connection.setPlayback(true), true);
+    h.connection.setGroup(playing);
+    assert.deepEqual(h.take(), [], 'so there is nothing left to tell it');
+    assert.equal(h.connection.ready(), false, 'it is not sent a stream before it has reported its state');
+    h.send('client/state', playerState());
+    assert.equal(h.connection.ready(), true);
+
+    // One that may not be played to is not told playback is on, whatever its group does.
+    const idle = open({ joinGroup: () => playing, approved: false });
+    assert.deepEqual(idle.activate().activate.payload, { activities: [], active_roles: [] });
+    assert.equal(idle.connection.snapshot().playback, false);
+  });
+
+  test('the group is settled before anything is said: joinGroup is asked first, with the client known', () => {
+    const order = [];
+    const h = open({ joinGroup: (connection) => { order.push(['join', connection.name, connection.isPlayer, connection.clientId === h.client.clientId, h.sent.length]); return GROUP; } });
+    h.handshake();
+    h.send('client/hello', playerHello());
+    assert.deepEqual(order, [['join', 'Test speaker', true, true, 0]], 'nothing had been sent when it was asked');
+    assert.deepEqual(h.take().map((m) => m.type), ['server/activate', 'group/update']);
+  });
+
+  test('a client that may not be played to cannot have playback declared, and is no speaker', () => {
+    for (const options of [{ approved: false }, {}]) {
+      const h = open(options);
+      h.activate(options.approved === false ? playerHello() : playerHello({ unpaired_access: { enabled: false } }));
+      h.send('client/state', { available: true });
+      assert.deepEqual([h.connection.isPlayer, h.connection.playbackCapable], [false, false]);
+      assert.equal(h.connection.setPlayback(true), false);
+      assert.equal(h.connection.ready(), false);
+      assert.equal(h.connection.streamStart(FLAC_STREAM), false);
+      assert.deepEqual(h.take(), [], 'and nothing was sent');
+    }
+  });
+
+  test('group/update is sent when the group, its name or whether it plays has changed', () => {
+    const h = speaker();
+    h.connection.setGroup({ ...GROUP });
+    assert.deepEqual(h.take(), [], 'what it was told when it said hello is not said again');
+    h.connection.setGroup({ ...GROUP, playbackState: 'playing' });
+    h.connection.setGroup({ ...GROUP, playbackState: 'playing' });
+    h.connection.setGroup({ ...GROUP, playbackState: 'playing', name: 'Kitchen and hall' });
+    const other = crypto.randomBytes(32).toString('base64url');
+    h.connection.setGroup({ id: other, name: 'Alone', playbackState: 'stopped', somethingElse: 1 });
+    assert.deepEqual(h.take(), [
+      { type: 'group/update', payload: { playback_state: 'playing', group_id: GROUP.id, group_name: 'Kitchen' } },
+      { type: 'group/update', payload: { playback_state: 'playing', group_id: GROUP.id, group_name: 'Kitchen and hall' } },
+      { type: 'group/update', payload: { playback_state: 'stopped', group_id: other, group_name: 'Alone' } },
+    ]);
+    assert.equal(h.connection.snapshot().group, other);
+  });
+
+  test('a stream: stream/start, chunks stamped with the lead in hand, stream/clear, stream/end', () => {
+    const h = speaker();
+    h.connection.setPlayback(true);
+    h.take();
+    assert.equal(h.connection.streamStart(FLAC_STREAM), true);
+    const [start] = h.take();
+    assert.deepEqual(start, { type: 'stream/start', payload: { server_transmitted: h.peek(), player: FLAC_STREAM } });
+    assert.equal(h.connection.streaming, true);
+
+    const audio = crypto.randomBytes(4096);
+    const timestamp = h.peek() + 250_000;
+    assert.equal(h.connection.sendAudio(timestamp, audio), true);
+    const [chunk] = h.take();
+    assert.equal(chunk.binary, wire.TYPE_PLAYER_AUDIO);
+    const decoded = wire.decodeAudioChunk(chunk.body);
+    assert.equal(decoded.timestampUs, timestamp);
+    assert.equal(decoded.sendAheadUs, 250_000 - 1, 'the clock was read once more, right before the chunk was encrypted');
+    assert.ok(decoded.audio.equals(audio));
+    assert.equal(h.sent.length, 0);
+
+    // A chunk whose time has passed says so: send_ahead is zero, never negative.
+    h.connection.sendAudio(h.peek() - 5000, audio);
+    assert.equal(wire.decodeAudioChunk(h.take()[0].body).sendAheadUs, 0);
+
+    assert.equal(h.connection.streamClear(), true);
+    assert.deepEqual(h.take(), [{ type: 'stream/clear', payload: { server_transmitted: h.peek(), roles: ['player'] } }]);
+    assert.equal(h.connection.streaming, true, 'a clear does not end the stream');
+    assert.equal(h.connection.streamStart({ codec: 'pcm', sample_rate: 44100, channels: 2, bit_depth: 16 }), true, 'another format on the same stream');
+    assert.equal(h.take()[0].payload.player.codec, 'pcm');
+    assert.equal(h.connection.streamEnd(), true);
+    assert.deepEqual(h.take(), [{ type: 'stream/end', payload: { roles: ['player'] } }]);
+    assert.equal(h.connection.streaming, false);
+    assert.equal(h.connection.snapshot().messages.audioOut, 2);
+    assert.equal(h.dropped, false);
+  });
+
+  test('a chunk too large for one message goes out in fragments and arrives whole', () => {
+    const h = speaker();
+    h.connection.setPlayback(true);
+    h.connection.streamStart(FLAC_STREAM);
+    h.take();
+    const audio = crypto.randomBytes(150_000);
+    assert.equal(h.connection.sendAudio(5_000_000, audio), true);
+    assert.ok(h.sent.length > 1);
+    const whole = h.take().filter((message) => message !== null);
+    assert.equal(whole.length, 1);
+    assert.ok(wire.decodeAudioChunk(whole[0].body).audio.equals(audio));
+  });
+
+  test('nothing of a stream is sent out of place', () => {
+    // Before its state, before playback is declared, and while it is in use by something else: no stream/start.
+    const silent = speaker({}, null);
+    silent.connection.setPlayback(true);
+    silent.take();
+    assert.equal(silent.connection.streamStart(FLAC_STREAM), false, 'its player role has not reported its state');
+    const undeclared = speaker();
+    assert.equal(undeclared.connection.streamStart(FLAC_STREAM), false, 'playback is not declared');
+    const busy = speaker({}, playerState({}, { available: false }));
+    busy.connection.setPlayback(true);
+    busy.take();
+    assert.equal(busy.connection.streamStart(FLAC_STREAM), false, 'its latest state says it is not available');
+    for (const h of [silent, undeclared, busy]) {
+      // And with no stream there is nothing to clear, to end, or to send audio in.
+      assert.equal(h.connection.sendAudio(5_000_000, Buffer.alloc(16)), false);
+      assert.equal(h.connection.streamClear(), false);
+      assert.equal(h.connection.streamEnd(), false);
+      assert.deepEqual(h.take(), []);
+      assert.equal(h.connection.streaming, false);
+    }
+  });
+
+  test('dropping playback ends a stream that is still running, first', () => {
+    const h = speaker();
+    h.connection.setPlayback(true);
+    h.connection.streamStart(FLAC_STREAM);
+    h.take();
+    h.connection.setPlayback(false);
+    assert.deepEqual(h.take(), [
+      { type: 'stream/end', payload: { roles: ['player'] } },
+      { type: 'server/activate', payload: { activities: [] } },
+    ]);
+    assert.equal(h.connection.streaming, false);
+  });
+
+  test('a command for its player role is sent only if its latest state lists it', () => {
+    const h = speaker({}, null);
+    assert.equal(h.connection.setVolume(30), false, 'never before its first state');
+    h.send('client/state', playerState());
+    assert.equal(h.connection.setVolume(30), true);
+    assert.equal(h.connection.setMute(true), true);
+    assert.deepEqual(h.take(), [
+      { type: 'server/command', payload: { player: { command: 'volume', volume: 30 } } },
+      { type: 'server/command', payload: { player: { command: 'mute', mute: true } } },
+    ]);
+    h.send('client/state', playerState({ supported_commands: ['mute'] }));
+    assert.equal(h.connection.setVolume(40), false, 'a volume it reports but does not let us set');
+    assert.equal(h.connection.setMute(false), true);
+    assert.deepEqual(h.take(), [{ type: 'server/command', payload: { player: { command: 'mute', mute: false } } }]);
+  });
+
+  test('client/leave is passed on, each time it is sent', () => {
+    const h = speaker();
+    h.send('client/leave', {});
+    h.send('client/leave', {});
+    assert.deepEqual(h.events.filter((event) => event === 'leave'), ['leave', 'leave']);
+    assert.equal(h.dropped, false);
+  });
+
+  test('once it is closing nothing more is said to it', () => {
+    for (const end of [(h) => h.connection.close('the test says so', 1001), (h) => h.connection.closed()]) {
+      const h = speaker();
+      h.connection.setPlayback(true);
+      h.connection.streamStart(FLAC_STREAM);
+      h.take();
+      end(h);
+      assert.equal(h.connection.open, false);
+      assert.equal(h.connection.ready(), false);
+      assert.equal(h.connection.sendAudio(5_000_000, Buffer.alloc(16)), false);
+      assert.equal(h.connection.streamClear(), false);
+      assert.equal(h.connection.setPlayback(false), false);
+      assert.equal(h.connection.setVolume(10), false);
+      h.connection.setGroup({ ...GROUP, playbackState: 'playing' });
+      h.connection.streamEnd();
+      assert.equal(h.connection.streaming, false);
+      assert.deepEqual(h.sent, [], 'not even the end of its stream: the socket is going');
+    }
+    // When its socket has closed, nothing is declared on it and no stream runs on it, whoever asks and whenever.
+    const gone = speaker();
+    gone.connection.setPlayback(true);
+    gone.connection.streamStart(FLAC_STREAM);
+    assert.deepEqual([gone.connection.streaming, gone.connection.snapshot().playback, gone.connection.snapshot().streaming], [true, true, true]);
+    gone.connection.closed();
+    assert.deepEqual([gone.connection.streaming, gone.connection.snapshot().playback, gone.connection.snapshot().streaming], [false, false, false]);
+  });
+
+  test('a client that is available but whose player has reported nothing is not ready for a stream', () => {
+    const h = speaker({}, null);
+    h.send('client/state', { available: true });
+    assert.equal(h.connection.available, true);
+    assert.equal(h.connection.player(), null);
+    assert.equal(h.connection.setPlayback(true), true);
+    h.take();
+    assert.equal(h.connection.ready(), false, 'the spec\'s third condition: its role has to have said what state it is in');
+    assert.equal(h.connection.streamStart(FLAC_STREAM), false);
+    assert.deepEqual(h.take(), [], 'no stream/start');
+    h.send('client/state', playerState());
+    assert.equal(h.connection.ready(), true);
+    assert.equal(h.connection.streamStart(FLAC_STREAM), true);
+  });
+
+  test('how much its socket holds unsent is what the socket says, and nothing when it cannot say', () => {
+    const mute = speaker();
+    assert.equal(mute.connection.buffered(), 0);
+    assert.equal(mute.connection.snapshot().unsentBytes, null, 'shown as not known, which is not the same as nothing');
+    let waiting = 4096;
+    const h = speaker({ buffered: () => waiting });
+    assert.equal(h.connection.buffered(), 4096);
+    assert.equal(h.connection.snapshot().unsentBytes, 4096);
+    waiting = 0;
+    assert.equal(h.connection.buffered(), 0);
+    assert.equal(h.connection.snapshot().unsentBytes, 0);
   });
 });

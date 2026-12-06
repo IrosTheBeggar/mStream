@@ -9,8 +9,13 @@
  *   - the first thing the engine says is "ready", with how its state loaded
  *   - it answers ping / state.get / status, answers an unknown command with an
  *     error, and survives input that is not a request at all
- *   - its input closing is its cue to stop: state is flushed and exit(0) is
- *     called, exactly once however many ways the stop is signalled
+ *   - the groups' commands reach the groups, a request that is refused is
+ *     answered with the reason, and where ffmpeg is travels with the requests
+ *   - a speaker is given the group its address asks for, and what a group
+ *     does reaches the main server as events
+ *   - its input closing is its cue to stop: what plays is paused, state is
+ *     flushed and exit(0) is called, exactly once however many ways the stop
+ *     is signalled
  *   - log lines travel as "log" events on the protocol stream, because stdout
  *     IS the protocol stream
  *   - "ready" also says where speakers connect and with which secret; a
@@ -29,7 +34,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { readPayload, runEngine, PROTOCOL } from '../../src/multiroom/engine.js';
 import { createLineDecoder, encodeLine } from '../../src/multiroom/ipc.js';
-import { SENDSPIN_PATH, SECRET_HEADER, USER_HEADER } from '../../src/multiroom/relay-protocol.js';
+import { SENDSPIN_PATH, SECRET_HEADER, USER_HEADER, GROUP_HEADER } from '../../src/multiroom/relay-protocol.js';
 import { connectClient, playerState, within } from '../helpers/multiroom-client.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -43,9 +48,9 @@ const BLOCK = { timeout: 120000 };
 const started = [];
 
 // A speaker, connected the way the main server's relay connects one.
-async function connectSpeaker(ready, user = 'paul') {
+async function connectSpeaker(ready, user = 'paul', group = null) {
   const speaker = await connectClient(`ws://127.0.0.1:${ready.relay.port}${SENDSPIN_PATH}`, {
-    headers: { [SECRET_HEADER]: ready.relay.secret, [USER_HEADER]: encodeURIComponent(user) },
+    headers: { [SECRET_HEADER]: ready.relay.secret, [USER_HEADER]: encodeURIComponent(user), ...(group === null ? {} : { [GROUP_HEADER]: encodeURIComponent(group) }) },
   });
   started.push(() => { speaker.ws.terminate(); });
   return speaker;
@@ -111,6 +116,7 @@ describe('multiroom engine: protocol', BLOCK, () => {
     const ready = e.messages[0];
     assert.deepEqual(Object.keys(ready), ['event', 'pid', 'protocol', 'state', 'serverId', 'relay']);
     assert.deepEqual({ event: ready.event, pid: ready.pid, protocol: ready.protocol, state: ready.state }, { event: 'ready', pid: 4242, protocol: PROTOCOL, state: 'missing' });
+    assert.equal(PROTOCOL, 2, 'the version with groups, queues and playback: a change to what the two sides say to each other changes it');
     // and where speakers connect: a port and the secret that opens it
     assert.match(ready.serverId, /^[A-Za-z0-9_-]{43}$/);
     assert.deepEqual(Object.keys(ready.relay), ['port', 'secret']);
@@ -121,10 +127,12 @@ describe('multiroom engine: protocol', BLOCK, () => {
   });
 
   test('reports saved state that was there, and state that had to be set aside', async () => {
-    await fs.writeFile(path.join(dir, 'state.json'), JSON.stringify({ version: 1, groups: [{ id: 'g1' }], speakers: [] }));
+    const group = { id: 'k'.repeat(43), name: 'Kitchen', owner: 'paul', kind: 'user', state: 'playing', frame: 44100, queue: { items: [{ id: 't1', file: path.resolve('/music/a.flac'), path: 'Library/a.flac' }], current: 't1' } };
+    await fs.writeFile(path.join(dir, 'state.json'), JSON.stringify({ version: 1, groups: [group], speakers: [] }));
     const good = await boot();
     assert.equal(good.messages[0].state, 'file');
-    assert.deepEqual((await good.ask('state.get')).result.state.groups, [{ id: 'g1' }]);
+    const [shown] = (await good.ask('state.get')).result.state.groups;
+    assert.deepEqual([shown.id, shown.name, shown.state, shown.positionMs, shown.queue.size], [group.id, 'Kitchen', 'paused', 1000, 1], 'what was playing comes back paused');
     good.engine.shutdown('test over');
     await good.exitedOnce;
 
@@ -148,7 +156,11 @@ describe('multiroom engine: protocol', BLOCK, () => {
     assert.equal(typeof ping.result.uptimeMs, 'number');
 
     const state = await e.ask('state.get');
-    assert.deepEqual(state.result, { rev: 0, state: { version: 1, groups: [], speakers: [] } });
+    assert.deepEqual(Object.keys(state.result), ['rev', 'state']);
+    assert.equal(state.result.rev, 0);
+    assert.deepEqual(Object.keys(state.result.state), ['at', 'groups', 'speakers']);
+    assert.deepEqual([state.result.state.groups, state.result.state.speakers], [[], []]);
+    assert.ok(Math.abs(state.result.state.at - Date.now()) < 5000);
 
     const status = await e.ask('status');
     assert.equal(status.result.protocol, PROTOCOL);
@@ -157,6 +169,8 @@ describe('multiroom engine: protocol', BLOCK, () => {
     assert.equal(status.result.serverId, e.messages[0].serverId);
     assert.equal(status.result.identitySource, 'new');
     assert.equal(status.result.speakers, 0);
+    assert.equal(status.result.playing, false);
+    assert.equal(status.result.ffmpeg, false, 'nobody has said where ffmpeg is yet');
     assert.deepEqual((await e.ask('speakers')).result, { speakers: [] });
     e.engine.shutdown('test over');
     await e.exitedOnce;
@@ -164,9 +178,66 @@ describe('multiroom engine: protocol', BLOCK, () => {
 
   test('an unknown command gets an error reply, and the engine keeps answering', async () => {
     const e = await boot();
-    const reply = await e.ask('queue.add', { files: ['a'] });
-    assert.deepEqual(reply, { id: 1, ok: false, error: 'unknown command: queue.add' });
+    const reply = await e.ask('queue.shred', { files: ['a'] });
+    assert.deepEqual(reply, { id: 1, ok: false, error: 'unknown command: queue.shred' });
     assert.equal((await e.ask('ping')).ok, true);
+    e.engine.shutdown('test over');
+    await e.exitedOnce;
+  });
+
+  test('the groups\' commands reach the groups; one that is refused is answered with why, and logged only quietly', async () => {
+    const e = await boot();
+    const made = await e.ask('group.default', { user: 'paul' });
+    assert.equal(made.ok, true);
+    assert.equal(made.result.created, true);
+    const group = made.result.group;
+    const added = await e.ask('queue.add', { group, items: [{ file: path.resolve('/music/a.flac'), path: 'Library/a.flac', title: 'A' }] });
+    assert.equal(added.result.ids.length, 1);
+    const listed = (await e.ask('queue.get', { group })).result;
+    assert.deepEqual(listed.items, [{ id: added.result.ids[0], path: 'Library/a.flac', title: 'A', artist: null, album: null, durationMs: null, art: null, by: null }]);
+    const { state, rev } = (await e.ask('state.get')).result;
+    assert.ok(rev > 0);
+    assert.deepEqual([state.groups[0].id, state.groups[0].queue.size, state.groups[0].state], [group, 1, 'stopped']);
+
+    assert.deepEqual(await e.ask('play', { group: 'nope' }), { id: 5, ok: false, error: 'no such group' });
+    assert.deepEqual(await e.ask('queue.add', { group, items: [{ file: 'relative.flac', path: 'x' }] }), { id: 6, ok: false, error: 'a queue item\'s file is an absolute path' });
+    assert.deepEqual(await e.ask('play', { group }), { id: 7, ok: false, error: 'ffmpeg is not available on this server yet' });
+    assert.deepEqual(e.logs().filter((m) => m.level !== 'debug'), [], 'a refused request is the asker\'s to hear about, not the log\'s');
+    assert.equal(e.logs().filter((m) => /command play failed: no such group/.test(m.msg)).length, 1);
+
+    // The state event follows a change by a moment.
+    const event = await e.next((m) => m.event === 'state');
+    assert.deepEqual(Object.keys(event), ['event', 'rev', 'state']);
+    assert.equal(event.state.groups[0].id, group);
+    e.engine.shutdown('test over');
+    await e.exitedOnce;
+    const saved = JSON.parse(await fs.readFile(path.join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(saved.groups.map((g) => [g.id, g.queue.items.length]), [[group, 1]], 'and it was all written down before the engine went');
+  });
+
+  test('a mistake of the engine\'s own is answered as well, and logged loudly with where it happened', async () => {
+    // A listener whose list of speakers is broken: the kind of error nobody outside the engine caused.
+    const broken = { port: 4321, secret: 's'.repeat(43), size: 0, snapshot: () => { throw new TypeError('the list of speakers is broken'); }, close: () => Promise.resolve() };
+    const e = await boot({ listen: () => Promise.resolve(broken) });
+    assert.deepEqual(await e.ask('speakers'), { id: 1, ok: false, error: 'the list of speakers is broken' });
+    const loud = e.logs().filter((m) => m.level === 'error');
+    assert.equal(loud.length, 1);
+    assert.match(loud[0].msg, /^command speakers failed: TypeError: the list of speakers is broken\n\s+at /, 'with the stack');
+    // A request that is refused is not that.
+    assert.equal((await e.ask('play', { group: 'nope' })).error, 'no such group');
+    assert.equal(e.logs().filter((m) => m.level === 'error').length, 1);
+    assert.equal((await e.ask('ping')).ok, true, 'and it goes on answering');
+    e.engine.shutdown('test over');
+    await e.exitedOnce;
+  });
+
+  test('where ffmpeg is travels with the requests: the latest word counts', async () => {
+    const e = await boot();
+    await e.ask('ping', { ffmpegPath: '' });
+    await e.ask('ping', { ffmpegPath: 5 });
+    assert.equal((await e.ask('status')).result.ffmpeg, false);
+    assert.equal((await e.ask('status', { ffmpegPath: path.resolve('/opt/ffmpeg') })).result.ffmpeg, true);
+    assert.equal((await e.ask('status')).result.ffmpeg, true, 'and it is kept for the requests that do not say');
     e.engine.shutdown('test over');
     await e.exitedOnce;
   });
@@ -252,6 +323,35 @@ describe('multiroom engine: speakers', BLOCK, () => {
     assert.ok(e.logs().some((m) => m.level === 'info' && /speaker #\d+: "Test speaker" for "anna"/.test(m.msg)), 'its arrival travels to the main server as a log event');
 
     await speaker.close();
+    e.engine.shutdown('test over');
+    await e.exitedOnce;
+  });
+
+  test('a speaker gets the group its address asks for, and is listed with it', async () => {
+    const e = await boot();
+    const group = (await e.ask('group.default', { user: 'anna' })).result.group;
+    const speaker = await connectSpeaker(e.messages[0], 'anna', group);
+    const hello = await speaker.activate();
+    assert.deepEqual(hello.group, { playback_state: 'stopped', group_id: group, group_name: 'anna' });
+    assert.deepEqual(hello.activate, { activities: [], active_roles: ['player@v1'] });
+    speaker.send('client/state', playerState({ volume: 40 }));
+    await speaker.timeBurst(1);
+    const { state } = (await e.ask('state.get')).result;
+    assert.deepEqual(state.groups[0].speakers, [speaker.protocol.clientId]);
+    assert.deepEqual(state.speakers, [{ id: speaker.protocol.clientId, name: 'Test speaker', user: 'anna', group, connected: true, away: false, playing: false, volume: 40, muted: false, settable: ['volume', 'mute'] }]);
+    assert.equal(state.groups[0].volume, 40);
+
+    // A command for it reaches it as server/command.
+    assert.deepEqual((await e.ask('speaker.volume', { speaker: speaker.protocol.clientId, volume: 55 })).result, { sent: 1 });
+    assert.deepEqual(await speaker.next('server/command'), { player: { command: 'volume', volume: 55 } });
+
+    // Someone else's speaker asking for the same group sits alone.
+    const other = await connectSpeaker(e.messages[0], 'paul', group);
+    const alone = await other.activate();
+    assert.notEqual(alone.group.group_id, group);
+    assert.equal(alone.group.group_name, 'Test speaker');
+    await speaker.close();
+    await other.close();
     e.engine.shutdown('test over');
     await e.exitedOnce;
   });

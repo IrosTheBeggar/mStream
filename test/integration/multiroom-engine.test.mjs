@@ -90,7 +90,8 @@ function scenario(execPath) {
   test('start on first request, answer, survive a kill, stop for real', async () => {
     const dataDir = path.join(dir, 'lifecycle');
     await fs.mkdir(dataDir, { recursive: true });
-    const saved = { version: 1, groups: [{ id: 'kitchen', queue: [] }], speakers: [] };
+    const kitchen = { id: 'k'.repeat(43), name: 'Kitchen', owner: 'paul', kind: 'user', state: 'stopped', frame: 0, queue: { items: [{ id: 't1', file: path.join(dir, 'a.flac'), path: 'Library/a.flac' }], current: 't1' } };
+    const saved = { version: 1, groups: [kitchen], speakers: [{ id: 'speaker-1', user: 'paul', name: 'Kitchen speaker', group: kitchen.id, lastSeen: 1 }] };
     await fs.writeFile(path.join(dataDir, 'state.json'), JSON.stringify(saved));
 
     const { code, stdout, stderr } = await run(execPath, [DRIVER, 'lifecycle', dataDir]);
@@ -103,9 +104,13 @@ function scenario(execPath) {
     // first request started it, and it answered
     assert.equal(typeof r.firstPid, 'number');
     assert.equal(r.statusPid, r.firstPid);
-    assert.deepEqual(r.state, saved, 'the state on disk is the state the engine holds');
+    assert.deepEqual(r.state.groups.map((g) => [g.id, g.name, g.owner, g.state, g.queue.size, g.current.path, g.speakers]),
+      [[kitchen.id, 'Kitchen', 'paul', 'stopped', 1, 'Library/a.flac', ['speaker-1']]], 'the state on disk is the state the engine holds');
+    assert.deepEqual(r.state.speakers.map((s) => [s.id, s.name, s.group, s.connected]), [['speaker-1', 'Kitchen speaker', kitchen.id, false]]);
+    assert.equal(JSON.stringify(r.state).includes('a.flac"') && JSON.stringify(r.state).includes(dir), false, 'without where the files are');
     assert.equal(r.engineStatus.stateSource, 'file');
-    assert.equal(r.engineStatus.protocol, 1);
+    assert.equal(r.engineStatus.protocol, 2);
+    assert.deepEqual([r.engineStatus.playing, r.engineStatus.ffmpegProcesses], [false, 0]);
     assert.deepEqual(r.unknownCommand, { message: 'unknown command: no.such.command', status: null });
 
     // killed from outside: noticed, replaced

@@ -228,7 +228,10 @@ let _install = null;        // { method, root? } — detected once per process
 // msSinceActivity defaults to "forever quiet": a caller that wires no
 // activity clock (tests driving setup() directly) keeps pre-quiet-gate
 // behavior rather than never applying.
-let _hooks = { hasBusySockets: () => false, isScanning: () => false, msSinceActivity: () => Infinity };
+// isPlaying: multiroom is playing to speakers. A speaker that plays sends the
+// server nothing it would count as a request, so without this a house full of
+// music looks idle after ten quiet minutes.
+let _hooks = { hasBusySockets: () => false, isScanning: () => false, msSinceActivity: () => Infinity, isPlaying: () => false };
 let _bootTimer = null;
 let _checkTimer = null;
 let _applyTimer = null;
@@ -856,11 +859,18 @@ async function pruneOldVersions(root) {
 
 // ── Applying ────────────────────────────────────────────────────────────────
 
-function idle() {
+// The idle gate, as a function of its hooks so that it can be tested: nothing
+// in flight, no scan, no music playing to speakers, and quiet for long enough.
+// A hook that throws means "not idle".
+export function isIdle(hooks, quietMs) {
   try {
-    return !_hooks.hasBusySockets() && !_hooks.isScanning()
-      && _hooks.msSinceActivity() >= idleQuietMs();
+    return !hooks.hasBusySockets() && !hooks.isScanning() && !hooks.isPlaying()
+      && hooks.msSinceActivity() >= quietMs;
   } catch { return false; }
+}
+
+function idle() {
+  return isIdle(_hooks, idleQuietMs());
 }
 
 // The human clicked "restart to update" in the webapp. Managed under the

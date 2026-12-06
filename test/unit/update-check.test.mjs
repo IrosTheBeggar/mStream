@@ -8,7 +8,31 @@ import {
   detectSupervisor,
   backgroundStageWanted,
   autoAppliesUnasked,
+  isIdle,
 } from '../../src/util/update-check.js';
+
+// ── isIdle ───────────────────────────────────────────────────────────────────
+// auto mode restarts the server only when it is idle. A restart ends whatever
+// the server is doing, so every hook is a veto.
+
+test('idle: nothing in flight, no scan, no music playing to speakers, and quiet for long enough', () => {
+  const quiet = { hasBusySockets: () => false, isScanning: () => false, isPlaying: () => false, msSinceActivity: () => 600000 };
+  assert.equal(isIdle(quiet, 600000), true);
+  assert.equal(isIdle({ ...quiet, hasBusySockets: () => true }, 600000), false);
+  assert.equal(isIdle({ ...quiet, isScanning: () => true }, 600000), false);
+  assert.equal(isIdle({ ...quiet, msSinceActivity: () => 599999 }, 600000), false);
+  // Speakers that are playing send the server nothing it counts as a request:
+  // without this veto a house full of music is "idle" after ten minutes.
+  assert.equal(isIdle({ ...quiet, isPlaying: () => true }, 600000), false);
+  assert.equal(isIdle({ ...quiet, isPlaying: () => true }, 0), false, 'however short the quiet window');
+});
+
+test('idle: a hook that throws is a veto, not a crash', () => {
+  const quiet = { hasBusySockets: () => false, isScanning: () => false, isPlaying: () => false, msSinceActivity: () => Infinity };
+  for (const hook of Object.keys(quiet)) {
+    assert.equal(isIdle({ ...quiet, [hook]: () => { throw new Error('not ready yet'); } }, 0), false, hook);
+  }
+});
 
 // ── compareVersions ──────────────────────────────────────────────────────────
 // Strict numeric triples only: the release feed always carries bare X.Y.Z,
