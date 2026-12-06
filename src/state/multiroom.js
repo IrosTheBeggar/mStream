@@ -59,6 +59,8 @@ function unavailable(message) {
 }
 
 const LOG_LEVELS = new Set(['error', 'warn', 'info', 'debug']);
+// What the engine's secret for the relay may look like (src/multiroom/listener.js makes 43 characters).
+const RELAY_SECRET = /^[A-Za-z0-9_-]{16,256}$/;
 
 const defaultDeps = {
   // The role string must stay a literal in a launchWorker( call: the
@@ -184,6 +186,14 @@ export function createController(overrides = {}) {
       if (message.event === 'ready') {
         gen.ready = true;
         gen.pid = message.pid ?? gen.proc.pid;
+        // Where this engine takes speakers, and the secret that proves a
+        // connection comes from us (src/multiroom/relay-protocol.js).
+        // The secret travels in a header, so it has to be something a header
+        // can carry: the engine makes it base64url.
+        const relay = message.relay;
+        gen.relay = Number.isInteger(relay?.port) && relay.port > 0 && relay.port < 65536 && typeof relay.secret === 'string' && RELAY_SECRET.test(relay.secret)
+          ? { host: '127.0.0.1', port: relay.port, secret: relay.secret }
+          : null;
         gen.resolveReady(message);
         return;
       }
@@ -264,7 +274,10 @@ export function createController(overrides = {}) {
     const timer = setTimeout(() => {
       winston.warn(`[multiroom] engine did not report ready within ${deps.readyTimeoutMs} ms; killing it`);
       // Its 'close' then ends the generation, which rejects becameReady.
-      try { gen.proc.kill(); } catch (_err) { /* already gone */ }
+      // SIGKILL, not the default: an engine still starting only makes a note
+      // of a polite signal, to act on once it is up, and one stuck in its
+      // start-up would never get there. It has nothing to save yet.
+      try { gen.proc.kill('SIGKILL'); } catch (_err) { /* already gone */ }
     }, deps.readyTimeoutMs);
     timer.unref?.();
     try {
@@ -282,14 +295,20 @@ export function createController(overrides = {}) {
   /**
    * Make sure the engine is running. Idempotent and single-flight: concurrent
    * callers await one spawn, and with a ready engine it resolves at once.
-   * Rejects with a 503 WebError when multiroom is off, or when the engine
-   * cannot be brought up.
+   * Rejects with a 503 WebError when multiroom is off, when the engine cannot
+   * be brought up, and while an engine that died is waiting out its restart
+   * delay.
    */
   function start() {
     if (!deps.enabled()) { return Promise.reject(unavailable('Multiroom is turned off on this server')); }
     wanted = true;
     if (engine?.ready) { return Promise.resolve(); }
     if (starting) { return starting; }
+    // An engine that died comes back on the ladder, and a caller does not
+    // jump it. Speakers reconnect within a second of losing the engine; if
+    // each of them started one at once, an engine that keeps crashing would
+    // be restarted as fast as it can die, which is what the ladder is for.
+    if (restartTimer) { return Promise.reject(unavailable('The multiroom engine stopped unexpectedly and is being restarted; try again shortly')); }
     const flight = doStart().finally(() => {
       // Only OUR slot: stop() may have detached this chain already.
       if (starting === flight) { starting = null; }
@@ -314,6 +333,19 @@ export function createController(overrides = {}) {
       if (err?.code === 'ETIMEDOUT') { throw unavailable(`The multiroom engine did not answer (${cmd})`); }
       throw err;
     }
+  }
+
+  /**
+   * Where the engine takes speaker connections, starting it first if need be:
+   * { host, port, secret }. The relay opens its loopback leg there
+   * (src/api/multiroom.js). Rejects with a 503 WebError like request().
+   */
+  async function relayTarget() {
+    await start();
+    const gen = engine;
+    if (!gen?.ready) { throw unavailable('The multiroom engine is not running'); }
+    if (!gen.relay) { throw unavailable('The multiroom engine did not say where it takes speakers'); }
+    return gen.relay;
   }
 
   // ── Stop ──────────────────────────────────────────────────────────────────
@@ -407,7 +439,7 @@ export function createController(overrides = {}) {
     };
   }
 
-  return { start, stop, restart, request, killSync, arm, status, events };
+  return { start, stop, restart, request, relayTarget, killSync, arm, status, events };
 }
 
 // ── Default instance ──────────────────────────────────────────────────────────
@@ -420,6 +452,7 @@ export const start = () => controller.start();
 export const stop = () => controller.stop();
 export const restart = () => controller.restart();
 export const request = (cmd, params, timeoutMs) => controller.request(cmd, params, timeoutMs);
+export const relayTarget = () => controller.relayTarget();
 export const arm = () => controller.arm();
 export const status = () => controller.status();
 export const events = controller.events;

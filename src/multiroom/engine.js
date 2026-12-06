@@ -3,10 +3,12 @@
 // two pipes. src/multiroom/process.mjs is the entry that calls this with the
 // real process; the unit tests call it with streams of their own.
 //
-// This is the engine's skeleton. It answers the main server over the line
-// protocol (ipc.js), loads and saves its state (store.js), watches its own
-// thread for stalls, and shuts down cleanly. The Sendspin protocol, the groups
-// and the audio arrive in later pieces and hang off this.
+// It answers the main server over the line protocol (ipc.js), loads and saves
+// its state (store.js) and its Sendspin identity (identity.js), listens for
+// speakers on a loopback port (listener.js), watches its own thread for
+// stalls, and shuts down cleanly. A speaker that connects gets as far as
+// being a known, clock-synced client (connection.js). The groups and the
+// audio arrive in later pieces and hang off this.
 //
 // LIFETIME: the engine belongs to the server that started it. Its input pipe
 // closing means that server is gone (it closes the pipe to stop us, and the
@@ -15,6 +17,9 @@
 
 import { createLineDecoder, createResponder, encodeLine } from './ipc.js';
 import { createStore } from './store.js';
+import { loadIdentity } from './identity.js';
+import { startListener } from './listener.js';
+import { clock as engineClock } from './clock.js';
 import { startLoopLagMonitor } from '../util/loop-lag.js';
 
 // Version of the main ↔ engine protocol, reported in the ready event.
@@ -43,8 +48,9 @@ export function readPayload(argv) {
  *   output    writable: replies and events
  *   exit      called once with the exit code when the engine is done
  * Resolves, after the ready event has been sent, with { shutdown(reason) }.
+ * Rejects when the engine cannot come up at all: it has no port to listen on.
  */
-export async function runEngine({ payload, input, output, exit, pid = process.pid, lagWarnMs = ENGINE_LAG_WARN_MS }) {
+export async function runEngine({ payload, input, output, exit, pid = process.pid, lagWarnMs = ENGINE_LAG_WARN_MS, clock = engineClock, listen = startListener }) {
   const startedAt = Date.now();
   let closing = false;
 
@@ -60,6 +66,10 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
 
   const store = createStore({ dir: payload.dataDir, log });
   const stateSource = await store.load();
+  const identity = await loadIdentity({ dir: payload.dataDir, log });
+  // Where speakers connect: a loopback port only this engine's own server can
+  // use, because only it is told the secret (in the ready event below).
+  const listener = await listen({ identity, clock, log });
 
   const monitor = startLoopLagMonitor({ name: 'the multiroom engine', warnMs: lagWarnMs, log: (line) => log('warn', line) });
 
@@ -70,8 +80,10 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
     const deadline = setTimeout(() => exit(code), SHUTDOWN_DEADLINE_MS);
     deadline.unref?.();
     const done = () => { clearTimeout(deadline); exit(code); };
-    // store.flush() never rejects: a failed save is logged by the store itself.
-    store.flush().then(() => {
+    // Speakers first: each is told the connection is closing, so a browser
+    // reconnects by itself once the engine is back. Neither this nor
+    // store.flush() rejects: a failed save is logged by the store itself.
+    Promise.all([listener.close(), store.flush()]).then(() => {
       // Exit from the write callback: a pipe write is not synchronous everywhere.
       send({ event: 'log', level: 'debug', msg: `stopping: ${reason}` }, done);
     });
@@ -83,7 +95,14 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
     handlers: {
       ping: () => ({ pong: true, pid, uptimeMs: Date.now() - startedAt }),
       'state.get': () => ({ rev: store.rev, state: store.get() }),
-      status: () => ({ pid, uptimeMs: Date.now() - startedAt, protocol: PROTOCOL, stateSource, thread: monitor.snapshot() }),
+      status: () => ({
+        pid, uptimeMs: Date.now() - startedAt, protocol: PROTOCOL, stateSource,
+        serverId: identity.serverId, identitySource: identity.source,
+        speakers: listener.size,
+        thread: monitor.snapshot(),
+      }),
+      // Who is connected, one entry each (connection.js snapshot()).
+      speakers: () => ({ speakers: listener.snapshot() }),
       shutdown: () => {
         // Reply first (the handler's return value goes out before the next tick), then stop.
         setImmediate(() => shutdown('the server asked'));
@@ -113,6 +132,8 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
   // A dead server also takes the output pipe with it; writing to it then fails.
   output.on?.('error', (err) => shutdown(`output failed: ${err.message}`));
 
-  send({ event: 'ready', pid, protocol: PROTOCOL, state: stateSource });
+  // `relay` is how the main server reaches the listener. The secret travels
+  // here, over the pipe only the two processes share, and nowhere else.
+  send({ event: 'ready', pid, protocol: PROTOCOL, state: stateSource, serverId: identity.serverId, relay: { port: listener.port, secret: listener.secret } });
   return { shutdown };
 }

@@ -63,6 +63,7 @@ import * as mdns from './discovery/mdns.js';
 import * as serverPlaybackApi from './api/server-playback.js';
 import * as serverAudio from './state/server-audio.js';
 import * as multiroom from './state/multiroom.js';
+import * as multiroomApi from './api/multiroom.js';
 import * as albumArtApi from './api/album-art.js';
 import * as waveformApi from './api/waveform.js';
 import * as scanApi from './api/scan.js';
@@ -676,6 +677,10 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   });
   scrobblerApi.setup(mstream);
   remoteApi.setupAfterAuth(mstream, server);
+  // The other WebSocket endpoint on this listener: /sendspin, the multiroom
+  // relay. It checks the login itself, on the upgrade; while multiroom is off
+  // it answers 404.
+  multiroomApi.setup(server);
   sharedApi.setupAfterSecurity(mstream);
   federationApi.setup(mstream);
   federationDiscoveryApi.setup(mstream);
@@ -1138,6 +1143,10 @@ export function reboot() {
     // The multiroom engine goes down with the app it served; the next request
     // after the reboot starts a fresh one, which reloads its saved state.
     multiroom.stop().catch(() => {});
+    // Its relay goes the same way as the /remote WebSocket server below, and
+    // for the same reasons: off the listener, and its speakers dropped. Their
+    // browsers reconnect by themselves once the server is back.
+    multiroomApi.stop();
     // Tear down the /remote WebSocket server: it detaches its upgrade/error
     // listeners from the HTTP server (serveIt attaches a fresh one) and closes
     // its clients — an open WS client would otherwise keep a recycled listener

@@ -13,6 +13,12 @@
  *     called, exactly once however many ways the stop is signalled
  *   - log lines travel as "log" events on the protocol stream, because stdout
  *     IS the protocol stream
+ *   - "ready" also says where speakers connect and with which secret; a
+ *     speaker that connects there is counted and listed, and stopping the
+ *     engine closes it
+ *   - the engine keeps its Sendspin identity in its data directory, so the
+ *     same directory gives the same server id
+ *   - an engine that cannot listen never says "ready"
  */
 
 import { describe, test, beforeEach, afterEach } from 'node:test';
@@ -23,16 +29,38 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { readPayload, runEngine, PROTOCOL } from '../../src/multiroom/engine.js';
 import { createLineDecoder, encodeLine } from '../../src/multiroom/ipc.js';
+import { SENDSPIN_PATH, SECRET_HEADER, USER_HEADER } from '../../src/multiroom/relay-protocol.js';
+import { connectClient, playerState, within } from '../helpers/multiroom-client.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// How long a whole describe block may take. A wait that never ends then fails
+// the block, instead of holding the run until CI gives up on the job.
+const BLOCK = { timeout: 120000 };
+
+// What a test started: every engine and every speaker, ended after the test
+// whatever became of it. A test that fails halfway must not leave a socket
+// open, or the run would never end.
+const started = [];
+
+// A speaker, connected the way the main server's relay connects one.
+async function connectSpeaker(ready, user = 'paul') {
+  const speaker = await connectClient(`ws://127.0.0.1:${ready.relay.port}${SENDSPIN_PATH}`, {
+    headers: { [SECRET_HEADER]: ready.relay.secret, [USER_HEADER]: encodeURIComponent(user) },
+  });
+  started.push(() => { speaker.ws.terminate(); });
+  return speaker;
+}
 
 let dir;
 beforeEach(async () => { dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-multiroom-engine-')); });
-afterEach(async () => { await fs.rm(dir, { recursive: true, force: true }); });
+afterEach(async () => {
+  for (const end of started.splice(0).reverse()) { await end(); }
+  await fs.rm(dir, { recursive: true, force: true });
+});
 
 // Start an engine on in-memory pipes. `ask(cmd, params)` sends a request and
 // resolves with its reply; `messages` is everything the engine has said.
-async function boot() {
+async function boot(options = {}) {
   const input = new PassThrough();
   const output = new PassThrough();
   const messages = [];
@@ -54,14 +82,16 @@ async function boot() {
   };
   let exited;
   const exitedOnce = new Promise((r) => { exited = r; });
-  const engine = await runEngine({ payload: { dataDir: dir }, input, output, pid: 4242, exit: (code) => { exits.push(code); exited(code); } });
+  const engine = await runEngine({ payload: { dataDir: dir }, input, output, pid: 4242, exit: (code) => { exits.push(code); exited(code); }, ...options });
+  // Stopping one that has stopped already does nothing.
+  started.push(async () => { engine.shutdown('the test is over'); await within(exitedOnce, 10000, 'the engine to stop'); });
   let id = 0;
   const ask = (cmd, params) => { id += 1; const mine = id; input.write(encodeLine({ id: mine, cmd, params })); return next((m) => m.id === mine); };
   const logs = () => messages.filter((m) => m.event === 'log');
   return { engine, input, output, messages, next, ask, exits, exitedOnce, logs };
 }
 
-describe('multiroom engine: payload', () => {
+describe('multiroom engine: payload', BLOCK, () => {
   test('the payload is the last argument, JSON with a dataDir', () => {
     assert.deepEqual(readPayload(['node', 'process.mjs', '{"dataDir":"/data/multiroom"}']), { dataDir: '/data/multiroom' });
     assert.deepEqual(readPayload(['bin', '--mstream-worker=multiroom', '{"dataDir":"C:\\\\data","extra":1}']), { dataDir: 'C:\\data', extra: 1 });
@@ -75,10 +105,17 @@ describe('multiroom engine: payload', () => {
   });
 });
 
-describe('multiroom engine: protocol', () => {
+describe('multiroom engine: protocol', BLOCK, () => {
   test('says ready first, with how its state loaded', async () => {
     const e = await boot();
-    assert.deepEqual(e.messages[0], { event: 'ready', pid: 4242, protocol: PROTOCOL, state: 'missing' });
+    const ready = e.messages[0];
+    assert.deepEqual(Object.keys(ready), ['event', 'pid', 'protocol', 'state', 'serverId', 'relay']);
+    assert.deepEqual({ event: ready.event, pid: ready.pid, protocol: ready.protocol, state: ready.state }, { event: 'ready', pid: 4242, protocol: PROTOCOL, state: 'missing' });
+    // and where speakers connect: a port and the secret that opens it
+    assert.match(ready.serverId, /^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual(Object.keys(ready.relay), ['port', 'secret']);
+    assert.ok(Number.isInteger(ready.relay.port) && ready.relay.port > 0 && ready.relay.port < 65536);
+    assert.match(ready.relay.secret, /^[A-Za-z0-9_-]{43}$/);
     e.engine.shutdown('test over');
     await e.exitedOnce;
   });
@@ -117,6 +154,10 @@ describe('multiroom engine: protocol', () => {
     assert.equal(status.result.protocol, PROTOCOL);
     assert.equal(status.result.stateSource, 'missing');
     assert.deepEqual(status.result.thread, { blocks: 0, worstMs: 0, lastMs: 0 });
+    assert.equal(status.result.serverId, e.messages[0].serverId);
+    assert.equal(status.result.identitySource, 'new');
+    assert.equal(status.result.speakers, 0);
+    assert.deepEqual((await e.ask('speakers')).result, { speakers: [] });
     e.engine.shutdown('test over');
     await e.exitedOnce;
   });
@@ -146,7 +187,7 @@ describe('multiroom engine: protocol', () => {
   });
 });
 
-describe('multiroom engine: stopping', () => {
+describe('multiroom engine: stopping', BLOCK, () => {
   test('its input closing stops it: exit(0), once', async () => {
     const e = await boot();
     e.input.end();
@@ -188,5 +229,67 @@ describe('multiroom engine: stopping', () => {
     const e = await boot();
     e.input.destroy(new Error('pipe broke'));
     assert.equal(await e.exitedOnce, 0);
+  });
+});
+
+describe('multiroom engine: speakers', BLOCK, () => {
+  test('a speaker that connects where "ready" says is counted, listed and logged', async () => {
+    const e = await boot();
+    const speaker = await connectSpeaker(e.messages[0], 'anna');
+    const { activate } = await speaker.activate();
+    assert.deepEqual(activate.active_roles, ['player@v1']);
+    assert.equal(speaker.protocol.serverId, e.messages[0].serverId, 'the id in "ready" is the one speakers see');
+    speaker.send('client/state', playerState());
+    await speaker.timeBurst(2);   // answered in order, so the state before them has been applied
+
+    assert.equal((await e.ask('status')).result.speakers, 1);
+    const { speakers } = (await e.ask('speakers')).result;
+    assert.equal(speakers.length, 1);
+    assert.equal(speakers[0].user, 'anna');
+    assert.equal(speakers[0].name, 'Test speaker');
+    assert.deepEqual(speakers[0].ready, ['player@v1']);
+    assert.equal(speakers[0].player.volume, 60);
+    assert.ok(e.logs().some((m) => m.level === 'info' && /speaker #\d+: "Test speaker" for "anna"/.test(m.msg)), 'its arrival travels to the main server as a log event');
+
+    await speaker.close();
+    e.engine.shutdown('test over');
+    await e.exitedOnce;
+  });
+
+  test('stopping the engine closes its speakers, and nothing can connect afterwards', async () => {
+    const e = await boot();
+    const ready = e.messages[0];
+    const speaker = await connectSpeaker(ready);
+    await speaker.activate();
+    e.input.end();
+    assert.equal(await within(e.exitedOnce, 10000, 'the engine to stop'), 0);
+    assert.equal(await within(speaker.closed, 10000, 'the speaker to be closed'), 1001, 'told the engine is going away');
+    await assert.rejects(connectSpeaker(ready), (err) => err.code === 'ECONNREFUSED');
+  });
+
+  test('the identity lives in the data directory: the same directory, the same server id', async () => {
+    const first = await boot();
+    const id = first.messages[0].serverId;
+    first.engine.shutdown('test over');
+    await first.exitedOnce;
+    assert.ok((await fs.readdir(dir)).includes('identity.json'));
+
+    const second = await boot();
+    assert.equal(second.messages.find((m) => m.event === 'ready').serverId, id);
+    assert.equal((await second.ask('status')).result.identitySource, 'file');
+    second.engine.shutdown('test over');
+    await second.exitedOnce;
+  });
+
+  test('an engine that cannot listen never says ready', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let said = '';
+    output.on('data', (chunk) => { said += chunk; });
+    await assert.rejects(
+      runEngine({ payload: { dataDir: dir }, input, output, exit: () => {}, listen: () => Promise.reject(new Error('no port to be had')) }),
+      /no port to be had/,
+    );
+    assert.ok(!said.includes('"ready"'), said);
   });
 });

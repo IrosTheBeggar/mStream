@@ -116,31 +116,36 @@ Each is a default this plan builds on.
 |---|---|
 | `src/state/multiroom.js` | Main side: start, stop, restart, the request/reply client, event fan-out |
 | `src/state/multiroom-speaker.js` | Main side: spawn and watch `mstream-player speaker` (takes over the binary lookup from `server-audio.js:200-222`) |
-| `src/api/multiroom.js` | Routes, permission checks, library path → file path, the `/sendspin` relay, long-poll |
+| `src/api/multiroom.js` | The `/sendspin` relay (login check on the upgrade, then whole messages both ways); later the routes, permission checks, library path → file path, long-poll |
+| `src/multiroom/relay-protocol.js` | What the relay and the engine's listener share: the path, the header names, the largest message |
 | `src/multiroom/process.mjs` | Child entry: payload, crash and signal handling, then hands over to the engine |
-| `src/multiroom/engine.js` | The engine's top level: commands, state, clean shutdown |
+| `src/multiroom/engine.js` | The engine's top level: commands, state, identity, listener, clean shutdown |
 | `src/multiroom/ipc.js` | The main ↔ engine line protocol: framing, requests, replies |
 | `src/util/loop-lag.js` | The blocked-thread monitor both processes run |
 | `src/multiroom/noise.js` | The Noise KKpsk2 handshake and both cipher suites |
 | `src/multiroom/wire.js` | Message encode/decode, fragmentation, the audio chunk header |
+| `src/multiroom/listener.js` | The engine's loopback WebSocket listener: takes the relay's connections, keeps the list of speakers |
 | `src/multiroom/connection.js` | One client: handshake, hello, activation, time sync, role dispatch |
+| `src/multiroom/fields.js` | Checks on the fields of a parsed message: type, range, length in bytes |
+| `src/multiroom/clock.js` | The engine's clock: monotonic microseconds |
 | `src/multiroom/group.js` | Members, queue, repeat, shuffle, the group volume rule |
 | `src/multiroom/scheduler.js` | The timeline: what to send to whom, and when |
 | `src/multiroom/pipeline/` | `decoder.js`, `encoders.js`, `flac-split.js` |
-| `src/multiroom/roles/` | `controller.js`, `metadata.js`; later `artwork.js` and the rest |
-| `src/multiroom/store.js` | Saved state and the server's identity key |
+| `src/multiroom/roles/` | `player.js` (what a speaker says about itself), `controller.js`, `metadata.js`; later `artwork.js` and the rest |
+| `src/multiroom/store.js` | Saved state |
+| `src/multiroom/identity.js` | The server's Sendspin key pair and the file that keeps it |
 
 Crypto: X25519, SHA-256 and AES-GCM from `node:crypto`. ChaCha20-Poly1305 from `node:crypto` under Node and from `@noble/ciphers` under Bun, which has no native one. `sendspin-js` (Apache-2.0) has a handshake class for both sides that can be ported.
 
 ### 4.3 Main ↔ child messages
 
 - **Requests** (main → child, each answered): create or delete a group, set its speakers, queue add / remove / move / play / clear, play, pause, stop, next, previous, seek, repeat, shuffle, group volume, speaker volume / mute / rename / forget, get state.
-- **Events** (child → main): `ready` (its loopback port), `state` (revision + snapshot, debounced), `track-started` and `track-finished` (for play counts and scrobbling), `log`.
+- **Events** (child → main): `ready` (its loopback port and the secret the relay must show there), `state` (revision + snapshot, debounced), `track-started` and `track-finished` (for play counts and scrobbling), `log`.
 - **The child never opens the database.** The main server resolves each queue item before sending it: file path, library path, title, artist, album, duration, art file, who queued it. Clients only ever see library paths.
 
 ### 4.4 A connection, start to finish
 
-1. The upgrade arrives on `/sendspin?token=…&group=…`. The main server turns the token into a user and refuses guest, federation and shared-playlist tokens. It opens the loopback leg with a per-boot secret and the user's name in headers, and drops any `x-mstream-*` header the client sent.
+1. The upgrade arrives on `/sendspin?token=…&group=…`. The main server turns the token into a user and refuses guest, federation and shared-playlist tokens. It opens the loopback leg as a request of its own, with the engine's secret (a new one at every engine start) and the user's name in headers, so no header the client sent reaches the engine. A WebSocket outlives the request that opened it, so the login is looked at again at every heartbeat: a speaker whose account is gone is dropped.
 2. The client sends `client/init` (its public key and cipher choice). The child answers `server/init` and the first handshake message. The client answers the second. Everything after is encrypted.
 3. `server/hello`, `client/hello` (roles, formats, buffer size), `server/activate`, `group/update`.
 4. The client measures the clock offset in bursts of `client/time`, then sends `client/state`.
@@ -194,6 +199,7 @@ Queue items carry ids because several remotes edit one queue; index-based calls 
 - Images are never decoded in the server process (the rule in `src/util/image-thumbs.js`). Artwork is scaled by ffmpeg.
 - The child's loopback listener accepts only the relay's secret or the speaker's token.
 - Caps on connections per user and on groups playing at once.
+- The relay bounds what one speaker can cost the main process, which is the process everything else runs in: how much a speaker may send, how much may wait for a side that has stopped reading, and how long a socket it has given up on may linger. An upgrade it refuses keeps no socket. (The numbers are in the PR 3 notes, section 7.)
 - A blocked-thread monitor in both processes: a timer that measures its own lateness and logs past a threshold. `monitorEventLoopDelay` is no use on Windows; in the earlier benchmarks it read back the 15.6 ms timer tick.
 
 ## 5. Clients
@@ -278,6 +284,8 @@ Out: written results and a go or no-go. A bad answer to 2 or 3 changes the plan 
 
 Lands dark: `multiroom.enabled` off, no UI.
 
+Since 2026-12-03 the work is on a feature branch, `feat/multiroom`: each PR below targets that branch, not master. No workflow runs on a push to it. A PR's test matrix runs when the PR is given the `full-ci` label, whatever its base.
+
 | PR | Contents |
 |---|---|
 | 1 | Worker role, lifecycle, main ↔ child messages, saved state, blocked-thread monitor |
@@ -293,6 +301,7 @@ Lands dark: `multiroom.enabled` off, no UI.
 - Restart rule: an engine that was running and died comes back on a ladder (1, 2, 5, 15, 30 s; reset after a minute of uptime). A first start that fails is just the caller's 503, and the next request tries again. That keeps a broken install from retrying forever.
 - The main thread's stall monitor runs only while multiroom is on, so nothing changes for anyone else. Each report says how much CPU the process used during the gap, which separates a busy thread from a slow disk or a laptop that slept.
 - No route reaches the engine yet. Its commands are `ping`, `status`, `state.get` and `shutdown`; the state document is defined (`version`, `groups`, `speakers`) and nothing fills it until PR 5.
+- Merged into `feat/multiroom` on 2026-12-03 (#1141). Checked by hand before that: the scenarios of `test/integration/multiroom-engine.test.mjs` against `bun build --compile` binaries on Windows instead of `node` or `bun` running the source tree, 6 of 6. Not covered by that check: a compiled server starting the engine itself, and Linux and macOS binaries.
 
 **PR 2 is built** (2026-12-03, branch `claude/multiroom-noise-wire`, on top of PR 1). It is `src/multiroom/noise.js` and `src/multiroom/wire.js` with their tests; nothing calls them yet. What it settled beyond the table:
 
@@ -308,6 +317,28 @@ Lands dark: `multiroom.enabled` off, no UI.
 - Checked by hand, not by the test suite: the real `sendspin-js` 6.1.0 against these modules, at the Noise layer in both roles and end to end through the spike's server on Node, Bun 1.3.14 and Bun 1.4.4; and a `bun build --compile` binary, which writes the same handshake bytes as Node.
 - Building and encrypting one 9.6 kB audio chunk costs what it cost in the spike: about 37 µs on Node with either suite, and on Bun about 14 µs with AES-GCM and about 290 µs with ChaCha20-Poly1305 (measured on a busy machine).
 - For PR 3, which makes the first calls: check that phase 1 messages arrived as text and phase 2 as binary; answer a `NoiseError` from `createHandshake` (a client key no handshake can be made with) as `server/error` `malformed`; look at `fellBack`; and set the WebSocket listener's `maxPayload` to 65,535 (`MAX_WEBSOCKET_MESSAGE_BYTES`), because the checks in `wire.js` only see what the listener let through.
+- Merged into `feat/multiroom` on 2026-12-03 (#1143). Checked by hand before that: the Rust crate's example player (`Sendspin/sendspin-rs` at e9a2cdb) through the spike's server with these modules in place of the spike's own, on Node and on Bun 1.4.4. It handshakes and plays as it did against the spike.
+
+**PR 3 is built** (2026-12-03, branch `claude/multiroom-connection`, on `feat/multiroom`). A Sendspin client that connects to `/sendspin` gets as far as an activated, clock-synced, idle speaker. There is no audio yet, and `/sendspin` is the only way anything reaches the engine. What it settled beyond the table:
+
+- Where the pieces are. The relay is in the main process (`src/api/multiroom.js`). The engine listens on a loopback port the system picks (`listener.js`) and runs one `connection.js` per client; `relay-protocol.js` is what the two sides share. The remote-control WebSocket (`src/api/remote.js`) used to answer every upgrade on the public listener; it now routes its own and leaves `/sendspin` alone.
+- The login is checked on the upgrade, by the auth wall's rules and in its order: a federation key or guest token is refused first, then a server with no accounts takes anyone, then the token has to verify and name an account that exists. Remote-control guest tokens and shared-playlist tokens are refused. The token is read from `?token=` only. While multiroom is off the endpoint answers 404.
+- The login is checked again at every heartbeat (30 s). A speaker whose account has been removed is dropped, and so is one that connected while the server had no accounts, once it has one.
+- The relay proves itself to the engine with a secret the engine makes at each start and reports in its `ready` event, and names the account in a header. The engine refuses everything else that tries its port.
+- What one speaker can cost the main process is bounded in the relay. It may send 400 messages or 1 MB at once and then 100 messages or 256 kB a second; 8 messages or 64 kB before the engine leg is open; 16 MB may wait for a side that has stopped reading; 32 connections per account, 200 in all, and a socket the relay has given up on counts until it has closed. (On a server with no accounts every speaker is the same account, so there the limit is 32 in all.) A speaker over its allowance, or one that has stopped reading, is cut off rather than asked to close. A ping has to be answered with its own payload: a pong nobody asked for proves nothing.
+- A refused upgrade is answered with a plain HTTP status and its socket destroyed once the answer is out. Ending the socket is not enough. A refused peer that kept its own end open kept a socket on the server for as long as it liked, with no login, and with multiroom off as well.
+- Close codes are ours to choose, since the spec names none: 1000 when the engine closed the connection (it closes without a word on a protocol error), 1012 when the engine stops or dies, 1013 when it cannot be had, 1008 for a login that is gone or a speaker that sent too much before the engine could take it, 1001 when the server stops or reboots or the speaker stops answering pings. `sendspin-js` reconnects after any of them.
+- The identity is a file of its own, `identity.json`, written through a temporary file with mode 0600. A file with no usable key in it is set aside as `.bad`. A file that is there but cannot be read is never written over, because it may hold the key: that run uses a key that is not saved.
+- The connection follows the spec at `daf681a5` (2026-12-03), strictly. An unusable `client/init` is answered with `server/error`, a first message sent as binary included; every later failure closes the connection without a word, with the reason in the server's log. A value outside its range closes the connection whether or not the role it belongs to ends up active. A message type the spec does not define is ignored, whatever its prefix; one the spec defines for the server to send closes the connection.
+- Only `player@v1` is implemented, and it is activated only for a client that lists a format the server can send (FLAC at 16 or 24 bits or PCM at 16, mono or stereo, 44.1 or 48 kHz). `server/activate` declares no activity yet. Until PR 5 has groups, each speaker is alone in a stopped group named after it. `client/leave` and `client/command` are accepted and do nothing.
+- Pairing is not here. Every connection uses the published Sentinel key, and a browser that came through the relay counts as approved by the operator (decision 5). The handshake's other paths, a named key and a client that falls back from it to the Sentinel key, are implemented and tested, but nothing passes a named key yet.
+- The engine's clock is `process.hrtime` in whole microseconds. A clock request is stamped before anything else is done with the message, and its answer right before it is encrypted.
+- An engine that died comes back on the ladder, and a caller no longer jumps it (a change to PR 1's controller). Browsers reconnect within a second of losing the engine, and each reconnect used to start one at once, so an engine that kept crashing was restarted as fast as it could die. While the restart is waiting, a request is a 503 and a speaker is told to come back (1013).
+- An engine that does not report ready in time is killed with SIGKILL. On Linux and macOS it used to get a signal it only makes a note of while it is still starting, so one stuck in its start-up was never killed.
+- The engine's new `speakers` command returns one entry per speaker: under a kilobyte for an ordinary one, and bounded at a few kilobytes whatever the client sent. Nothing in the main server asks for it yet.
+- Checked by hand, not by the test suite: the real `sendspin-js` 6.1.0, headless in Node, through a real server's `/sendspin` with the server and engine on Node 24 and on Bun 1.4.4. Both cipher suites handshake, sync, stay connected through several heartbeats, and a volume change reaches the engine. The Rust crate's example player (e9a2cdb) completes the handshake and is then dropped at its first `client/state`, which still has the pre-release shape (section 11, point 8). The choice left open there, an upstream fix or a server that takes both shapes, is still open, and is due before the server speaker (PR 9).
+- Reviewed, as section 8 asks, by four independent passes: conformance to the spec, the security of the relay and the listener, start-up, shutdown and failure paths, and the tests themselves. They found no way past the login and no way to crash either process. What they did find is fixed and tested: the refused upgrade that kept its socket, the missing limit on what a speaker may send (one account could starve the engine and fill the main server's memory), a speaker outliving its login, a key file that could not be read being replaced by a new key, the restart ladder being skipped, a token that could not be decoded reaching the log as a stack trace, and several smaller departures from the spec. The pass over the tests changed the source in memory, one line at a time, and ran the suites against each change: 83 changes, of which 76 now fail a test. Six change nothing a test could see on Windows: four checks that something else makes as well, one guard that cannot be reached, and the key file's mode, which the Linux and macOS legs check. One no longer applied after the code it changed was rewritten. The pass also found tests that failed when the machine was busy for a moment. The heartbeat tests are now driven by the test, not by a timer, and every wait has a limit, so a regression fails a test instead of holding the run.
+- For the PRs that follow. PR 5: the relay's 16 MB limit has to stay above what the engine sends ahead to one speaker; the engine does not yet look at what is queued towards the relay; the `group` parameter of the address reaches the engine and is not used; and the automatic update's idle check (`src/util/update-check.js`) cannot see speakers, so a server that has played to speakers for ten minutes with no other request would count as idle and restart into an update. It has to ask whether a group is playing. Phase 4: the allowance for what a speaker may send has to be looked at again for the source role, which sends audio.
 
 Done when, driven by curl and a test page:
 - three browsers play an album in sync;
@@ -376,7 +407,7 @@ Each has the default the plan builds on.
 ## 10. Risks
 
 1. **The spec is still moving.** In phases 0–2 we ship both ends, so a spec change is a choice of when to update, not a break. Phase 3 is where it bites, hence the wait.
-2. **The Rust crate behind the server speaker is unfinished.** Its README says work in progress; encryption reached its main branch on 2026-11-30 and no published version has it. Phase 0 ran it on Windows: it handshakes, plays without underruns and corrects itself well under 1 ms by its own log, but one of its messages still has pre-release field names (section 11, point 8). Not yet done: listening to it next to a browser, and Linux (ALSA). If it disappoints there, the fallback is writing the timed output on the player's own audio engine, which is more work (that engine is paced by the sound device, not by time stamps).
+2. **The Rust crate behind the server speaker is unfinished.** Its README says work in progress; encryption reached its main branch on 2026-11-30 and no published version has it. Phase 0 ran it on Windows: it handshakes, plays without underruns and corrects itself well under 1 ms by its own log, but one of its messages still has pre-release field names (section 11, point 8). The real engine (PR 3) takes the spec's shape only, so it drops today's crate at that message; upstream had not changed by 2026-12-03. Not yet done: listening to it next to a browser, and Linux (ALSA). If it disappoints there, the fallback is writing the timed output on the player's own audio engine, which is more work (that engine is paced by the sound device, not by time stamps).
 3. **Browser sync and phone background playback are unverified.** Phase 0, questions 2.
 4. **The scheduler is the hard part.** Queue edits after audio has been sent, speakers joining mid-track, and per-speaker formats all meet there. The Python reference server's stream module alone is 158 KB.
 5. **A blocked main thread.** Browser audio crosses the main thread in the relay. Measured: sync holds with the thread blocked 1 s in every 4, and breaks only when it is blocked almost continuously; audio is buffered many seconds ahead. mStream has had blocks of 20 s and more, since fixed. The monitor makes the next one visible.
