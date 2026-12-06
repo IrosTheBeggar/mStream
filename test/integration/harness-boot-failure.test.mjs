@@ -15,6 +15,9 @@
  *  - a server that is not ready in time is reported as that, with what it
  *    last did with a request (refused it, answered 5xx, never answered) and
  *    the tail of both its output streams;
+ *  - a request fetch would not send is reported as that. A server started on
+ *    a port fetch refuses boots and is never reached, and that used to read
+ *    "fetch failed" with nothing after it;
  *  - the wait is over when the budget is, even if the server is sitting on a
  *    request;
  *  - a server that exited on its own is still reported by its exit code, now
@@ -32,16 +35,20 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startServer } from '../helpers/server.mjs';
+import { FETCH_REFUSES } from '../helpers/free-port.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STAND_IN = pathToFileURL(path.join(__dirname, '..', 'fixtures', 'harness', 'boot-stand-in.mjs')).href;
 
-// The readiness budget of the three cases that wait one out. It is also how
+// A port fetch will not send a request to (10080).
+const REFUSED_PORT = FETCH_REFUSES.at(-1);
+
+// The readiness budget of the four cases that wait one out. It is also how
 // long their stand-in gets to come up: to have written its two lines and, for
 // a request to go a telling second unanswered, to have its port open a second
 // before the end. A node process is there in a tenth of a second on an idle
 // machine; the rest is for a starved CI runner. The cases run side by side,
-// so the file takes one budget and not three. The other cases end when their
+// so the file takes one budget and not four. The other cases end when their
 // server does and keep the harness's own ninety seconds.
 const BUDGET_MS = 10_000;
 const NOT_READY = `server not ready within ${BUDGET_MS}ms: `;
@@ -84,6 +91,17 @@ describe('test harness: a boot that fails is reported as what it was', { concurr
       'the timeout, and the last answer: nothing was listening');
     assert.doesNotMatch(err.message, /exited with code/,
       'the exit code of the harness\'s own kill is not the server\'s');
+    wroteBothStreams(err, 'never-listens');
+  });
+
+  test('a server on a port fetch refuses is reported as a timeout that sent no request', { timeout: 60_000 }, async () => {
+    // Only a caller that names the port can have one: the harness's own come
+    // from helpers/free-port.mjs. Nothing needs to listen on it either, for
+    // fetch gives up before it would find out.
+    const err = await bootFailure('never-listens', { port: REFUSED_PORT, readyTimeoutMs: BUDGET_MS });
+    assert.match(err.message, new RegExp(`^${NOT_READY}fetch failed \\(bad port\\)\\n`),
+      'the timeout, and why nothing got through: without the cause this reads as a server that was down');
+    assert.doesNotMatch(err.message, /exited with code/);
     wroteBothStreams(err, 'never-listens');
   });
 
