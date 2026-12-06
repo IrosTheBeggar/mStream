@@ -131,6 +131,11 @@ export function createClientProtocol({ suite = SUITES[0], keypair = generateKeyp
  *     next(type, ms)           the payload of the next message of that type
  *                              (one already received counts), or a rejection
  *     messages                 every JSON message received, in order
+ *     audio                    every audio chunk received, in order:
+ *                              { timestampUs, sendAheadUs, audio, receivedUs,
+ *                              after }, where `after` is how many JSON
+ *                              messages had arrived before it (so a chunk can
+ *                              be placed after a stream/start or a clear)
  *     closed                   resolves with the close code when the socket closes
  *     activate(hello)          client/hello → { activate, group }: the payloads of
  *                              server/activate and group/update
@@ -147,6 +152,7 @@ export function connectClient(url, { headers = {}, wsOptions = {}, ...protocolOp
   const protocol = createClientProtocol(protocolOptions);
   const ws = new WebSocket(url, { headers, perMessageDeflate: false, ...wsOptions });
   const messages = [];
+  const audio = [];
   const waiters = [];
   let step = 'server/init';
   let resolveClosed;
@@ -184,7 +190,7 @@ export function connectClient(url, { headers = {}, wsOptions = {}, ...protocolOp
   }
 
   const client = {
-    ws, protocol, messages, closed, next,
+    ws, protocol, messages, audio, closed, next,
     send(type, payload) { for (const bytes of protocol.seal(type, payload)) { ws.send(bytes, { binary: true }); } },
     sendRaw(bytes, binary = true) { ws.send(bytes, { binary }); },
     async activate(hello = playerHello()) {
@@ -242,7 +248,12 @@ export function connectClient(url, { headers = {}, wsOptions = {}, ...protocolOp
         } else {
           if (!isBinary) { throw new Error('the server sent text after the handshake'); }
           const message = protocol.open(data);
-          if (message !== null && message.type !== undefined) { deliver(message); }
+          if (message === null) { return; }
+          if (message.type !== undefined) {
+            deliver(message);
+          } else if (message.binary === wire.TYPE_PLAYER_AUDIO) {
+            audio.push({ ...wire.decodeAudioChunk(message.body), receivedUs: nowUs(), after: messages.length });
+          }
         }
       } catch (err) {
         fail(err);

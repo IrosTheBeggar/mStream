@@ -10,6 +10,9 @@
  *   - a connection it takes goes all the way: handshake, activation, clock
  *     requests and state, for both cipher suites
  *   - it knows who is connected, as which account, and forgets who left
+ *   - it tells the groups what happens to each speaker, with the group its
+ *     address asked for, and a mistake in the groups costs a log line, not
+ *     the engine
  *   - a message longer than a Noise message closes the connection
  *   - there is a limit on connections, and close() drops them all and frees
  *     the port, without waiting for a speaker that does not answer
@@ -173,6 +176,8 @@ describe('multiroom listener: a connection it takes', BLOCK, () => {
       assert.equal(speaker.player.volume, 60);
       assert.equal(speaker.time.requests, 8);
       assert.equal(speaker.requestedGroup, null);
+      // A real socket can say how much it has taken and not sent: the scheduler holds back on that.
+      assert.equal(speaker.unsentBytes, 0, 'everything said so far has gone out');
       assert.equal(listener.size, 1);
       assert.ok(changes.length >= 2, 'the engine is told when a speaker becomes active and when its state changes');
     });
@@ -385,5 +390,66 @@ describe('refuseUpgrade: how an upgrade is refused', BLOCK, () => {
     const socket = fakeSocket();
     refuseUpgrade(socket, 401, 'Unauthorized');
     assert.doesNotThrow(() => socket.emit('error', new Error('read ECONNRESET')));
+  });
+});
+
+describe('multiroom listener: telling the groups', BLOCK, () => {
+  // The groups' side of a listener, writing down what it is told. `fail` names the calls that throw.
+  function recorder({ group = null, fail = [] } = {}) {
+    const calls = [];
+    const hook = (what) => (connection, extra) => {
+      calls.push(what === 'join' ? [what, connection.id, extra] : [what, connection.id]);
+      if (fail.includes(what)) { throw new Error(`${what} went wrong`); }
+      return what === 'join' ? group : undefined;
+    };
+    return { calls, speakers: { join: hook('join'), activated: hook('activated'), changed: hook('changed'), left: hook('left'), gone: hook('gone') } };
+  }
+
+  test('what happens to a speaker is told as it happens, with the group its address asked for', async () => {
+    const group = { id: 'g'.repeat(43), name: 'Kitchen', playbackState: 'playing' };
+    const { calls, speakers } = recorder({ group });
+    const { url, headers, listener } = await listen({ speakers });
+    const client = await connectClient(url, { headers: headers('paul', { [GROUP_HEADER]: encodeURIComponent('the group it wants') }) });
+    open.push({ close: () => { client.ws.terminate(); } });
+    const hello = await client.activate();
+    assert.deepEqual(hello.group, { playback_state: 'playing', group_id: group.id, group_name: 'Kitchen' }, 'what join() answers is what the client is told');
+    client.send('client/state', playerState());
+    client.send('client/leave', {});
+    await client.timeBurst(1);   // answered in order: the two before it have been handled
+    await client.close();
+    await until(() => listener.size === 0, 'the speaker to be forgotten');
+    const id = calls[0][1];
+    assert.deepEqual(calls, [['join', id, 'the group it wants'], ['activated', id], ['changed', id], ['left', id], ['gone', id]]);
+  });
+
+  test('an address that names no group says so, and a client that never said hello is only ever gone', async () => {
+    const { calls, speakers } = recorder({ group: { id: 'g'.repeat(43), name: 'Kitchen', playbackState: 'stopped' } });
+    const { connect, listener } = await listen({ speakers });
+    const quiet = await connect('paul');
+    await quiet.close();
+    await until(() => listener.size === 0, 'the first to be forgotten');
+    assert.deepEqual(calls.map(([what]) => what), ['gone']);
+    const client = await connect('paul');
+    await client.activate();
+    assert.deepEqual(calls[1].slice(0, 1).concat(calls[1][2]), ['join', null]);
+  });
+
+  test('a mistake in the groups costs a log line, not the engine: the speaker sits alone and is still looked after', async () => {
+    const { calls, speakers } = recorder({ fail: ['join', 'activated', 'changed', 'left', 'gone'] });
+    const { connect, listener, logs } = await listen({ speakers });
+    const client = await connect('paul');
+    const hello = await client.activate();
+    assert.match(hello.group.group_id, /^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual([hello.group.group_name, hello.group.playback_state], ['Test speaker', 'stopped']);
+    client.send('client/state', playerState());
+    client.send('client/leave', {});
+    assert.equal((await client.timeBurst(2)).length, 2, 'and it is still answered');
+    await client.close();
+    await until(() => listener.size === 0, 'the speaker to be forgotten');
+    assert.deepEqual(calls.map(([what]) => what), ['join', 'activated', 'changed', 'left', 'gone']);
+    const errors = logs.filter((line) => /^error: speaker #\d+: /.test(line));
+    assert.equal(errors.length, 5, logs.join('\n'));
+    assert.match(errors[0], /could not be given a group: Error: join went wrong/);
+    assert.match(errors[4], /the groups could not be told it had gone: Error: gone went wrong/);
   });
 });

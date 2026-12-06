@@ -6,9 +6,11 @@
 // It answers the main server over the line protocol (ipc.js), loads and saves
 // its state (store.js) and its Sendspin identity (identity.js), listens for
 // speakers on a loopback port (listener.js), watches its own thread for
-// stalls, and shuts down cleanly. A speaker that connects gets as far as
-// being a known, clock-synced client (connection.js). The groups and the
-// audio arrive in later pieces and hang off this.
+// stalls, and shuts down cleanly. A speaker that connects becomes a known,
+// clock-synced client (connection.js) with a place in a group (groups.js),
+// and a group that plays has a scheduler that sends it audio (scheduler.js).
+// The commands for all of that are the groups'; this file adds the few that
+// are about the process itself.
 //
 // LIFETIME: the engine belongs to the server that started it. Its input pipe
 // closing means that server is gone (it closes the pipe to stop us, and the
@@ -19,11 +21,14 @@ import { createLineDecoder, createResponder, encodeLine } from './ipc.js';
 import { createStore } from './store.js';
 import { loadIdentity } from './identity.js';
 import { startListener } from './listener.js';
+import { createGroups } from './groups.js';
+import { runningFfmpeg } from './pipeline/ffmpeg-process.js';
 import { clock as engineClock } from './clock.js';
 import { startLoopLagMonitor } from '../util/loop-lag.js';
 
 // Version of the main ↔ engine protocol, reported in the ready event.
-export const PROTOCOL = 1;
+// 2: groups, queues and playback; state.get answers with the live state.
+export const PROTOCOL = 2;
 // A stall this long in the engine's own thread is worth a log line: it is the
 // thread that stamps and paces audio.
 export const ENGINE_LAG_WARN_MS = 200;
@@ -67,9 +72,14 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
   const store = createStore({ dir: payload.dataDir, log });
   const stateSource = await store.load();
   const identity = await loadIdentity({ dir: payload.dataDir, log });
+  // Where ffmpeg is. The main server finds it, and at boot may still be
+  // fetching it, so it says where with its requests (`ffmpegPath`), not once
+  // at the start: the latest word counts.
+  let ffmpeg = null;
+  const groups = createGroups({ clock, store, log, emit: (event) => send(event), ffmpegPath: () => ffmpeg });
   // Where speakers connect: a loopback port only this engine's own server can
   // use, because only it is told the secret (in the ready event below).
-  const listener = await listen({ identity, clock, log });
+  const listener = await listen({ identity, clock, log, speakers: groups.speakers });
 
   const monitor = startLoopLagMonitor({ name: 'the multiroom engine', warnMs: lagWarnMs, log: (line) => log('warn', line) });
 
@@ -80,7 +90,15 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
     const deadline = setTimeout(() => exit(code), SHUTDOWN_DEADLINE_MS);
     deadline.unref?.();
     const done = () => { clearTimeout(deadline); exit(code); };
-    // Speakers first: each is told the connection is closing, so a browser
+    // What plays is paused first: each group's place is written down, its
+    // ffmpeg processes are ended and its speakers are told their stream is
+    // over. A mistake in there must not keep the engine from going.
+    try {
+      groups.stopAll();
+    } catch (err) {
+      log('error', `could not pause the groups while stopping: ${err?.stack || err}`);
+    }
+    // Then the speakers: each is told the connection is closing, so a browser
     // reconnects by itself once the engine is back. Neither this nor
     // store.flush() rejects: a failed save is logged by the store itself.
     Promise.all([listener.close(), store.flush()]).then(() => {
@@ -89,26 +107,43 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
     });
   }
 
+  const handlers = {
+    // Groups, queues, playback and volume: groups.js lists them. `state.get` is among them.
+    ...groups.commands,
+    ping: () => ({ pong: true, pid, uptimeMs: Date.now() - startedAt }),
+    status: () => ({
+      pid, uptimeMs: Date.now() - startedAt, protocol: PROTOCOL, stateSource,
+      serverId: identity.serverId, identitySource: identity.source,
+      speakers: listener.size,
+      playing: groups.playing(),
+      ffmpeg: ffmpeg !== null,
+      // The ffmpeg processes this engine has started that have not gone: a
+      // decoder for each group that plays and an encoder for each format in
+      // use, and none when nothing plays. A number that only grows is a leak.
+      ffmpegProcesses: runningFfmpeg(),
+      thread: monitor.snapshot(),
+    }),
+    // Who is connected, one entry each (connection.js snapshot()).
+    speakers: () => ({ speakers: listener.snapshot() }),
+    shutdown: () => {
+      // Reply first (the handler's return value goes out before the next tick), then stop.
+      setImmediate(() => shutdown('the server asked'));
+      return { stopping: true };
+    },
+  };
   const respond = createResponder({
     send,
-    onError: (cmd, err) => log('warn', `command ${cmd} failed: ${err?.message || err}`),
-    handlers: {
-      ping: () => ({ pong: true, pid, uptimeMs: Date.now() - startedAt }),
-      'state.get': () => ({ rev: store.rev, state: store.get() }),
-      status: () => ({
-        pid, uptimeMs: Date.now() - startedAt, protocol: PROTOCOL, stateSource,
-        serverId: identity.serverId, identitySource: identity.source,
-        speakers: listener.size,
-        thread: monitor.snapshot(),
-      }),
-      // Who is connected, one entry each (connection.js snapshot()).
-      speakers: () => ({ speakers: listener.snapshot() }),
-      shutdown: () => {
-        // Reply first (the handler's return value goes out before the next tick), then stop.
-        setImmediate(() => shutdown('the server asked'));
-        return { stopping: true };
-      },
+    // A request that is refused (no such group, an empty queue) is the main
+    // server's to report to whoever asked. A mistake of ours is worth a line
+    // here, with where it happened.
+    onError: (cmd, err) => {
+      const ours = err instanceof TypeError || err instanceof ReferenceError;
+      log(ours ? 'error' : 'debug', `command ${cmd} failed: ${ours ? err.stack : err?.message || err}`);
     },
+    handlers: Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [name, (params) => {
+      if (typeof params.ffmpegPath === 'string' && params.ffmpegPath !== '') { ffmpeg = params.ffmpegPath; }
+      return handler(params);
+    }])),
   });
 
   const decoder = createLineDecoder(

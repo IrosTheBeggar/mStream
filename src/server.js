@@ -674,6 +674,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     },
     isScanning: () => (taskQueueMod ? taskQueueMod.isScanning() : true),
     msSinceActivity: () => Date.now() - lastUserRequestAt,
+    // Speakers that are playing make no requests: the engine says whether a
+    // group is playing, and a restart would cut the music off.
+    isPlaying: () => multiroom.playing(),
   });
   scrobblerApi.setup(mstream);
   remoteApi.setupAfterAuth(mstream, server);

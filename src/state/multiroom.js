@@ -32,6 +32,7 @@ import * as killQueue from './kill-list.js';
 import { getDirname } from '../util/esm-helpers.js';
 import { launchWorker, SERVICE_WORKER_OPTS } from '../util/worker-process.js';
 import { startLoopLagMonitor } from '../util/loop-lag.js';
+import { ffmpegBin } from '../util/ffmpeg-bootstrap.js';
 import WebError from '../util/web-error.js';
 import { createLineDecoder, createRequester, encodeLine } from '../multiroom/ipc.js';
 
@@ -68,6 +69,10 @@ const defaultDeps = {
   spawn: (payload) => launchWorker('multiroom', ENGINE_SCRIPT, payload, SERVICE_WORKER_OPTS),
   enabled: () => config.program?.multiroom?.enabled === true,
   dataDir: () => path.join(config.program.storage.dbDirectory, 'multiroom'),
+  // Where ffmpeg is, or null while this server has none (at boot it may still
+  // be fetching it). The engine decodes and encodes with it and has no way to
+  // find it, so every request says where it is now.
+  ffmpegPath: () => ffmpegBin(),
   readyTimeoutMs: READY_TIMEOUT_MS,
   stopWaitMs: STOP_WAIT_MS,
   requestTimeoutMs: REQUEST_TIMEOUT_MS,
@@ -129,7 +134,7 @@ export function createController(overrides = {}) {
       throw unavailable('The multiroom engine could not be started: it has no input or output pipe');
     }
 
-    const gen = { proc, startedAt: Date.now(), ready: false, stopping: false, ended: false, onEnd: [], requester: null, becameReady: null };
+    const gen = { proc, startedAt: Date.now(), ready: false, playing: false, stopping: false, ended: false, onEnd: [], requester: null, becameReady: null };
     gen.requester = createRequester({
       defaultTimeoutMs: deps.requestTimeoutMs,
       send: (message) => new Promise((resolve, reject) => {
@@ -201,6 +206,11 @@ export function createController(overrides = {}) {
         const level = LOG_LEVELS.has(message.level) ? message.level : 'info';
         winston[level](`[multiroom] ${String(message.msg).slice(0, 2000)}`);
         return;
+      }
+      if (message.event === 'state') {
+        // Kept for playing(): the engine sends this a moment after every change.
+        const groups = message.state?.groups;
+        gen.playing = Array.isArray(groups) && groups.some((group) => group?.state === 'playing');
       }
       events.emit('engine-event', message);
       return;
@@ -327,8 +337,10 @@ export function createController(overrides = {}) {
     await start();
     const gen = engine;
     if (!gen?.ready) { throw unavailable('The multiroom engine is not running'); }
+    const ffmpegPath = deps.ffmpegPath();
+    const sent = typeof ffmpegPath === 'string' && ffmpegPath !== '' ? { ...params, ffmpegPath } : params;
     try {
-      return await gen.requester.request(cmd, params, timeoutMs);
+      return await gen.requester.request(cmd, sent, timeoutMs);
     } catch (err) {
       if (err?.code === 'ETIMEDOUT') { throw unavailable(`The multiroom engine did not answer (${cmd})`); }
       throw err;
@@ -423,10 +435,22 @@ export function createController(overrides = {}) {
     });
   }
 
+  /**
+   * Is a group playing to speakers right now? From the engine's last `state`
+   * event, so it trails a change by a moment, and it is false whenever no
+   * engine is running. The automatic update asks before it restarts the
+   * server: nothing else here would tell it that music is on, because a
+   * speaker that is playing makes no requests.
+   */
+  function playing() {
+    return engine?.ready === true && engine.playing === true;
+  }
+
   function status() {
     return {
       enabled: deps.enabled(),
       running: engine?.ready === true,
+      playing: playing(),
       starting: starting !== null,
       pid: engine?.ready ? engine.pid : null,
       startedAt: engine?.ready ? new Date(engine.startedAt).toISOString() : null,
@@ -439,7 +463,7 @@ export function createController(overrides = {}) {
     };
   }
 
-  return { start, stop, restart, request, relayTarget, killSync, arm, status, events };
+  return { start, stop, restart, request, relayTarget, killSync, arm, status, playing, events };
 }
 
 // ── Default instance ──────────────────────────────────────────────────────────
@@ -455,4 +479,5 @@ export const request = (cmd, params, timeoutMs) => controller.request(cmd, param
 export const relayTarget = () => controller.relayTarget();
 export const arm = () => controller.arm();
 export const status = () => controller.status();
+export const playing = () => controller.playing();
 export const events = controller.events;
