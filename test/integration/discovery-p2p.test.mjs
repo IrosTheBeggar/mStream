@@ -43,6 +43,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { startServer } from '../helpers/server.mjs';
 import { embeddingBlob, makeSnapshotFile } from '../helpers/p2p-shelf.mjs';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 import { resolveSidecarBinary } from '../../src/state/discovery-p2p.js';
 import { mergeSeedLists } from '../../src/state/discovery-seeds.js';
 import { signSeedList } from '../../src/state/discovery-seeds-verify.js';
@@ -1820,7 +1821,7 @@ describe('discovery seeds — mergeSeedLists', () => {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(signedList));
     });
-    await new Promise((r) => listServer.listen(0, '127.0.0.1', r));
+    await listenOnFreePort(listServer);
     listUrl = `http://127.0.0.1:${listServer.address().port}/discovery-seeds.json`;
 
     server = await startServer({

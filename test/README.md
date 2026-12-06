@@ -55,6 +55,14 @@ folders boot a server and/or generate fixtures, so they need:
 - **rust-parser** (optional) at `bin/rust-parser/` or `rust-parser/target/release/`.
   Scanner-parity tests skip cleanly when it's absent and fall back to the JS scanner.
 
+A test that needs a port takes it from [helpers/free-port.mjs](helpers/free-port.mjs):
+`findFreePort()` for a server it is about to start, `listenOnFreePort(server)`
+for a listener of its own, in place of `server.listen(0, '127.0.0.1')`. Node's
+`fetch` refuses to send a request to some ports, and an OS whose range of ports
+to hand out starts low hands those out too: the server boots, and the test
+cannot reach it. A listener that only `node:http` or a raw socket talks to is
+not affected.
+
 ## Manual harnesses (opt-in)
 
 These exercise real external systems, so they're **not** part of `npm test` —

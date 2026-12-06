@@ -26,6 +26,7 @@ import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
 import { orderName } from '../../src/db/name-key.js';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 let testRoot, server, base;
 let config, manager, dbApi, searchApi;
@@ -169,7 +170,7 @@ before(async () => {
   dbApi.setup(app);
   searchApi.setup(app);
   server = http.createServer(app);
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await listenOnFreePort(server);
   base = `http://127.0.0.1:${server.address().port}`;
 });
 

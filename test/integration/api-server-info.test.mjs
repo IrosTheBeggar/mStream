@@ -52,7 +52,7 @@ import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import jwt from 'jsonwebtoken';
@@ -61,18 +61,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.unref();
-    s.on('error', reject);
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-  });
-}
 
 async function pollReady(base, getExitCode, timeoutMs = 90_000) {
   const start = Date.now();
@@ -393,7 +381,7 @@ describe('layered /api/ in public-access mode', () => {
     cfg.lockAdmin = true;
     // Fresh port — Windows can race re-binding a just-killed listener;
     // the identity lives in the data dir, not the port.
-    cfg.port = await freePort();
+    cfg.port = await findFreePort();
     await fs.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
 
     const proc2 = spawn(process.execPath, ['cli-boot-wrapper.js', '-j', cfgPath],
