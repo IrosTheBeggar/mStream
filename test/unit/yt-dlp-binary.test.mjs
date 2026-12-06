@@ -241,4 +241,26 @@ describe('the yt-dlp executable', () => {
     assert.equal(await ytdlp.isAvailable(bin), true);
     await assert.rejects(ytdlp.version(bin), /is not something this system can run \(\w+\)$/);
   });
+
+  test('a version check that ends without an answer is marked as that; one that answers with an error is not', async () => {
+    // node runs each script as the yt-dlp under test.
+    let n = 0;
+    const as = (source) => {
+      const file = path.join(dir, `stand-in-${n++}.mjs`);
+      fs.writeFileSync(file, source);
+      return { cmd: process.execPath, prefix: [file] };
+    };
+
+    // Out of time.
+    await assert.rejects(ytdlp.version(as('setTimeout(() => {}, 60000);'), { timeoutMs: 500 }),
+      (err) => err.noAnswer === true && /did not answer within/.test(err.message));
+    // Ended from outside before it said a word, which is what a check that is
+    // killed under the server leaves: a signal, or on Windows exit code 1.
+    await assert.rejects(ytdlp.version(as('process.kill(process.pid, "SIGTERM"); setTimeout(() => {}, 60000);')),
+      (err) => err.noAnswer === true && /before it answered/.test(err.message));
+    // An error it wrote itself is an answer, and a verdict.
+    await assert.rejects(ytdlp.version(as('console.error("ERROR: this build is broken"); process.exit(1);')),
+      (err) => err.noAnswer === undefined && err.message === 'this build is broken');
+    assert.equal(await ytdlp.version(as('console.log("2026.08.19");')), '2026.08.19');
+  });
 });

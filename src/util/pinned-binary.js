@@ -24,7 +24,10 @@
  *   - A download is capped at the pinned size, must hash to the pinned
  *     sha256, and must pass a real execution probe BEFORE it replaces
  *     anything. A miss is deleted and refused: no fallback, no
- *     retry-with-less-verification.
+ *     retry-with-less-verification. A probe that ends without an answer —
+ *     the mark of a busy or memory-starved host, not of a wrong build
+ *     (probe-verdict.js) — is put a second time with a longer wait, and a
+ *     refusal after that says it got no answer.
  *   - The swap is a rename-aside dance, so a locked or failing swap rolls
  *     back, and every install is recorded in a receipt (.fetched.json).
  *   - One in-flight ensure per install dir, so a boot path and an admin
@@ -70,12 +73,24 @@ import { spawn } from 'node:child_process';
 import winston from 'winston';
 import { appRoot, dataRoot } from './esm-helpers.js';
 import { downloadToFile, computeFileChecksum } from './ffmpeg-bootstrap.js';
+import { spawnFailureSaysNothing, builtForAnotherMachine, endedFromOutside, exitCodeText } from './probe-verdict.js';
 import { writeJsonAtomic } from './atomic-json.js';
 
-// A one-shot probe must answer well inside this window. Both families' probes
-// do no network and no device I/O, so a stall means a broken binary, not a
-// busy host.
+// How long one run of a probe may take. The probes do no network and no
+// device I/O, so a healthy binary answers well inside this window on a host
+// that has time for it. One that does not has said nothing about itself: a
+// loaded box, a first-exec antivirus scan or a build that unpacks itself on
+// every start (yt-dlp) can take longer and still answer correctly. So a probe
+// without an answer is put once more, with PROBE_RETRY_FACTOR times the
+// wait, before the download is refused.
 const PROBE_TIMEOUT_MS = 15000;
+const PROBE_RETRY_FACTOR = 4;
+// The second run does not follow on the heels of the first: an ending that
+// came at once (no memory, a file held busy) would come again in the same
+// instant. At most this long, and a fifteenth of the first run's wait.
+const PROBE_RETRY_PAUSE_MS = 1000;
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 // Everything that goes into a URL is validated as a plain token first: the
 // manifest is committed and reviewed, but these checks keep a bad merge or
@@ -153,36 +168,82 @@ const ON_DISK_POLICIES = {
   },
 };
 
-// Spawn `binPath` with `args` and accept it only if stdout matches. The
+// What a probe says about the binary it ran: { ok: true }, or { ok: false,
+// why } with noAnswer: true when its ending says nothing about the binary
+// (see probe-verdict.js). An injected probe may answer with a bare boolean,
+// as they always have: that is a verdict.
+function probeAnswer(result) {
+  if (result && typeof result === 'object') {
+    return { ok: result.ok === true, noAnswer: result.noAnswer === true, why: result.why ? String(result.why) : '' };
+  }
+  return { ok: !!result, noAnswer: false, why: '' };
+}
+
+// Windows exit codes with which the loader says "this program cannot be
+// loaded here": a DLL, an ordinal or an entry point it needs is missing, or
+// the image is not one for this machine. Nothing was printed and nothing
+// crashed, so probe-verdict.js would call it ended from outside; for a
+// download it is the unsupported host this probe exists to catch.
+const WINDOWS_UNLOADABLE_EXITS = new Set([0xC0000135, 0xC0000138, 0xC0000139, 0xC000007B]);
+
+// Spawn `binPath` with `args` once and accept it only if stdout matches. The
 // staged binary must prove it executes before it replaces anything; this
 // catches wrong-arch downloads, truncation the size check missed, and libc
-// mismatches.
-function runProbe(binPath, args, accept) {
+// mismatches. Resolves with a probeAnswer().
+function runProbe(binPath, args, accept, timeoutMs) {
   return new Promise((resolve) => {
+    const notStarted = (err) => {
+      const code = String(err?.code || err?.message || 'unknown error');
+      // Windows has one unnamed error for "no memory to start this" and for
+      // a build made for another machine, and the second is a verdict.
+      const noAnswer = spawnFailureSaysNothing(code, binPath) && !builtForAnotherMachine(binPath);
+      return { ok: false, noAnswer, why: `could not be started: ${code}` };
+    };
     let child;
     try {
-      child = spawn(binPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    } catch (_err) {
-      // Windows throws synchronously ("spawn UNKNOWN") for a corrupt image
-      // instead of emitting the async 'error' event. See ffmpeg-bootstrap's
-      // getFfmpegVersion for the long-form scar.
-      return resolve(false);
+      child = spawn(binPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      // Windows throws synchronously ("spawn UNKNOWN") for a corrupt image,
+      // and for one there is no memory to start, instead of emitting the
+      // async 'error' event. See ffmpeg-bootstrap's getFfmpegVersion for the
+      // long-form scar.
+      return resolve(notStarted(err));
     }
     let out = '';
+    let said = '';
+    let timer = null;
     let settled = false;
-    const finish = (ok) => {
+    const finish = (answer) => {
       if (settled) { return; }
       settled = true;
       clearTimeout(timer);
-      resolve(ok);
+      resolve(answer);
     };
-    const timer = setTimeout(() => {
+    // Listened for before anything else is touched: with the process or file
+    // table full (EMFILE, ENFILE) Node hands back a child that has no stdio
+    // at all, and an 'error' event nobody hears takes the server down.
+    child.on('error', (err) => finish(notStarted(err)));
+    timer = setTimeout(() => {
+      // Settled before the kill: a kill that fails emits 'error' on the spot,
+      // and that is not what this probe ended of.
+      finish({ ok: false, noAnswer: true, why: `no answer within ${timeoutMs / 1000} s` });
       try { child.kill('SIGKILL'); } catch (_err) { /* already gone */ }
-      finish(false);
-    }, PROBE_TIMEOUT_MS);
-    child.stdout.on('data', (d) => { out += d; });
-    child.on('close', () => finish(accept.test(out.trim())));
-    child.on('error', () => finish(false));
+    }, timeoutMs);
+    child.stdout?.on('data', (d) => { out += d; });
+    // What a build writes to stderr is not the answer asked for, but it is
+    // one: a loader's complaint, a panic. Its end is kept for the refusal.
+    child.stderr?.on('data', (d) => { said = (said + d).slice(-2048); });
+    child.on('close', (code, signal) => {
+      if (accept.test(out.trim())) { return finish({ ok: true }); }
+      const how = signal ? `ended by ${signal}` : `exit code ${exitCodeText(code)}`;
+      const line = (text, which) => text.trim().split('\n').at(which).trim().slice(0, 120);
+      // A whole line of something else, or anything on stderr, is still an
+      // answer. Without a word it depends on how the probe ended.
+      if (out.includes('\n')) { return finish({ ok: false, why: `it answered "${line(out, 0)}"` }); }
+      if (said.trim()) { return finish({ ok: false, why: `it said "${line(said, -1)}", ${how}` }); }
+      const unloadable = process.platform === 'win32' && WINDOWS_UNLOADABLE_EXITS.has(code >>> 0);
+      finish({ ok: false, noAnswer: !unloadable && endedFromOutside(code, signal), why: `no output, ${how}` });
+    });
   });
 }
 
@@ -192,13 +253,17 @@ function runProbe(binPath, args, accept) {
  *   family            directory under bin/, platform-key prefix, log tag
  *   baseEnv           env var that swaps the download URL's base
  *   onDiskPolicy      'pin-is-law' | 'receipt-gated' (see the header)
- *   probe             { flag, args(scratchDir), accept, scratchDir }
+ *   probe             { flag, args(scratchDir), accept, scratchDir, timeoutMs? }
  *                       flag        names the probe in the failure message
  *                       args        the command line; gets a scratch dir when
  *                                   scratchDir is true
  *                       accept      RegExp the probe's stdout must match
  *                       scratchDir  the probe writes somewhere: hand it a
  *                                   throwaway directory and sweep it after
+ *                       timeoutMs   how long one run may take before it
+ *                                   counts as no answer (PROBE_TIMEOUT_MS
+ *                                   when absent); the second try gets
+ *                                   PROBE_RETRY_FACTOR times as long
  *   noun              what the log lines call the artifact
  *   unpublishedMeans  what no build for this platform means to the operator
  *   pinReceipt        optional: (entry) => extra fields the receipt records
@@ -211,6 +276,10 @@ export function createPinnedBinary({ family, baseEnv, onDiskPolicy, probe: probe
   if (!family || !baseEnv || !noun || !unpublishedMeans
       || !probeSpec || typeof probeSpec.args !== 'function' || !(probeSpec.accept instanceof RegExp) || !probeSpec.flag) {
     throw new Error(`pinned-binary: incomplete configuration for ${family || 'an unnamed family'}`);
+  }
+  const probeTimeoutMs = probeSpec.timeoutMs === undefined ? PROBE_TIMEOUT_MS : probeSpec.timeoutMs;
+  if (!Number.isFinite(probeTimeoutMs) || probeTimeoutMs <= 0) {
+    throw new Error(`pinned-binary: ${family}'s probe timeoutMs must be a positive number of milliseconds`);
   }
 
   // ── Platform key ───────────────────────────────────────────────────────────
@@ -295,7 +364,24 @@ export function createPinnedBinary({ family, baseEnv, onDiskPolicy, probe: probe
 
   // ── Ensure ─────────────────────────────────────────────────────────────────
 
-  const realProbe = (binPath, scratchDir) => runProbe(binPath, probeSpec.args(scratchDir), probeSpec.accept);
+  // The execution probe, put a second time when the first run ended without
+  // an answer: out of time, never started for lack of memory, or ended from
+  // outside. A server that was being stopped is itself gone before the second
+  // answer, a machine short of memory may have some by then, and a healthy
+  // build answers. The second run's answer stands. A wrong answer is never
+  // asked again.
+  const realProbe = async (binPath, scratchDir) => {
+    const run = (timeoutMs) => runProbe(binPath, probeSpec.args(scratchDir), probeSpec.accept, timeoutMs);
+    const first = await run(probeTimeoutMs);
+    if (first.ok || !first.noAnswer) { return first; }
+    const retryMs = probeTimeoutMs * PROBE_RETRY_FACTOR;
+    winston.warn(`[${family}] the downloaded ${noun} gave no answer to its ${probeSpec.flag} probe (${first.why}) — asking once more, with ${retryMs / 1000} s`);
+    await sleep(Math.min(PROBE_RETRY_PAUSE_MS, probeTimeoutMs / 15));
+    // What a probe that was cut short left behind is not the next one's to
+    // trip over.
+    if (scratchDir) { await fsp.rm(scratchDir, { recursive: true, force: true }).catch(() => {}); }
+    return run(retryMs);
+  };
 
   // The mirror / loopback base for this family, read lazily so tests and
   // mirrors don't depend on import order; '' when the derived URL stands.
@@ -335,7 +421,8 @@ export function createPinnedBinary({ family, baseEnv, onDiskPolicy, probe: probe
 
   // `probe` is injectable for the unit tests (their loopback server hands out
   // fixture bytes that no OS will execute); production always uses the real
-  // execution probe.
+  // execution probe. It resolves true or false, or a probeAnswer() when it
+  // can say why.
   async function ensureInto({ manifestDir = defaultManifestDir(), installDir, key: k = key(), probe = realProbe }) {
     const dest = path.join(installDir, k);
     const entry = manifestEntry({ manifestDir, key: k });
@@ -409,8 +496,12 @@ export function createPinnedBinary({ family, baseEnv, onDiskPolicy, probe: probe
       } else {
         probed = await probe(staged);
       }
-      if (!probed) {
-        throw new Error(`downloaded ${label} verified but failed its ${probeSpec.flag} execution probe — wrong platform build or unsupported host`);
+      const answer = probeAnswer(probed);
+      if (!answer.ok) {
+        const why = answer.why ? ` (${answer.why})` : '';
+        throw new Error(answer.noAnswer
+          ? `downloaded ${label} verified but it gave no answer to its ${probeSpec.flag} execution probe${why} — not installed; that is what a busy or memory-starved host looks like, not a wrong build`
+          : `downloaded ${label} verified but failed its ${probeSpec.flag} execution probe${why} — wrong platform build or unsupported host`);
       }
 
       // Swap in: rename the old aside first (Windows allows renaming a

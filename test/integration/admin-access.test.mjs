@@ -36,6 +36,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -104,7 +105,7 @@ async function bootMstream(tmpDir, musicDir, extraConfig = {}) {
     {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NODE_ENV: 'test' },
+      env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV },
     },
   );
   proc.stdout.on('data', () => {});
