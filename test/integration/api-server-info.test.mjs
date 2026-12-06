@@ -213,7 +213,7 @@ describe('layered /api/ server info', () => {
     // A request that arrived over the discovery mesh and is now waiting on
     // a human — the row the inbound DM handler writes, planted straight
     // into the server's database (the server counts live, per call).
-    const dbFile = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'));
+    const dbFile = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     dbFile.prepare(`
       INSERT INTO federation_requests
         (uuid, direction, peer_endpoint_id, peer_name, message, state, expires_at)

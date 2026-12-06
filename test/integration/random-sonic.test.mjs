@@ -155,7 +155,7 @@ before(async () => {
     ['Neon', V.far],
     ['Lib2 Song', V.lib2],
   ];
-  const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+  const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
   try {
     const ins = ddb.prepare(`
       INSERT INTO discovery_tracks
