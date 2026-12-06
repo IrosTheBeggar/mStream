@@ -863,8 +863,10 @@ const lyricsOptions = Joi.object({
 
 // Multiroom: synced playback to several speakers at once, being built in
 // stages (docs/multiroom-plan.md). Off by default until it is usable; while
-// off, nothing of it runs (src/state/multiroom.js). Turning it on today only
-// makes the playback engine startable: no route or page uses it yet.
+// off, nothing of it runs (src/state/multiroom.js), its API answers 403 and
+// /sendspin answers 404. Turning it on today gives the engine, the speaker
+// endpoint and the HTTP API (src/api/multiroom-control.js); no page uses them
+// yet.
 const multiroomOptions = Joi.object({
   enabled: Joi.boolean().default(false),
 });

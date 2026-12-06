@@ -50,7 +50,12 @@ import { createQueue, MAX_DURATION_MS } from './queue.js';
 import { createScheduler } from './scheduler.js';
 import { MASTER } from './pipeline/formats.js';
 
+// Groups made by hand, on the whole server.
 export const MAX_GROUPS = 64;
+// The group every account has without making it is outside that limit: an
+// account must not be able to make so many groups that another is left with
+// none. This bounds those (one to an account that has ever asked for it).
+export const MAX_DEFAULT_GROUPS = 1024;
 // How many speakers are remembered while they are not connected: for one
 // account, and in all. (How many may be connected at once is the relay's to
 // limit.) A key costs nothing to make, so the first limit is per account: one
@@ -127,6 +132,23 @@ export function publicReason(err, otherwise = 'the track could not be played') {
 }
 
 /**
+ * A request that is refused: the fault is the request's, and `message` is a
+ * sentence that may be shown to whoever made it (it names no file and nothing
+ * of this machine). Anything else a command throws is a mistake of the
+ * engine's own. `reason` says what kind of refusal it is, for whoever has to
+ * turn it into an answer of its own (the main server's HTTP status):
+ *
+ *   invalid       the request does not make sense as it is
+ *   not-found     no such group, speaker or track
+ *   conflict      it makes sense, but not now: an empty queue, a speaker that
+ *                 is not connected, a limit that has been reached
+ *   unavailable   the server cannot do it yet: it has no ffmpeg
+ */
+export function refusal(message, reason = 'invalid') {
+  return Object.assign(new Error(message), { refused: true, reason });
+}
+
+/**
  * The group volume rule (plan, section 4.5): the group's volume is the mean of
  * its speakers', and a change moves every speaker by the same amount. What a
  * speaker cannot take, because it is at 0 or at 100 already, is shared out
@@ -190,7 +212,20 @@ export function createGroups({
   let checkpointTimer = null;
   let stopped = false;
 
-  const fail = (message) => { throw new Error(message); };
+  const fail = (message, reason = 'invalid') => { throw refusal(message, reason); };
+  /**
+   * What the queue refuses is the request's fault, and is said in the queue's
+   * own words. Anything else that is thrown in there is not: a RangeError the
+   * queue did not make on purpose is a mistake like any other.
+   */
+  function asked(work) {
+    try {
+      return work();
+    } catch (err) {
+      if (err instanceof RangeError && err.refusal === true) { throw refusal(err.message, err.reason ?? 'invalid'); }
+      throw err;
+    }
+  }
 
   /** For what a timer runs: there is nobody to throw to, and an error that reached the event loop would end the engine. */
   function guarded(what, work) {
@@ -260,6 +295,9 @@ export function createGroups({
 
   // ── groups ───────────────────────────────────────────────────────────────
 
+  /** How many groups of this kind there are: 'default' or 'user'. */
+  const countOf = (kind) => [...groups.values()].filter((g) => g.kind === kind).length;
+
   function newGroup({ id = newGroupId(), name, owner, kind, queue = undefined, state = 'stopped', frame = 0 }) {
     const g = {
       id, name, owner, kind,
@@ -285,7 +323,7 @@ export function createGroups({
       const ok = saved !== null && typeof saved === 'object' && typeof saved.id === 'string' && GROUP_ID.test(saved.id) && !groups.has(saved.id)
         && typeof saved.name === 'string' && saved.name !== '' && bytes(saved.name) <= MAX_NAME_BYTES && !hasControl(saved.name)
         && typeof saved.owner === 'string' && saved.owner !== '' && bytes(saved.owner) <= MAX_USER_BYTES
-        && (saved.kind === 'default' || saved.kind === 'user') && groups.size < MAX_GROUPS;
+        && (saved.kind === 'default' || saved.kind === 'user') && countOf(saved.kind) < (saved.kind === 'default' ? MAX_DEFAULT_GROUPS : MAX_GROUPS);
       if (!ok) {
         log('warn', `a saved group could not be used and is left out: ${JSON.stringify(saved?.name ?? saved?.id ?? null).slice(0, 100)}`);
         continue;
@@ -473,12 +511,18 @@ export function createGroups({
     if (g.grace !== null) { g.grace.events.push(event); } else { emit(event); }
   }
 
-  /** The play in progress is over: say so. */
-  function closePlay(g, completed) {
+  /**
+   * The play in progress is over: say so, and how it ended.
+   *   completed   the track played out
+   *   skipped     it was left for another track: a skip, a jump in the queue,
+   *               its own removal from the queue
+   *   stopped     playback stopped, or the group went
+   */
+  function closePlay(g, outcome) {
     if (g.play === null) { return; }
     const { item, frames } = g.play;
     g.play = null;
-    sayPlay(g, { event: 'track-finished', group: g.id, item: publicItem(item), playedMs: msOfFrames(frames), completed, at: wallClock() });
+    sayPlay(g, { event: 'track-finished', group: g.id, item: publicItem(item), playedMs: msOfFrames(frames), completed: outcome === 'completed', outcome, at: wallClock() });
   }
 
   function hooksFor(g, self) {
@@ -494,7 +538,7 @@ export function createGroups({
         if (stale() || g.unheard) { return; }
         if (g.queue.has(item.id)) { g.queue.select(item.id); }
         // A track that begins is a new play, unless it is the one that was paused or moved about in.
-        if (g.play !== null && g.play.item.id !== item.id) { closePlay(g, false); }
+        if (g.play !== null && g.play.item.id !== item.id) { closePlay(g, 'skipped'); }
         if (g.play === null) {
           g.play = { item, frames: 0 };
           sayPlay(g, { event: 'track-started', group: g.id, item: publicItem(item), positionMs: msOfFrames(at.frame), at: wallClock() });
@@ -506,7 +550,11 @@ export function createGroups({
         if (stale() || g.unheard || g.play === null || g.play.item.id !== item.id) { return; }
         g.play.frames += playedFrames;
         // Played out, or left for good. A pause and a seek go on with the same play.
-        if (completed) { closePlay(g, true); } else if (g.leaving !== 'pause' && g.leaving !== 'seek') { closePlay(g, false); }
+        if (completed) {
+          closePlay(g, 'completed');
+        } else if (g.leaving !== 'pause' && g.leaving !== 'seek') {
+          closePlay(g, g.leaving === 'skip' ? 'skipped' : 'stopped');
+        }
       },
       failed(item, err) {
         if (stale()) { return; }
@@ -530,7 +578,7 @@ export function createGroups({
         g.scheduler = null;
         g.state = 'stopped';
         g.frame = 0;
-        closePlay(g, false);
+        closePlay(g, 'stopped');
         if (error === null) {
           const first = g.queue.first();
           if (first !== null) { g.queue.select(first.id); }
@@ -568,7 +616,7 @@ export function createGroups({
    */
   function jump(g, item, frame, why, asked = true) {
     // Said here, before anything is settled: the scheduler would refuse for the same reason, half way through.
-    if (typeof ffmpegPath() !== 'string') { fail('ffmpeg is not available on this server yet'); }
+    if (typeof ffmpegPath() !== 'string') { fail('ffmpeg is not available on this server yet', 'unavailable'); }
     const unheard = asked && settleUnheard(g);
     g.leaving = why;
     g.unheard = unheard;
@@ -579,20 +627,27 @@ export function createGroups({
       g.unheard = false;
     }
     if (g.queue.has(item.id)) { g.queue.select(item.id); }
-    // The play as it was last heard goes on only if this is another place in its own track.
-    if (unheard && g.play !== null && (why !== 'seek' || g.play.item.id !== item.id)) { closePlay(g, false); }
+    // The play as it was last heard goes on only if this is another place in
+    // its own track. Else it is over, and it was over when the last listener
+    // left: stopped, whatever was asked for since.
+    if (unheard && g.play !== null && (why !== 'seek' || g.play.item.id !== item.id)) { closePlay(g, 'stopped'); }
     if (asked) { watchListeners(g); }
     changed();
   }
 
+  /** Can this group be started now? Asked before anything is changed for it: a request is done whole or not at all. */
+  function mayBegin(g) {
+    if (typeof ffmpegPath() !== 'string') { fail('ffmpeg is not available on this server yet', 'unavailable'); }
+    if (g.state !== 'playing' && playingCount() >= MAX_PLAYING) { fail(`${MAX_PLAYING} groups are playing already`, 'conflict'); }
+  }
+
   /** From rest to playing, at this frame of this track. */
   function begin(g, item, frame) {
-    if (typeof ffmpegPath() !== 'string') { fail('ffmpeg is not available on this server yet'); }
+    mayBegin(g);
     if (g.state === 'playing') {
       jump(g, item, frame, 'skip');
       return;
     }
-    if (playingCount() >= MAX_PLAYING) { fail(`${MAX_PLAYING} groups are playing already`); }
     // A start of playback includes every speaker of the group that is
     // connected and free, also one that had stepped out. One that is in use
     // by something else right now sits this one out: were it left in its
@@ -658,15 +713,15 @@ export function createGroups({
     }
     // A play ends when its group stops, and when the group comes to rest on
     // another track than the play's: that one was left while nobody listened.
-    if (state === 'stopped' || (g.play !== null && g.play.item.id !== g.queue.current)) { closePlay(g, false); }
+    if (state === 'stopped' || (g.play !== null && g.play.item.id !== g.queue.current)) { closePlay(g, 'stopped'); }
     for (const seat of seatsIn(g)) { tell(seat); }
     watchCheckpoints();
     changed();
   }
 
-  /** At rest: be on this track, at its start. */
-  function rest(g, item) {
-    closePlay(g, false);
+  /** At rest: be on this track, at its start. A play that was open ends here: `outcome` says how. */
+  function rest(g, item, outcome = 'stopped') {
+    closePlay(g, outcome);
     if (item !== null) { g.queue.select(item.id); }
     g.frame = 0;
     g.state = 'stopped';
@@ -695,7 +750,7 @@ export function createGroups({
   // ── what the main server may ask ─────────────────────────────────────────
 
   function groupOf(params) {
-    const g = (typeof params.group === 'string' ? groups.get(params.group) : undefined) ?? fail('no such group');
+    const g = (typeof params.group === 'string' ? groups.get(params.group) : undefined) ?? fail('no such group', 'not-found');
     // A command acts on the group as it is now. What its scheduler has to
     // say of the last moments (a track has ended, the next has begun) is said
     // first: it would otherwise come at the next tick, and "next" pressed in
@@ -705,7 +760,7 @@ export function createGroups({
   }
   function speakerOf(params) {
     const entry = typeof params.speaker === 'string' ? known.get(params.speaker) : undefined;
-    return entry ?? fail('no such speaker');
+    return entry ?? fail('no such speaker', 'not-found');
   }
   function nameOf(value) {
     if (typeof value !== 'string' || value.trim() === '' || bytes(value) > MAX_NAME_BYTES || hasControl(value)) { fail(`a group's name is plain text of at most ${MAX_NAME_BYTES} bytes`); }
@@ -733,7 +788,16 @@ export function createGroups({
     'group.create': (params) => {
       const owner = userOf(params.owner, 'owner');
       const name = nameOf(params.name);
-      if (groups.size >= MAX_GROUPS) { fail(`there are ${MAX_GROUPS} groups already`); }
+      // `max`: the most groups this owner may have made, when whoever asks
+      // sets one. How many that is is not the engine's to say, but the count
+      // is made here: nothing comes in between it and the making, so sixty
+      // requests at once are still counted one after the other.
+      if (params.max !== undefined && params.max !== null) {
+        if (!Number.isInteger(params.max) || params.max < 0) { fail('max is a number of groups'); }
+        const made = [...groups.values()].filter((g) => g.kind === 'user' && g.owner === owner).length;
+        if (made >= params.max) { fail(`an account makes at most ${params.max} groups`, 'conflict'); }
+      }
+      if (countOf('user') >= MAX_GROUPS) { fail(`there are ${MAX_GROUPS} groups already`, 'conflict'); }
       const g = newGroup({ name, owner, kind: 'user' });
       changed();
       return { group: g.id };
@@ -743,7 +807,8 @@ export function createGroups({
       const user = userOf(params.user, 'user');
       const existing = [...groups.values()].find((g) => g.kind === 'default' && g.owner === user);
       if (existing !== undefined) { return { group: existing.id, created: false }; }
-      if (groups.size >= MAX_GROUPS) { fail(`there are ${MAX_GROUPS} groups already`); }
+      // (Not counted with the groups made by hand: nobody can use those up and leave an account without this one.)
+      if (countOf('default') >= MAX_DEFAULT_GROUPS) { fail(`there are ${MAX_DEFAULT_GROUPS} default groups already`, 'conflict'); }
       const plain = [...user].filter((ch) => !hasControl(ch)).join('').trim();
       const g = newGroup({ name: cutToBytes(plain, MAX_NAME_BYTES) || 'Music', owner: user, kind: 'default' });
       changed();
@@ -764,7 +829,7 @@ export function createGroups({
       for (const seat of seatsIn(g)) { place(seat, null); }
       for (const entry of members) { forgetIfIdle(entry); }
       if (g.state === 'playing') { halt(g, 'stopped', 'stop'); }
-      closePlay(g, false);
+      closePlay(g, 'stopped');
       groups.delete(g.id);
       changed();
       return {};
@@ -777,7 +842,7 @@ export function createGroups({
         if (!Array.isArray(value) || value.some((id) => typeof id !== 'string')) { fail(`${what} is a list of speaker ids`); }
         return value;
       };
-      const add = list(params.add, 'add').map((id) => known.get(id) ?? fail('no such speaker'));
+      const add = list(params.add, 'add').map((id) => known.get(id) ?? fail('no such speaker', 'not-found'));
       const out = new Set(list(params.remove, 'remove'));
       for (const entry of [...known.values()].filter((speaker) => out.has(speaker.id) && speaker.group === g.id)) { assign(entry, null); }
       // And whoever still sits here under one of those ids, whatever is remembered of it.
@@ -798,17 +863,15 @@ export function createGroups({
     },
     'queue.add': (params) => {
       const g = groupOf(params);
-      let ids;
-      try {
-        // While it plays, a shuffled track lands after what the scheduler has
-        // taken already: before it, the audio would have to be prepared again.
-        ids = g.queue.add(params.items, { at: params.at ?? null, after: g.state === 'playing' ? g.scheduler.committed().at(-1) ?? null : null });
-      } catch (err) {
-        // What the queue refuses is the request's fault, and is said in the queue's own words.
-        throw new Error(err.message, { cause: err });
-      }
+      // Asked to play them as well: said now if that cannot be done, before
+      // anything is queued. (It used to queue them and then refuse, and a
+      // client that tried again had them twice.)
+      if (params.play === true) { mayBegin(g); }
+      // While it plays, a shuffled track lands after what the scheduler has
+      // taken already: before it, the audio would have to be prepared again.
+      const after = g.state === 'playing' ? g.scheduler.committed().at(-1) ?? null : null;
+      const ids = asked(() => g.queue.add(params.items, { at: params.at ?? null, after }));
       if (params.play === true) {
-        // The tracks are in the queue whether or not playing them works.
         g.queueRev += 1;
         changed();
         begin(g, g.queue.get(ids[0]), 0);
@@ -829,9 +892,9 @@ export function createGroups({
       g.queueRev += 1;
       const item = currentItem(g);
       if (g.state !== 'playing') {
-        rest(g, item);
+        rest(g, item, 'skipped');
       } else if (ended || item === null) {
-        halt(g, 'stopped', 'stop');
+        halt(g, 'stopped', 'skip');
       } else {
         jump(g, item, 0, 'skip');
       }
@@ -839,7 +902,7 @@ export function createGroups({
     },
     'queue.move': (params) => {
       const g = groupOf(params);
-      if (!g.queue.move(params.id, params.to)) { fail('no such track in the queue'); }
+      if (!asked(() => g.queue.move(params.id, params.to))) { fail('no such track in the queue', 'not-found'); }
       afterEdit(g);
       return {};
     },
@@ -854,14 +917,14 @@ export function createGroups({
     // Play this track of the queue, now.
     'queue.play': (params) => {
       const g = groupOf(params);
-      const item = g.queue.get(params.id) ?? fail('no such track in the queue');
+      const item = g.queue.get(params.id) ?? fail('no such track in the queue', 'not-found');
       begin(g, item, 0);
       return {};
     },
 
     play: (params) => {
       const g = groupOf(params);
-      const item = currentItem(g) ?? fail('the queue is empty');
+      const item = currentItem(g) ?? fail('the queue is empty', 'conflict');
       if (params.positionMs !== undefined) {
         const frame = frameIn(item, positionOf(params.positionMs));
         if (g.state === 'playing') { jump(g, item, frame, 'seek'); } else { begin(g, item, frame); }
@@ -882,7 +945,7 @@ export function createGroups({
     },
     seek: (params) => {
       const g = groupOf(params);
-      const item = currentItem(g) ?? fail('the queue is empty');
+      const item = currentItem(g) ?? fail('the queue is empty', 'conflict');
       const frame = frameIn(item, positionOf(params.positionMs));
       if (g.state === 'playing') {
         jump(g, item, frame, 'seek');
@@ -895,20 +958,20 @@ export function createGroups({
     },
     next: (params) => {
       const g = groupOf(params);
-      const item = currentItem(g) ?? fail('the queue is empty');
+      const item = currentItem(g) ?? fail('the queue is empty', 'conflict');
       const following = g.queue.after(item.id);
       if (following === null) {
         // The end of the queue: it stops, on its first track, as when it plays out.
-        if (g.state === 'playing') { halt(g, 'stopped', 'stop'); }
-        rest(g, g.queue.first());
+        if (g.state === 'playing') { halt(g, 'stopped', 'skip'); }
+        rest(g, g.queue.first(), 'skipped');
         return { ended: true };
       }
-      if (g.state === 'playing') { jump(g, following, 0, 'skip'); } else { rest(g, following); }
+      if (g.state === 'playing') { jump(g, following, 0, 'skip'); } else { rest(g, following, 'skipped'); }
       return { ended: false };
     },
     previous: (params) => {
       const g = groupOf(params);
-      const item = currentItem(g) ?? fail('the queue is empty');
+      const item = currentItem(g) ?? fail('the queue is empty', 'conflict');
       const target = msOfFrames(frameNow(g)) > PREVIOUS_RESTARTS_AFTER_MS ? item : (g.queue.before(item.id) ?? item);
       if (g.state === 'playing') {
         jump(g, target, 0, target === item ? 'seek' : 'skip');
@@ -916,27 +979,19 @@ export function createGroups({
         g.frame = 0;
         changed();
       } else {
-        rest(g, target);
+        rest(g, target, 'skipped');
       }
       return {};
     },
     repeat: (params) => {
       const g = groupOf(params);
-      try {
-        g.queue.setRepeat(params.mode);
-      } catch (err) {
-        throw new Error(err.message, { cause: err });
-      }
+      asked(() => g.queue.setRepeat(params.mode));
       afterEdit(g);
       return {};
     },
     shuffle: (params) => {
       const g = groupOf(params);
-      try {
-        g.queue.setShuffle(params.on);
-      } catch (err) {
-        throw new Error(err.message, { cause: err });
-      }
+      asked(() => g.queue.setShuffle(params.on));
       afterEdit(g);
       return {};
     },
@@ -955,18 +1010,18 @@ export function createGroups({
       const entry = speakerOf(params);
       const volume = volumeOf(params.volume);
       const sent = seatsOf(entry.id).filter((seat) => seat.connection.setVolume(volume)).length;
-      return sent > 0 ? { sent } : fail(seatsOf(entry.id).length === 0 ? 'that speaker is not connected' : 'that speaker does not take a volume');
+      return sent > 0 ? { sent } : fail(seatsOf(entry.id).length === 0 ? 'that speaker is not connected' : 'that speaker does not take a volume', 'conflict');
     },
     'speaker.mute': (params) => {
       const entry = speakerOf(params);
       if (typeof params.muted !== 'boolean') { fail('muted is true or false'); }
       const sent = seatsOf(entry.id).filter((seat) => seat.connection.setMute(params.muted)).length;
-      return sent > 0 ? { sent } : fail(seatsOf(entry.id).length === 0 ? 'that speaker is not connected' : 'that speaker cannot be muted from here');
+      return sent > 0 ? { sent } : fail(seatsOf(entry.id).length === 0 ? 'that speaker is not connected' : 'that speaker cannot be muted from here', 'conflict');
     },
     // Stop remembering a speaker that is not connected: it no longer belongs to its group.
     'speaker.forget': (params) => {
       const entry = speakerOf(params);
-      if (seatsOf(entry.id).length > 0) { fail('that speaker is connected'); }
+      if (seatsOf(entry.id).length > 0) { fail('that speaker is connected', 'conflict'); }
       known.delete(entry.id);
       changed();
       return {};
@@ -1122,7 +1177,7 @@ export function createGroups({
   function stopAll() {
     for (const g of groups.values()) {
       if (g.grace !== null) { abandon(g); } else if (g.state === 'playing') { halt(g, 'paused', 'pause'); }
-      closePlay(g, false);
+      closePlay(g, 'stopped');
     }
     stopped = true;
     watchCheckpoints();

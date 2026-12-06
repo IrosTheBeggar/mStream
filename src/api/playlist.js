@@ -66,6 +66,10 @@ export function setup(mstream) {
       // check) — same fact /api/ carries under features; listed by hand
       // here too (the drift-lock test checks).
       ytdl: features.ytdl,
+      // Multiroom: false while it is switched off, else the generation of
+      // its API — the same fact /api/ carries under features; listed by hand
+      // here too (the drift-lock test checks).
+      multiroom: features.multiroom,
       // A resource (the playlist routes), not a server capability.
       playlists: getPlaylists(req.user.id),
       // Historical version-gate ("this server has the sonic-path route") —

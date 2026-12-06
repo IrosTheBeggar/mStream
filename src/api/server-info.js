@@ -61,6 +61,7 @@ import { describeAllowance } from './federation-limits.js';
 import { describeProxy } from './federation-stream.js';
 import { moodFiltersReady } from './mood-filter.js';
 import { AUTO_DJ_GENERATION } from './random.js';
+import { API_GENERATION as MULTIROOM_API_GENERATION } from './multiroom-control.js';
 
 // The server's stable id: the random UUID config.js generates on first boot
 // and persists (discovery.mdns.instanceId — the key's name predates this
@@ -166,6 +167,10 @@ export function buildFeatures() {
     transcode: transcodeInfo,
     // Per-format booleans from config.
     supportedAudioFiles: config.program.supportedAudioFiles,
+    // Multiroom (/api/v1/multiroom/* and the /sendspin speaker endpoint):
+    // false while it is switched off, else the generation of its API, an
+    // integer like `stats`. Absent on servers that do not have it at all.
+    multiroom: config.program.multiroom?.enabled === true ? MULTIROOM_API_GENERATION : false,
     // Stats API v2 (/api/v1/stats/*): the version a client should speak.
     // Absent on older servers, so a client gates on this — never on the
     // version string. 2 = ingest, reads and management together; a partial

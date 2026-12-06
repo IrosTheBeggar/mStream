@@ -28,39 +28,56 @@ export const REPEAT_MODES = Object.freeze(['off', 'one', 'all']);
 // More tracks than anyone queues by hand; a bound on what one request can
 // make the engine hold and save.
 export const MAX_ITEMS = 10000;
-const MAX_PATH_BYTES = 4096;
-const MAX_TEXT_BYTES = 512;
+// What an item may hold: a file and a library path of so many bytes, and a
+// title, an artist, an album, an art file and an account's name of so many.
+// (Whoever makes items cuts to these: src/api/multiroom-items.js.)
+export const MAX_PATH_BYTES = 4096;
+export const MAX_TEXT_BYTES = 512;
 // Twelve hours: longer than any track, and well inside what the timeline's
 // arithmetic holds exactly.
 export const MAX_DURATION_MS = 12 * 3600 * 1000;
 
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
 
+/**
+ * What the queue refuses of a request: a RangeError that says it is a refusal.
+ * (The engine can throw a RangeError of its own making, an array too long, a
+ * stack too deep. That one is a mistake, and whoever turns refusals into
+ * answers has to be able to tell the two apart.) `reason` is for a refusal
+ * that is not "the request makes no sense": groups.js passes it on.
+ */
+function no(message, reason = undefined) {
+  const err = new RangeError(message);
+  err.refusal = true;
+  if (reason !== undefined) { err.reason = reason; }
+  return err;
+}
+
 function text(value, name, max, { required = false } = {}) {
   if (value === undefined || value === null) {
-    if (required) { throw new RangeError(`a queue item needs ${name}`); }
+    if (required) { throw no(`a queue item needs ${name}`); }
     return null;
   }
   if (typeof value !== 'string' || (required && value === '') || bytes(value) > max) {
-    throw new RangeError(`a queue item's ${name} is text of at most ${max} bytes`);
+    throw no(`a queue item's ${name} is text of at most ${max} bytes`);
   }
   return value;
 }
 
 /** One item as the queue keeps it, from what a request or a saved file holds. Throws RangeError for what is not one. */
 export function cleanItem(raw) {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) { throw new RangeError('a queue item is an object'); }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) { throw no('a queue item is an object'); }
   let durationMs = null;
   if (raw.durationMs !== undefined && raw.durationMs !== null) {
     if (typeof raw.durationMs !== 'number' || !Number.isFinite(raw.durationMs) || raw.durationMs < 0 || raw.durationMs > MAX_DURATION_MS) {
-      throw new RangeError('a queue item\'s durationMs is a number of milliseconds');
+      throw no('a queue item\'s durationMs is a number of milliseconds');
     }
     durationMs = Math.round(raw.durationMs);
   }
   // The file goes to ffmpeg as an argument. An absolute path cannot be read
   // as an option or as one of ffmpeg's protocols, whatever the track is called.
   const file = text(raw.file, 'file', MAX_PATH_BYTES, { required: true });
-  if (!path.isAbsolute(file) || file.includes('\0')) { throw new RangeError('a queue item\'s file is an absolute path'); }
+  if (!path.isAbsolute(file) || file.includes('\0')) { throw no('a queue item\'s file is an absolute path'); }
   return {
     file,
     path: text(raw.path, 'path', MAX_PATH_BYTES, { required: true }),
@@ -134,9 +151,10 @@ export function createQueue({ items: savedItems = [], current: savedCurrent = nu
    *           after that track (the last one a player has already taken)
    */
   function add(raws, { at = null, after = null } = {}) {
-    if (!Array.isArray(raws) || raws.length === 0) { throw new RangeError('nothing to add'); }
-    if (items.length + raws.length > MAX_ITEMS) { throw new RangeError(`a queue holds at most ${MAX_ITEMS} tracks`); }
-    if (at !== null && at !== 'next' && (!Number.isInteger(at) || at < 0 || at > items.length)) { throw new RangeError('at is an index in the queue, or "next"'); }
+    if (!Array.isArray(raws) || raws.length === 0) { throw no('nothing to add'); }
+    // (Not a request that makes no sense, one that cannot be met now.)
+    if (items.length + raws.length > MAX_ITEMS) { throw no(`a queue holds at most ${MAX_ITEMS} tracks`, 'conflict'); }
+    if (at !== null && at !== 'next' && (!Number.isInteger(at) || at < 0 || at > items.length)) { throw no('at is an index in the queue, or "next"'); }
     // Every item is checked, and has its id, before the queue changes.
     const batch = new Set();
     const fresh = raws.map((raw) => {
@@ -201,7 +219,7 @@ export function createQueue({ items: savedItems = [], current: savedCurrent = nu
   function move(id, to) {
     const from = items.findIndex((item) => item.id === id);
     if (from < 0) { return false; }
-    if (!Number.isInteger(to) || to < 0 || to >= items.length) { throw new RangeError('to is an index in the queue'); }
+    if (!Number.isInteger(to) || to < 0 || to >= items.length) { throw no('to is an index in the queue'); }
     const [item] = items.splice(from, 1);
     items.splice(to, 0, item);
     return true;
@@ -250,12 +268,12 @@ export function createQueue({ items: savedItems = [], current: savedCurrent = nu
   }
 
   function setRepeat(mode) {
-    if (!REPEAT_MODES.includes(mode)) { throw new RangeError('repeat is "off", "one" or "all"'); }
+    if (!REPEAT_MODES.includes(mode)) { throw no('repeat is "off", "one" or "all"'); }
     repeat = mode;
   }
 
   function setShuffle(on) {
-    if (typeof on !== 'boolean') { throw new RangeError('shuffle is true or false'); }
+    if (typeof on !== 'boolean') { throw no('shuffle is true or false'); }
     if (on === shuffle) { return; }
     shuffle = on;
     if (on) { reshuffle(); } else { order = null; }

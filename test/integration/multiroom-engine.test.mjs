@@ -109,7 +109,7 @@ function scenario(execPath) {
     assert.deepEqual(r.state.speakers.map((s) => [s.id, s.name, s.group, s.connected]), [['speaker-1', 'Kitchen speaker', kitchen.id, false]]);
     assert.equal(JSON.stringify(r.state).includes('a.flac"') && JSON.stringify(r.state).includes(dir), false, 'without where the files are');
     assert.equal(r.engineStatus.stateSource, 'file');
-    assert.equal(r.engineStatus.protocol, 2);
+    assert.equal(r.engineStatus.protocol, 3);
     assert.deepEqual([r.engineStatus.playing, r.engineStatus.ffmpegProcesses], [false, 0]);
     assert.deepEqual(r.unknownCommand, { message: 'unknown command: no.such.command', status: null });
 

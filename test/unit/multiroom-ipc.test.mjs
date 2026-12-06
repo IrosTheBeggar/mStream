@@ -131,6 +131,23 @@ describe('multiroom ipc: requests', () => {
     assert.equal(r.settle({ id: 99, ok: true, result: 1 }), false, 'never asked');
   });
 
+  test('a refusal rejects as one, with its reason; any other failure does not', async () => {
+    const r = createRequester({ send: () => {} });
+    const outcome = async (reply) => {
+      const p = r.request('play');
+      r.settle(reply);
+      const err = await p.then(() => null, (e) => e);
+      return [err.message, err.code, err.refused, err.reason];
+    };
+    assert.deepEqual(await outcome({ id: 1, ok: false, error: 'no such group', refused: true, reason: 'not-found' }), ['no such group', 'EREMOTE', true, 'not-found']);
+    assert.deepEqual(await outcome({ id: 2, ok: false, error: 'not like that', refused: true }), ['not like that', 'EREMOTE', true, null], 'a refusal with no reason is still one');
+    assert.deepEqual(await outcome({ id: 3, ok: false, error: 'x is not a function' }), ['x is not a function', 'EREMOTE', false, null]);
+    // Only `true` makes a refusal, and a reason means nothing without one: what is shown to a client hangs on this.
+    assert.deepEqual(await outcome({ id: 4, ok: false, error: 'a mistake', refused: 'true', reason: 'not-found' }), ['a mistake', 'EREMOTE', false, null]);
+    assert.deepEqual(await outcome({ id: 5, ok: false, error: 'a mistake', reason: 'not-found' }), ['a mistake', 'EREMOTE', false, null]);
+    assert.deepEqual(await outcome({ id: 6, ok: false, error: 'refused', refused: true, reason: 404 }), ['refused', 'EREMOTE', true, null], 'a reason is a word');
+  });
+
   test('a request with no reply times out by itself', async () => {
     const r = createRequester({ send: () => {} });
     await assert.rejects(r.request('ping', {}, 30), (err) => err.code === 'ETIMEDOUT' && /ping/.test(err.message));
@@ -195,6 +212,26 @@ describe('multiroom ipc: answers', () => {
     assert.deepEqual(errors, [['boom', 'sync failure'], ['later', 'async failure']]);
   });
 
+  test('an error that says it is a refusal is answered as one, with its reason; any other is not', async () => {
+    const refuse = (message, extra) => Object.assign(new Error(message), { refused: true, ...extra });
+    const { handle, sent, errors } = responder({
+      missing: () => { throw refuse('no such group', { reason: 'not-found' }); },
+      plain: () => { throw refuse('not like that'); },
+      odd: () => { throw refuse('a reason that is not a word', { reason: 42 }); },
+      mistake: () => { throw Object.assign(new TypeError('x is not a function'), { reason: 'not-found' }); },
+      almost: () => { throw Object.assign(new Error('it only says so'), { refused: 'yes', reason: 'invalid' }); },
+    });
+    for (const [i, cmd] of ['missing', 'plain', 'odd', 'mistake', 'almost'].entries()) { await handle({ id: i + 1, cmd }); }
+    assert.deepEqual(sent, [
+      { id: 1, ok: false, error: 'no such group', refused: true, reason: 'not-found' },
+      { id: 2, ok: false, error: 'not like that', refused: true },
+      { id: 3, ok: false, error: 'a reason that is not a word', refused: true },
+      { id: 4, ok: false, error: 'x is not a function' },
+      { id: 5, ok: false, error: 'it only says so' },
+    ]);
+    assert.equal(errors.length, 5, 'onError hears of every one of them: which to log loudly is its to say');
+  });
+
   test('an unknown command is answered, and inherited property names are not commands', async () => {
     const { handle, sent } = responder({ ping: () => 'pong' });
     await handle({ id: 1, cmd: 'nope' });
@@ -233,6 +270,24 @@ describe('multiroom ipc: answers', () => {
     });
     wire.toEngine = createLineDecoder((m) => { respond(m); });
     assert.equal(await requester.request('add', { a: 2, b: 3 }), 5);
-    await assert.rejects(requester.request('missing'), /unknown command/);
+    await assert.rejects(requester.request('missing'), (err) => /unknown command/.test(err.message) && err.refused === false, 'a command that does not exist is the asker\'s mistake, not a refusal');
+  });
+
+  test('a refusal crosses the wire as one, and a mistake as a mistake', async () => {
+    const wire = {};
+    const requester = createRequester({ send: (m) => { wire.toEngine.push(Buffer.from(encodeLine(m))); } });
+    wire.fromEngine = createLineDecoder((m) => requester.settle(m));
+    const respond = createResponder({
+      handlers: {
+        play: () => { throw Object.assign(new Error('the queue is empty'), { refused: true, reason: 'conflict' }); },
+        broken: () => { throw new TypeError('cannot read properties of undefined'); },
+      },
+      send: (m) => wire.fromEngine.push(Buffer.from(encodeLine(m))),
+    });
+    wire.toEngine = createLineDecoder((m) => { respond(m); });
+    const refused = await requester.request('play').then(() => null, (err) => err);
+    assert.deepEqual([refused.message, refused.refused, refused.reason], ['the queue is empty', true, 'conflict']);
+    const failed = await requester.request('broken').then(() => null, (err) => err);
+    assert.deepEqual([failed.message, failed.refused, failed.reason], ['cannot read properties of undefined', false, null]);
   });
 });
