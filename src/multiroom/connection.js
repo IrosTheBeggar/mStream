@@ -1,6 +1,6 @@
-// One Sendspin client, on the server's side: from its first message to the
-// moment it is a known, clock-synced speaker (docs/multiroom-plan.md, section
-// 4.4, steps 2 to 4).
+// One Sendspin client, on the server's side: from its first message to a
+// known, clock-synced speaker, and then everything it is told while it is one
+// (docs/multiroom-plan.md, section 4.4).
 //
 //   text    client/init            →
 //   text                           ←  server/init, noise/handshake (message 1)
@@ -12,11 +12,18 @@
 //           client/time            →  in bursts, for as long as it is connected
 //                                  ←  server/time
 //           client/state           →  once its clock has synced, then on change
+//                                  ←  server/activate (playback), group/update,
+//                                     stream/start, audio chunks, stream/clear,
+//                                     stream/end, server/command: as its group
+//                                     plays, seeks, pauses and is turned up
 //
 // The cryptography is noise.js and the bytes are wire.js. What is here is the
 // ORDER: which message may arrive when, what each one must look like, and what
-// the server answers. Streams, groups and commands are built on top of this
-// and are not here.
+// the server answers. Which group a client is in and what audio it is sent
+// are decided elsewhere (groups.js, scheduler.js). The last part of this file
+// is what they say it with, each message behind the condition the spec sets
+// for it: no stream/start before the client's state, no audio outside a
+// stream, no playback dropped while a stream runs.
 //
 // A connection does not know about sockets. The listener hands it what
 // arrived (`receive`) and gives it three functions to send with, so the unit
@@ -95,7 +102,9 @@ let nextId = 1;
 /**
  * Take charge of one client.
  *
- *   transport   { sendText(text), sendBinary(bytes), close(code) }: the socket
+ *   transport   { sendText(text), sendBinary(bytes), close(code) }: the socket.
+ *               And buffered(), if it can say how many bytes it has taken and
+ *               not sent yet
  *   identity    { privateKey, publicKey }: the server's (identity.js)
  *   serverName  what server/hello calls this server, at most 64 bytes
  *   clock       { now() }: the engine's clock (clock.js)
@@ -108,19 +117,22 @@ let nextId = 1;
  *               null for the published Sentinel key, which is every
  *               connection until devices can be paired
  *   joinGroup   (connection) → { id, name, playbackState }: the group it is in
- *               once it is active. Every client is in exactly one
- *   onActive, onState, onClosed   told when it has been activated, when a
- *               client/state has been applied, and when it is gone
+ *               once it is active. Every client is in exactly one. Called
+ *               before the client has been told anything: it must not send
+ *   onActive, onState, onLeave, onClosed   told when it has been activated,
+ *               when a client/state has been applied, when it has sent
+ *               client/leave, and when it is gone
  *
- * Returns { id, receive(data, isBinary), closed(), close(why, code), snapshot() }.
- * Call receive() for every WebSocket message, with its bytes, in order, and
- * closed() when the socket has closed, whoever closed it.
+ * Returns { id, user, receive(data, isBinary), closed(), close(why, code),
+ * snapshot() } and, for the groups and the scheduler, what is listed at the
+ * end of this function. Call receive() for every WebSocket message, with its
+ * bytes, in order, and closed() when the socket has closed, whoever closed it.
  */
 export function createConnection({
   transport, identity, serverName, clock, log = () => {},
   user = null, approved = false, psk = null, joinGroup,
   handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
-  onActive = () => {}, onState = () => {}, onClosed = () => {},
+  onActive = () => {}, onState = () => {}, onLeave = () => {}, onClosed = () => {},
 }) {
   if (typeof serverName !== 'string' || field.utf8Bytes(serverName) > MAX_NAME_BYTES) { throw new TypeError('connection: serverName is text of at most 64 bytes'); }
   if (typeof joinGroup !== 'function') { throw new TypeError('connection: joinGroup is a function'); }
@@ -158,8 +170,11 @@ export function createConnection({
   const roles = new Map();  // active role id → { impl, support, state }
   let available = null;     // from the latest client/state: null until there has been one
   let commands = [];        // client-level commands it accepts
-  let group = null;
-  const stats = { jsonIn: 0, jsonOut: 0, ignored: 0, bytesIn: 0, bytesOut: 0, states: 0, timeRequests: 0, slowestTimeReplyUs: 0, lastTimeUs: null };
+  let group = null;         // what the last group/update said: { id, name, playbackState }
+  let playbackCapable = false;   // 'playback' may be declared on this connection at all
+  let playback = false;     // it is declared now
+  let streaming = false;    // a player stream is active: between stream/start and stream/end
+  const stats = { jsonIn: 0, jsonOut: 0, audioOut: 0, ignored: 0, bytesIn: 0, bytesOut: 0, states: 0, timeRequests: 0, slowestTimeReplyUs: 0, lastTimeUs: null };
 
   // ── sending ───────────────────────────────────────────────────────────────
 
@@ -341,14 +356,20 @@ export function createConnection({
     const mayPlay = !fellBack && (paired || (approved && unpairedAccess));
     const { chosen, unknown } = readRoles(hello);
     if (mayPlay) { for (const [roleId, role] of chosen) { roles.set(roleId, role); } }
+    playbackCapable = mayPlay;
 
     clearTimeout(timer);
     state = 'active';
-    // Nothing is playing yet, so no activity is declared. The roles are still
-    // activated: a connection that MAY play carries its roles whether or not
-    // it is playing now.
-    sendJson('server/activate', { activities: [], active_roles: [...roles.keys()] });
-    group = joinGroup(connection);
+    // Which group it is in is settled before it is told anything, so that
+    // what it is told first is all true at once: a client that lands in a
+    // group that is playing has playback declared in its first
+    // server/activate, not a moment after it heard that its group plays. The
+    // roles are activated whether or not anything is playing: a connection
+    // that MAY play carries its roles all the time.
+    const joined = joinGroup(connection);
+    group = { id: joined.id, name: joined.name, playbackState: joined.playbackState };
+    playback = playbackCapable && group.playbackState === 'playing';
+    sendJson('server/activate', { activities: playback ? ['playback'] : [], active_roles: [...roles.keys()] });
     sendJson('group/update', { playback_state: group.playbackState, group_id: group.id, group_name: group.name });
 
     const why = mayPlay ? '' : (fellBack
@@ -429,8 +450,11 @@ export function createConnection({
       case 'client/time': return onTime(payload, receivedUs);
       case 'client/state': return onClientState(payload);
       case 'client/goodbye': return onGoodbye(payload);
-      // The client is alone in a stopped group already, which is where leaving puts it.
-      case 'client/leave': return undefined;
+      // It no longer wants to take part in its group's playback. Where that
+      // leaves it is the groups' to say (groups.js).
+      case 'client/leave':
+        onLeave(connection);
+        return undefined;
       // Commands belong to the controller role, which no connection has yet;
       // an object for an inactive role is ignored, not an error.
       case 'client/command': return undefined;
@@ -506,6 +530,8 @@ export function createConnection({
     state = 'closed';
     handshake = null;
     session = null;
+    playback = false;
+    streaming = false;
     if (was === 'active') {
       log('info', `${tag}: gone after ${((clock.now() - connectedAtUs) / 1e6).toFixed(1)} s${closeReason === null ? '' : ` (${closeReason})`}`);
     }
@@ -534,6 +560,8 @@ export function createConnection({
       state,
       fellBack,
       group: group === null ? null : group.id,
+      playback,
+      streaming,
       roles: [...roles.keys()],
       // Ready for a role's data: the client has sent that role's state.
       ready: [...roles.entries()].filter(([, role]) => role.state !== null).map(([roleId]) => roleId),
@@ -548,17 +576,139 @@ export function createConnection({
       unpairedAccess,
       player: roles.get(player.ROLE)?.state ?? null,
       bufferCapacity: roles.get(player.ROLE)?.support.bufferCapacity ?? null,
+      // What its socket has taken and not sent yet: a speaker on a slow link
+      // shows here. null when the transport cannot say.
+      unsentBytes: typeof transport.buffered === 'function' ? transport.buffered() : null,
       connectedMs: Math.round((clock.now() - connectedAtUs) / 1000),
       time: {
         requests: stats.timeRequests,
         slowestReplyUs: stats.slowestTimeReplyUs,
         sinceLastMs: stats.lastTimeUs === null ? null : Math.round((clock.now() - stats.lastTimeUs) / 1000),
       },
-      messages: { in: stats.jsonIn, out: stats.jsonOut, ignored: stats.ignored, bytesIn: stats.bytesIn, bytesOut: stats.bytesOut, states: stats.states },
+      messages: { in: stats.jsonIn, out: stats.jsonOut, audioOut: stats.audioOut, ignored: stats.ignored, bytesIn: stats.bytesIn, bytesOut: stats.bytesOut, states: stats.states },
     };
   }
 
-  const connection = { id, user, receive, closed, close, snapshot };
+  // ── what the groups and the scheduler tell it ─────────────────────────────
+
+  const live = () => open && state === 'active';
+  /** Its player role as { support, state }, or null: it has none, or has not reported its state yet. */
+  function playerNow() {
+    const role = roles.get(player.ROLE);
+    return role === undefined || role.state === null ? null : role;
+  }
+
+  /**
+   * May a stream be started for it now? The spec's three conditions for
+   * stream/start: its latest client/state says it is available, its player
+   * role has reported its state, and playback is declared on this connection.
+   */
+  function ready() {
+    return live() && available === true && playback && playerNow() !== null;
+  }
+
+  /**
+   * Declare what this connection is for: playback, or nothing. Sent only when
+   * it changes. False when playback may not be declared here at all (an
+   * unpaired client that does not admit it). A stream that is still running
+   * when playback is dropped is ended first, as the spec requires.
+   */
+  function setPlayback(on) {
+    if (!live() || (on && !playbackCapable)) { return false; }
+    if (on === playback) { return true; }
+    if (!on) { streamEnd(); }
+    playback = on;
+    sendJson('server/activate', { activities: on ? ['playback'] : [] });
+    return true;
+  }
+
+  /** Tell it which group it is in, and whether that group plays. Sent when any of the three has changed. */
+  function setGroup(next) {
+    if (!live()) { return; }
+    if (group !== null && group.id === next.id && group.name === next.name && group.playbackState === next.playbackState) { return; }
+    group = { id: next.id, name: next.name, playbackState: next.playbackState };
+    sendJson('group/update', { playback_state: group.playbackState, group_id: group.id, group_name: group.name });
+  }
+
+  /** stream/start with this player object: the start of its stream, or a new format on the stream it has. */
+  function streamStart(playerObject) {
+    if (!ready()) { return false; }
+    streaming = true;
+    sendJson('stream/start', () => ({ server_transmitted: clock.now(), player: playerObject }));
+    return true;
+  }
+
+  /** stream/clear: it drops what it has buffered and its stream goes on (a seek, a skip). */
+  function streamClear() {
+    if (!live() || !streaming) { return false; }
+    sendJson('stream/clear', () => ({ server_transmitted: clock.now(), roles: ['player'] }));
+    return true;
+  }
+
+  /** stream/end: its stream is over (a pause, the end of the queue, leaving a group that plays). */
+  function streamEnd() {
+    if (!streaming) { return false; }
+    streaming = false;
+    if (live()) { sendJson('stream/end', { roles: ['player'] }); }
+    return true;
+  }
+
+  /** One audio chunk, to be played at `timestampUs` on the server's clock. Only inside a stream. */
+  function sendAudio(timestampUs, audio) {
+    if (!live() || !streaming) { return false; }
+    try {
+      // send_ahead is the lead in hand at the moment of sending: taken right before the chunk is encrypted.
+      for (const plain of wire.encodeAudioChunk(timestampUs, timestampUs - clock.now(), audio)) {
+        const sealed = session.encrypt(plain);
+        transport.sendBinary(sealed);
+        stats.bytesOut += sealed.length;
+      }
+      stats.audioOut += 1;
+      return true;
+    } catch (err) {
+      fail(`could not send audio: ${err.message}`);
+      return false;
+    }
+  }
+
+  /** Bytes its socket has taken and not sent yet: what is on its way to a client that reads slowly. */
+  const buffered = () => (typeof transport.buffered === 'function' ? transport.buffered() : 0);
+
+  /**
+   * A command for its player role. Sent only when its latest state lists the
+   * command: false when it does not, or when it has reported no state yet.
+   */
+  function playerCommand(command, value) {
+    const role = playerNow();
+    if (!live() || role === null || !role.state.commands.includes(command)) { return false; }
+    sendJson('server/command', { player: { command, ...value } });
+    return true;
+  }
+
+  const connection = {
+    id, user, receive, closed, close, snapshot,
+    // For the groups (groups.js) and, as a group's speaker, the scheduler (scheduler.js).
+    get clientId() { return clientId; },
+    get name() { return name; },
+    /** True from its activation until this side decides to close it, or its socket goes. */
+    get open() { return live(); },
+    get available() { return available === true; },
+    /** It has a player role: it is a speaker. (Only a connection that may play has roles at all.) */
+    get isPlayer() { return roles.has(player.ROLE); },
+    get playbackCapable() { return playbackCapable; },
+    get streaming() { return streaming; },
+    player: playerNow,
+    ready,
+    setPlayback,
+    setGroup,
+    streamStart,
+    streamClear,
+    streamEnd,
+    sendAudio,
+    buffered,
+    setVolume: (volume) => playerCommand('volume', { volume }),
+    setMute: (muted) => playerCommand('mute', { mute: muted }),
+  };
   waitFor('client/init');
   return connection;
 }

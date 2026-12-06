@@ -10,7 +10,9 @@
 //
 // For each connection it accepts it creates a connection.js and passes the
 // socket's messages to it. It keeps the list of who is connected, which is
-// what the engine reports to the main server.
+// what the engine reports to the main server, and tells the groups
+// (groups.js) what happens to each: that it said hello, that it reported its
+// state, that it asked to leave, that it has gone.
 
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -53,6 +55,13 @@ function toBuffer(data) {
  *   identity, serverName, clock, log   passed on to every connection
  *   maxConnections                     the most connections at once
  *   closeGraceMs                       how long close() waits for the speakers
+ *   speakers                           the groups' side (groups.js `speakers`):
+ *                                      join(connection, requestedGroup) says
+ *                                      which group a client is in, and
+ *                                      activated, changed, left and gone are
+ *                                      told what became of it. Without it
+ *                                      every client sits alone in a stopped
+ *                                      group
  * Resolves with
  *   { port, secret, size, snapshot(), close() }
  *     port, secret   what the relay needs to reach this listener
@@ -64,6 +73,7 @@ function toBuffer(data) {
 export async function startListener({
   identity, serverName = 'mStream', clock, log = () => {},
   maxConnections = MAX_CONNECTIONS, handshakeTimeoutMs, closeGraceMs = CLOSE_GRACE_MS, onChange = () => {},
+  speakers = null,
 }) {
   const secret = crypto.randomBytes(32).toString('base64url');
   const secretDigest = sha256(secret);
@@ -86,13 +96,27 @@ export async function startListener({
     refuseUpgrade(socket, status, text);
   }
 
-  // The group a client is in until groups exist: alone, stopped. Every client
-  // is in exactly one group, and the spec has the server say which.
+  // The group of a client nobody has grouped: alone, stopped. Every client is
+  // in exactly one group, and the spec has the server say which.
   const soloGroup = (connection) => ({
     id: crypto.randomBytes(32).toString('base64url'),
     name: connection.snapshot().name,
     playbackState: 'stopped',
   });
+
+  /**
+   * Tell the groups what became of a connection. Some of these calls come from
+   * a socket's own events, where anything thrown would end the engine: a
+   * mistake in there costs a log line, and this one speaker its place.
+   */
+  function tell(what, connection) {
+    if (speakers === null) { return; }
+    try {
+      speakers[what](connection);
+    } catch (err) {
+      log('error', `speaker #${connection.id}: the groups could not be told it had ${what}: ${err?.stack || err}`);
+    }
+  }
 
   function adopt(ws, { user, group }) {
     const connection = createConnection({
@@ -100,17 +124,37 @@ export async function startListener({
         sendText: (text) => ws.send(text),
         sendBinary: (bytes) => ws.send(bytes, { binary: true }),
         close: (code) => ws.close(code),
+        // What the socket has taken and the relay has not read yet. The
+        // scheduler holds back for a speaker that reads slowly, long before
+        // this reaches what the relay would let wait (relay-protocol.js).
+        buffered: () => ws.bufferedAmount,
       },
       identity, serverName, clock, log, user,
       // The main server checked this account's login before it relayed the
       // connection. That is the operator's approval to play to it unpaired.
       approved: true,
-      joinGroup: soloGroup,
+      joinGroup: (joining) => {
+        if (speakers === null) { return soloGroup(joining); }
+        try {
+          return speakers.join(joining, group);
+        } catch (err) {
+          log('error', `speaker #${joining.id}: could not be given a group: ${err?.stack || err}`);
+          return soloGroup(joining);
+        }
+      },
       handshakeTimeoutMs,
-      onActive: () => onChange(),
-      onState: () => onChange(),
+      onActive: (active) => {
+        tell('activated', active);
+        onChange();
+      },
+      onState: (reported) => {
+        tell('changed', reported);
+        onChange();
+      },
+      onLeave: (leaving) => tell('left', leaving),
       onClosed: (gone) => {
         live.delete(gone.id);
+        tell('gone', gone);
         onChange();
         if (whenEmpty !== null) { whenEmpty(); }   // a close() is waiting for the last of them
       },

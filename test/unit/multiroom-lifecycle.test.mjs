@@ -23,6 +23,8 @@
  *   - a stop() landing mid-start wins, and a stale engine's late exit cannot
  *     touch its successor
  *   - the engine's log events, stray output and stderr all reach the log
+ *   - playing() is what the engine's last state event said, and every request
+ *     tells the engine where ffmpeg is
  */
 
 import { describe, test } from 'node:test';
@@ -659,6 +661,81 @@ describe('multiroom lifecycle: what the engine says', () => {
     spawned[0].engine.say({ event: 'state', rev: 3 });
     await until(() => seen.length === 1, 'the event');
     assert.deepEqual(seen, [{ event: 'state', rev: 3 }]);
+    await c.stop();
+  });
+
+  test('playing() follows the state events of the engine, and is false whenever no engine is running', async () => {
+    const { deps, spawned } = makeDeps();
+    const c = createController(deps);
+    assert.equal(c.playing(), false, 'nothing has been started');
+    await c.start();
+    assert.equal(c.playing(), false);
+    assert.equal(c.status().playing, false);
+    const seen = [];
+    c.events.on('engine-event', (m) => seen.push(m));
+    const say = async (state) => {
+      const count = seen.length + 1;
+      spawned.at(-1).engine.say({ event: 'state', rev: count, state });
+      await until(() => seen.length === count, 'the state event');
+    };
+    await say({ groups: [{ id: 'a', state: 'paused' }, { id: 'b', state: 'playing' }], speakers: [] });
+    assert.equal(c.playing(), true);
+    assert.equal(c.status().playing, true);
+    await say({ groups: [{ id: 'a', state: 'paused' }, { id: 'b', state: 'stopped' }], speakers: [] });
+    assert.equal(c.playing(), false);
+    // What is not a state at all is not "playing".
+    for (const odd of [undefined, null, {}, { groups: 'many' }, { groups: [null, 5, { state: 'PLAYING' }] }]) {
+      await say(odd);
+      assert.equal(c.playing(), false, JSON.stringify(odd));
+    }
+    await say({ groups: [{ state: 'playing' }] });
+    assert.equal(c.playing(), true);
+    // The engine dies: whatever it was playing, it is not playing now, and its successor starts from nothing.
+    spawned[0].engine.exit(1);
+    await until(() => c.status().unexpectedExits === 1, 'the exit');
+    assert.equal(c.playing(), false);
+    await until(() => c.status().running, 'the restart');
+    assert.equal(c.playing(), false);
+    await say({ groups: [{ state: 'playing' }] });
+    assert.equal(c.playing(), true);
+    await c.stop();
+    assert.equal(c.playing(), false);
+
+    // An engine that has not said it is ready is not playing, whatever else it says.
+    const slow = makeDeps({}, [{ ready: false }]);
+    const d = createController(slow.deps);
+    const starting = d.start();
+    await until(() => slow.spawned.length === 1, 'the engine to be started');
+    const heard = [];
+    d.events.on('engine-event', (m) => heard.push(m));
+    const engine = slow.spawned[0].engine;
+    engine.say({ event: 'state', rev: 1, state: { groups: [{ state: 'playing' }] } });
+    await until(() => heard.length === 1, 'the state event');
+    assert.equal(d.playing(), false);
+    engine.say({ event: 'ready', pid: engine.pid, protocol: 2, state: 'missing', relay: engine.relay });
+    await starting;
+    assert.equal(d.playing(), true, 'ready now, and that was the last it said of its groups');
+    await d.stop();
+  });
+
+  test('a request says where ffmpeg is, whenever this server knows', async () => {
+    let ffmpeg = null;
+    const { deps, spawned } = makeDeps({ ffmpegPath: () => ffmpeg });
+    const c = createController(deps);
+    await c.request('ping', { a: 1 });
+    ffmpeg = '/opt/mstream/bin/ffmpeg/ffmpeg';
+    const mine = { a: 2 };
+    await c.request('ping', mine);
+    await c.request('ping');
+    ffmpeg = '';
+    await c.request('ping', { a: 3 });
+    assert.deepEqual(spawned[0].engine.requests.map((m) => m.params), [
+      { a: 1 },
+      { a: 2, ffmpegPath: '/opt/mstream/bin/ffmpeg/ffmpeg' },
+      { ffmpegPath: '/opt/mstream/bin/ffmpeg/ffmpeg' },
+      { a: 3 },
+    ]);
+    assert.deepEqual(mine, { a: 2 }, 'the object the caller passed is left as it was');
     await c.stop();
   });
 
