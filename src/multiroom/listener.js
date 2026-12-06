@@ -24,6 +24,8 @@ export const MAX_CONNECTIONS = 256;
 // How long close() waits for the speakers to answer the closing handshake
 // before it cuts them off.
 export const CLOSE_GRACE_MS = 500;
+// And how long it then waits to hear that the ones it cut off have gone.
+const CUT_OFF_WAIT_MS = 1000;
 const MAX_HEADER_TEXT = 512;
 
 const sha256 = (text) => crypto.createHash('sha256').update(text).digest();
@@ -55,7 +57,8 @@ function toBuffer(data) {
  *   { port, secret, size, snapshot(), close() }
  *     port, secret   what the relay needs to reach this listener
  *     snapshot()     one entry per connection (connection.js snapshot())
- *     close()        drop every connection and stop listening
+ *     close()        drop every connection and stop listening; when it has
+ *                    resolved, size is 0
  * Rejects when it cannot listen.
  */
 export async function startListener({
@@ -66,6 +69,8 @@ export async function startListener({
   const secretDigest = sha256(secret);
   const live = new Map();   // connection id → { connection, ws }
   let closing = false;
+  let closed = null;        // the promise close() gave out, once it has been called
+  let whenEmpty = null;     // what a close() in progress wants told when a speaker has been forgotten
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false });
   wss.on('error', (err) => log('warn', `speaker listener: ${err.message}`));
@@ -104,7 +109,11 @@ export async function startListener({
       handshakeTimeoutMs,
       onActive: () => onChange(),
       onState: () => onChange(),
-      onClosed: (gone) => { live.delete(gone.id); onChange(); },
+      onClosed: (gone) => {
+        live.delete(gone.id);
+        onChange();
+        if (whenEmpty !== null) { whenEmpty(); }   // a close() is waiting for the last of them
+      },
     });
     live.set(connection.id, { connection, ws, requestedGroup: group });
     ws.on('message', (data, isBinary) => connection.receive(toBuffer(data), isBinary === true));
@@ -151,25 +160,45 @@ export async function startListener({
   // not be what keeps a process running.
   server.unref();
 
-  /** Drop every connection and stop listening. Resolves when the port is closed, or shortly after. */
+  /**
+   * Drop every connection and stop listening. Resolves once the port is closed
+   * AND every speaker has been forgotten, so `size` is 0 from then on. The two
+   * do not happen in a fixed order: a socket's end reaches the port's count of
+   * connections and this listener's own list by different routes. A second
+   * call gets the same promise.
+   */
   function close() {
-    if (closing) { return Promise.resolve(); }
+    if (closed !== null) { return closed; }
     closing = true;
     // 1001, "going away": the relay passes it on to the browser as a restart.
     for (const { connection } of live.values()) { connection.close('the engine is stopping', 1001); }
-    return new Promise((resolve) => {
-      // A peer that does not answer the closing handshake must not hold the engine up.
+    closed = new Promise((resolve) => {
+      let portClosed = false;
+      let lastWait = null;
+      const finish = () => {
+        clearTimeout(giveUp);
+        clearTimeout(lastWait);
+        whenEmpty = null;
+        resolve();
+      };
+      const settle = () => { if (portClosed && live.size === 0) { finish(); } };
+      whenEmpty = settle;
+      // A peer that does not answer the closing handshake must not hold the
+      // engine up: after the grace period it is cut off. Its socket's end is
+      // then waited for like any other, but not for long.
       const giveUp = setTimeout(() => {
         for (const { ws } of live.values()) {
           try { ws.terminate(); } catch (_err) { /* already gone, which is what was wanted */ }
         }
         server.closeAllConnections?.();
-        resolve();
+        lastWait = setTimeout(finish, CUT_OFF_WAIT_MS);
+        lastWait.unref?.();
       }, closeGraceMs);
       giveUp.unref?.();
       wss.close();
-      server.close(() => { clearTimeout(giveUp); resolve(); });
+      server.close(() => { portClosed = true; settle(); });
     });
+    return closed;
   }
 
   return {

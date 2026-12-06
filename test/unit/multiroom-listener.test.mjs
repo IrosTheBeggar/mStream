@@ -13,6 +13,9 @@
  *   - a message longer than a Noise message closes the connection
  *   - there is a limit on connections, and close() drops them all and frees
  *     the port, without waiting for a speaker that does not answer
+ *   - when close() has resolved nobody is listed any more, whichever way
+ *     round the port and the sockets report their end (the order differs
+ *     between Windows and Linux or macOS)
  *   - refuseUpgrade: a refused upgrade is answered, and its socket destroyed
  *     once the answer is out, or after five seconds if it never gets out
  */
@@ -22,6 +25,7 @@ import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
+import { WebSocket } from 'ws';
 import { startListener, MAX_CONNECTIONS } from '../../src/multiroom/listener.js';
 import { SENDSPIN_PATH, SECRET_HEADER, USER_HEADER, GROUP_HEADER, MAX_MESSAGE_BYTES, isSendspinPath, refuseUpgrade } from '../../src/multiroom/relay-protocol.js';
 import { generateKeypair } from '../../src/multiroom/noise.js';
@@ -265,6 +269,27 @@ describe('multiroom listener: limits and closing', BLOCK, () => {
     await new Promise((resolve, reject) => { other.once('error', reject); other.listen(port, '127.0.0.1', resolve); });
     await new Promise((resolve) => other.close(resolve));
     await listener.close();   // a second close is fine
+  });
+
+  test('when close() has resolved the speakers are gone, whichever way round the port and the sockets report their end', async () => {
+    // On Linux and macOS the port reports closed before the WebSocket library
+    // has said that each socket has; on Windows it is the other way round.
+    // Holding the library's word back makes it the first order everywhere.
+    const emitClose = WebSocket.prototype.emitClose;
+    let heldBack = 0;
+    WebSocket.prototype.emitClose = function later() { heldBack += 1; setTimeout(() => emitClose.call(this), 60); };
+    try {
+      const { listener, connect } = await listen();
+      const a = await connect('paul');
+      await connect('anna');
+      await a.activate();
+      await within(listener.close(), 10000, 'close()');
+      assert.equal(listener.size, 0, 'nobody is still listed once close() has resolved');
+      assert.deepEqual(listener.snapshot(), []);
+      assert.ok(heldBack >= 2, 'both server-side sockets ended the slow way round: this test was about that order');
+    } finally {
+      WebSocket.prototype.emitClose = emitClose;
+    }
   });
 
   test('close() does not wait for ever for a speaker that never answers the closing handshake', async () => {
