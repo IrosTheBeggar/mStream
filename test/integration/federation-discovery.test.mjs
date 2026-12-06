@@ -162,7 +162,7 @@ describe('federation discovery similar (peer side)', () => {
       ['Alpha Song', V.alpha, 'mbid-alpha-123', ['Test---StyleA', 'Test---StyleB']],
       ['Beta Song', V.beta, null, null],
     ];
-    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
     try {
       const ins = ddb.prepare(`
         INSERT INTO discovery_tracks

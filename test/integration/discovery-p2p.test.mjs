@@ -478,7 +478,7 @@ describe('discovery p2p — similarity search + novelty filter', () => {
     [trackA, trackB, trackC] = rows;
 
     // Local embedding for track A (unit vector [1,0,0,0]) + an owned MBID.
-    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
     ddb.prepare(`
       INSERT INTO discovery_tracks
         (audio_hash, source_mtime, updated_at, export_id, recording_mbid,
@@ -1319,7 +1319,7 @@ describe('discovery p2p — the shelf walk (searchSpaces)', () => {
     // Establish the local model the gate compares against (the embedding
     // worker's job in production — direct meta write per the similarity
     // suite's seeding precedent).
-    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
     ddb.prepare("INSERT OR REPLACE INTO discovery_meta (key, value) VALUES ('embedding_model_id', 'test-model')").run();
     ddb.close();
 

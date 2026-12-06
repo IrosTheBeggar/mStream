@@ -67,3 +67,29 @@ npm run test:smoke:windows  # native-Windows Transmission / qBittorrent
 
 The two `test:smoke:*` harnesses need their daemons brought up first — see
 [smoke/README.md](smoke/README.md).
+
+## Writing to a running server's database
+
+A test that writes to the database of a server it has booted opens its
+connection as the server opens its own, with a 5 s busy timeout:
+
+```js
+const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
+```
+
+`node:sqlite` does not wait for a lock unless told to. The server, its scanner
+and its workers write when they have something to write, and a test's INSERT
+that meets their write lock fails at once with `database is locked`: rarely,
+and in whichever test happens to be writing at that moment.
+
+A transaction that reads before it writes also has to begin with
+`BEGIN IMMEDIATE`. Once a transaction has read, SQLite does not let it wait
+for the write lock: its first write fails at once, whatever the timeout, when
+another process holds the lock or has committed since the read (`transaction()`
+in [src/db/manager.js](../src/db/manager.js) follows the same rule).
+
+A connection that only reads is not exposed this way: a test server's
+databases are in WAL mode, where a reader does not wait for a writer. It says
+so with `{ readOnly: true }`. A connection opened on a harness server's
+`tmpDir` with neither option fails
+[unit/server-db-connections.test.mjs](unit/server-db-connections.test.mjs).

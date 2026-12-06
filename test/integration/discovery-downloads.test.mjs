@@ -382,7 +382,7 @@ describe('discovery downloads · the record and its removal', { skip: hasFfmpeg 
   });
 
   test('removing needs the upload right the download needed: an account that may not upload is refused', async () => {
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     let id;
     try {
       const finn = mdb.prepare('SELECT id FROM users WHERE username = ?').get('finn').id;
@@ -399,7 +399,7 @@ describe('discovery downloads · the record and its removal', { skip: hasFfmpeg 
     // eli's records, interleaved: ytdl, youtube, ytdl, youtube, … — a page
     // of two ytdl rows must skip the youtube ones between them, and the
     // next page carry on from the last id it saw.
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     const ids = { ytdl: [], youtube: [] };
     try {
       const eli = mdb.prepare('SELECT id FROM users WHERE username = ?').get('eli').id;
