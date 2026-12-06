@@ -61,7 +61,9 @@ for a listener of its own, in place of `server.listen(0, '127.0.0.1')`. Node's
 `fetch` refuses to send a request to some ports, and an OS whose range of ports
 to hand out starts low hands those out too: the server boots, and the test
 cannot reach it. A listener that only `node:http` or a raw socket talks to is
-not affected.
+not affected. The list of those ports is the server's own, in
+`src/util/fetch-ports.js`: its loopback bridge to a federation peer is called
+with `fetch` too.
 
 ## Manual harnesses (opt-in)
 
