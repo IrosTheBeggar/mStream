@@ -326,6 +326,15 @@ export function createScheduler({
   // ── lanes: an encoder and the chunks it has made ─────────────────────────
 
   const hasData = (lane) => lane.count > 0;
+  /**
+   * Will this lane never have a chunk? Only one whose encoder was told the
+   * audio is over without having been given any: the program is empty (a seek
+   * to the very end of the last track, files with no audio in them). An
+   * encoder that was given audio first has frames on their way, however short
+   * the program: two seconds are decoded, handed over and declared over before
+   * ffmpeg has made its first frame of them.
+   */
+  const barren = (lane) => lane.ended && lane.fedTo === lane.at;
   const streamsOn = (lane) => [...streams.values()].filter((stream) => stream.lane === lane);
 
   /**
@@ -702,8 +711,12 @@ export function createScheduler({
     if (phase !== 'preparing') { return; }
     // Something has to be decoded before there is anything to time, unless nothing ever will be.
     if (pcm.head === 0 && programEnd === null) { return; }
+    // Every lane's first chunk, also of a lane that has been told the audio is
+    // over: its speakers would otherwise join as late ones do, a block or more
+    // into the track. (One that never gives it is not waited for beyond the
+    // time limit, like any slow encoder.)
     for (const stream of streams.values()) {
-      if (!hasData(stream.lane) && !stream.lane.ended) { return; }
+      if (!hasData(stream.lane) && !barren(stream.lane)) { return; }
     }
     pin();
   }

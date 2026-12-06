@@ -569,6 +569,57 @@ describe('multiroom scheduler: more than one format, and joining late', { timeou
     assert.deepEqual(env.scheduler.snapshot().lanes.map((lane) => lane.format).sort(), ['flac/44100/2/16', 'pcm/44100/2/16']);
   });
 
+  test('a track short enough to be decoded whole while the start is prepared: the pin still waits for every format\'s first chunk', async () => {
+    // Two seconds are decoded, handed to the encoder and declared over before
+    // ffmpeg has made its first frame of them. That is not an encoder with
+    // nothing to give: its frames are on their way. (A start that went ahead
+    // here had the FLAC speaker join as a late one does, a block or more into
+    // the track. Seen after a skip to a short last track, on a macOS runner
+    // under Bun.)
+    const frames = 2 * SECOND + 1000;
+    const env = setup({ tracks: { '/short': { frames, marker: 7 } }, order: ['/short'], hold: true });
+    const pcm = fakeSpeaker('pcm');
+    const flac = fakeSpeaker('flac', { formats: [FLAC] });
+    env.scheduler.add(pcm);
+    env.scheduler.add(flac);
+    env.scheduler.start(env.first);
+    await settle();
+    const encoder = env.encoders.made[0];
+    assert.deepEqual([encoder.frames, encoder.state], [frames, 'ending'], 'the encoder has the whole track and was told that it is over');
+    assert.equal(env.scheduler.phase, 'preparing', 'it has given nothing yet, and the start waits for it');
+    assert.deepEqual(pcm.log, [], 'so nobody has been told anything');
+    env.clock.advanceMs(40);
+    encoder.release();
+    await settle();
+    assert.equal(env.scheduler.phase, 'playing');
+    assert.equal(env.scheduler.originUs, env.clock.us + LEAD_US, 'the lead is counted from the moment the last format had its first chunk');
+    await run(env, 100);
+    assert.equal(pcm.audio[0].ts, env.scheduler.originUs);
+    assert.equal(flac.audio[0].ts, env.scheduler.originUs, 'both start on the same instant');
+    assert.deepEqual(readFrame(flac.audio[0].data), { marker: 7, index: 0 }, 'and the FLAC speaker has the track from its first frame');
+    // And to its last: the short block the encoder gives up at the end.
+    await run(env, 2500);
+    assert.deepEqual([totalFrames(pcm), totalFrames(flac)], [frames, frames]);
+    assertContinuous(flac);
+    assert.deepEqual(env.happened('ended'), [['ended', null]]);
+  });
+
+  test('with nothing to play at all there is no first chunk to wait for: the end comes without the time limit', async () => {
+    // A seek to the very end of the last track: the encoder is told that the audio is over without having been given any.
+    const env = setup({ tracks: ONE, order: ['/a'], hold: true });
+    const flac = fakeSpeaker('flac', { formats: [FLAC] });
+    env.scheduler.add(flac);
+    env.scheduler.start({ item: env.items['/a'], frame: 10 * SECOND });
+    await settle();
+    assert.equal(env.encoders.made[0].frames, 0);
+    assert.equal(env.scheduler.phase, 'playing', 'pinned: a chunk that will never come is not waited for');
+    assert.equal(env.timers.timeouts.size, 0, 'and the time limit is not left running');
+    await run(env, MIN_LEAD_MS + 20);
+    assert.equal(env.scheduler.phase, 'idle');
+    assert.deepEqual(env.happened('ended'), [['ended', null]]);
+    assert.deepEqual(flac.log, [], 'the speaker was told nothing: there was nothing to send it');
+  });
+
   test('an encoder that is slow to start does not hold the others for ever: after a while the start goes ahead', async () => {
     const env = setup({ tracks: ONE, order: ['/a'], hold: true });
     const pcm = fakeSpeaker('pcm');
