@@ -18,6 +18,7 @@
 
 import { WireError } from '../wire.js';
 import * as field from '../fields.js';
+import { canProduce } from '../pipeline/formats.js';
 
 export const ROLE = 'player@v1';
 export const FAMILY = 'player';
@@ -34,11 +35,6 @@ const MAX_CHANNEL_NAME_BYTES = 32;
 // 32 bytes as base64url without padding. The spec's test is the 43 characters,
 // so that is the test here, not whether they decode to a canonical spelling.
 const GROUP_ID = /^[A-Za-z0-9_-]{43}$/;
-
-// What this server can encode: the formats the spec requires of every server.
-// FLAC at 16 or 24 bits and PCM at 16, mono or stereo, at 44.1 or 48 kHz.
-const RATES = [44100, 48000];
-const DEPTHS = { pcm: [16], flac: [16, 24] };
 
 /**
  * One audio format as { codec, channels, sampleRate, bitDepth }, or null when
@@ -60,11 +56,13 @@ function parseFormat(value, name) {
 
 const sameFormat = (a, b) => a.codec === b.codec && a.channels === b.channels && a.sampleRate === b.sampleRate && a.bitDepth === b.bitDepth;
 
-/** Can this server send audio in that format? */
-export function producible(format) {
-  const depths = DEPTHS[format.codec];
-  return depths !== undefined && depths.includes(format.bitDepth) && format.channels <= 2 && RATES.includes(format.sampleRate);
-}
+/**
+ * Can this server send audio in that format? The pipeline answers, because it
+ * is the one that has to make it: the formats the spec requires of every
+ * server, which are FLAC at 16 or 24 bits and PCM at 16, mono or stereo, at
+ * 44.1 or 48 kHz.
+ */
+export const producible = canProduce;
 
 /**
  * The support object of client/hello:
