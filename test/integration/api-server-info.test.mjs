@@ -58,7 +58,7 @@ import { fileURLToPath } from 'node:url';
 import jwt from 'jsonwebtoken';
 import { startServer } from '../helpers/server.mjs';
 import { DatabaseSync } from 'node:sqlite';
-import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -385,7 +385,7 @@ describe('layered /api/ in public-access mode', () => {
     await fs.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
 
     const proc2 = spawn(process.execPath, ['cli-boot-wrapper.js', '-j', cfgPath],
-      { cwd: REPO_ROOT, stdio: 'ignore', env: { ...process.env, ...FFMPEG_OFFLINE_ENV } });
+      { cwd: REPO_ROOT, stdio: 'ignore', env: { ...process.env, ...NO_DOWNLOADS_ENV } });
     const base = `http://127.0.0.1:${cfg.port}`;
     try {
       await pollReady(base, () => proc2.exitCode);

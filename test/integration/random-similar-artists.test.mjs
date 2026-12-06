@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildArtistFilter } from '../../src/api/random.js';
-import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -137,7 +137,7 @@ async function bootMstream(tmpDir, musicDir) {
   const proc = spawn(
     process.execPath,
     ['cli-boot-wrapper.js', '-j', configPath],
-    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV } },
+    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV } },
   );
   proc.stdout.on('data', () => {});
   proc.stderr.on('data', () => {});

@@ -32,7 +32,7 @@ import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -84,7 +84,7 @@ async function bootMstream(tmpDir, musicDir) {
     {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV },
+      env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV },
     },
   );
   proc.stdout.on('data', () => {});

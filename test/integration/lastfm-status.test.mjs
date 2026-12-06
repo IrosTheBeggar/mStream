@@ -16,7 +16,7 @@ import path from 'node:path';
 import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -58,7 +58,7 @@ async function bootMstream(tmpDir, musicDir, extraConfig = {}) {
   await fs.writeFile(cfgPath, JSON.stringify(config));
   const proc = spawn(
     process.execPath, ['cli-boot-wrapper.js', '-j', cfgPath],
-    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV } },
+    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV } },
   );
   proc.stderr.on('data', () => {});
   proc.stdout.on('data', () => {});

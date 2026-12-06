@@ -6,22 +6,71 @@
  * harness's hooks: importing server.mjs registers a root-level after().
  */
 
-// The ffmpeg installer's download mirror, on a dead loopback port.
+import { fileURLToPath } from 'node:url';
+
+// Where a download that must not happen is sent: a loopback port nothing
+// listens on, so it is refused at once and locally.
+const NOWHERE = 'http://127.0.0.1:9';
+
+// A yt-dlp that is not there: no file has this name.
+const NO_YTDLP = fileURLToPath(new URL('./no-yt-dlp-for-test-servers', import.meta.url));
+
+// A test server downloads no binary. Left to itself each of its installers
+// would, and into the checkout the whole suite shares.
 //
-// Every test server resolves the checkout's bin/ffmpeg, the one pair the
-// whole suite shares, with the real installer (src/util/ffmpeg-bootstrap.js).
-// A pair with no install receipt beside it — two binaries copied into a fresh
-// worktree, or the build test.yml puts there in CI — reads as an install that
-// predates the receipts, so a server still up 30 s after boot went and
-// fetched the manifest's pinned build (about 200 MB, from GitHub) to swap it
-// in under the tests that were running: one such download per server process,
-// all into the same staging directory. With the dead mirror that refresh, and
-// a first-boot download into a folder with no ffmpeg in it, fail at once and
-// locally, and the pair stays the one that was put there.
+// MSTREAM_FFMPEG_MIRROR. Every test server resolves the checkout's
+// bin/ffmpeg, the one pair the whole suite shares, with the real installer
+// (src/util/ffmpeg-bootstrap.js). A pair with no install receipt beside it —
+// two binaries copied into a fresh worktree, or the build test.yml puts there
+// in CI — reads as an install that predates the receipts, so a server still
+// up 30 s after boot went and fetched the manifest's pinned build (about
+// 200 MB, from GitHub) to swap it in under the tests that were running: one
+// such download per server process, all into the same staging directory.
+// With the mirror nowhere, that refresh, and a first-boot download into a
+// folder with no ffmpeg in it, fail at once, and the pair stays the one that
+// was put there.
+//
+// MSTREAM_YTDLP_BIN, MSTREAM_YTDLP_BASE. Every server runs the youtube
+// plug-in's availability check as it boots, whether the plug-in is on or not,
+// and that check is what fetches mStream's own yt-dlp
+// (src/util/yt-dlp-bootstrap.js). On a machine with no yt-dlp on PATH within
+// a month of the pinned release, which is every CI runner, a server about a
+// second old went and fetched the pinned build (20 to 40 MB, from GitHub)
+// into bin/yt-dlp, and then asked GitHub for the newest release. None of it
+// showed: the lines are in the server's own log, which the harness prints
+// only for a boot that failed.
+//   MSTREAM_YTDLP_BIN is the installer's own test hook, here naming a yt-dlp
+// that is not there. A server given it looks for no other, runs none and
+// fetches none: its youtube plug-in says "not found", the same on every
+// machine. The suites that need a yt-dlp bring a stand-in through this key.
+// The hook beats a `binary` set in the config as well, so a suite about the
+// configured one, or about the server choosing a yt-dlp for itself, takes
+// the key out again: MSTREAM_YTDLP_BIN: undefined in the harness's `env`.
+//   MSTREAM_YTDLP_BASE is for the server left to choose: what it then
+// fetches, it asks the dead port for. The base would not do alone. On such a
+// machine a refused download is an error-level line in the log of every
+// server that boots, and framework-rejections.test.mjs, for one, reads the
+// log for those.
+//
+// MSTREAM_SIDECAR_BASE, MSTREAM_PLAYER_BASE. With no sidecar or player binary
+// on disk, a suite that turns on discoveryP2p or server audio would have the
+// server fetch the manifest-pinned build from the real release mid-test. The
+// stack degrades exactly as it does for a missing binary instead.
 //
 // Spread it after NODE_ENV and before a suite's own keys, so a suite that
-// exercises a download can still bring its own loopback mirror:
-//   env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV }
+// exercises a download can still bring its own loopback store:
+//   env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV }
 // test/integration/harness-ffmpeg-offline.test.mjs fails when a suite that
 // boots its own server leaves it out.
-export const FFMPEG_OFFLINE_ENV = Object.freeze({ MSTREAM_FFMPEG_MIRROR: 'http://127.0.0.1:9' });
+//
+// A test that runs a server's plug-in registry in its own process has no
+// server to give this to. It takes the yt-dlp hook itself, which is read each
+// time a yt-dlp is asked for, before its first listing:
+//   process.env.MSTREAM_YTDLP_BIN = NO_DOWNLOADS_ENV.MSTREAM_YTDLP_BIN;
+export const NO_DOWNLOADS_ENV = Object.freeze({
+  MSTREAM_FFMPEG_MIRROR: NOWHERE,
+  MSTREAM_YTDLP_BIN: NO_YTDLP,
+  MSTREAM_YTDLP_BASE: NOWHERE,
+  MSTREAM_SIDECAR_BASE: NOWHERE,
+  MSTREAM_PLAYER_BASE: NOWHERE,
+});
