@@ -33,10 +33,11 @@ import { describe, test as nodeTest } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {
-  createGroups, spreadVolume, publicItem, publicReason,
-  MAX_GROUPS, MAX_PLAYING, MAX_NAME_BYTES, STATE_EVENT_DELAY_MS, CHECKPOINT_MS, EMPTY_GRACE_MS, PREVIOUS_RESTARTS_AFTER_MS, MAX_QUEUE_PAGE,
+  createGroups, spreadVolume, publicItem, publicReason, refusal,
+  MAX_GROUPS, MAX_DEFAULT_GROUPS, MAX_PLAYING, MAX_NAME_BYTES, STATE_EVENT_DELAY_MS, CHECKPOINT_MS, EMPTY_GRACE_MS, PREVIOUS_RESTARTS_AFTER_MS, MAX_QUEUE_PAGE,
   MAX_SPEAKERS_PER_ACCOUNT, MAX_KNOWN_SPEAKERS,
 } from '../../src/multiroom/groups.js';
+import { MAX_ITEMS } from '../../src/multiroom/queue.js';
 import { createScheduler, TICK_MS, MIN_LEAD_MS, COMMIT_MS } from '../../src/multiroom/scheduler.js';
 import { fakeClock, fakeTimers, fakeLibrary, fakeEncoders, fakeConnection, fakeStore, settle, readFrame, violations, FLAC } from '../helpers/multiroom-fakes.mjs';
 
@@ -72,7 +73,8 @@ function setup({ saved = undefined, broken = [] } = {}) {
   const logs = [];
   // `wall` is the time of day, which a test may move on; `brokenStart` makes a scheduler's start() throw, and
   // `mistake` makes the next event the groups send throw, once: a mistake somewhere in what a hook does.
-  const env = { clock, timers, library, encoders, store, events, logs, ffmpeg: '/the/ffmpeg', wall: WALL, brokenStart: false, mistake: false };
+  // `tracks` is what the library can decode, by file: a test may break one that played a moment ago.
+  const env = { clock, timers, tracks, library, encoders, store, events, logs, ffmpeg: '/the/ffmpeg', wall: WALL, brokenStart: false, mistake: false };
   env.groups = createGroups({
     clock, store, timers,
     wallClock: () => env.wall,
@@ -435,11 +437,55 @@ describe('multiroom groups: where a client sits', { timeout: 60_000 }, () => {
     assert.equal(env.store.saved().speakers.length, MAX_KNOWN_SPEAKERS);
   });
 
-  test('there are only so many groups', () => {
+  test('there are only so many groups made by hand, and the group every account has is not one of them', () => {
     const env = setup();
     for (let i = 0; i < MAX_GROUPS; i++) { env.ask('group.create', { owner: 'paul', name: `Room ${i}` }); }
     assert.throws(() => env.ask('group.create', { owner: 'paul', name: 'One more' }), /there are 64 groups already/);
-    assert.throws(() => env.ask('group.default', { user: 'paul' }), /there are 64 groups already/);
+    assert.throws(() => env.ask('group.create', { owner: 'anna', name: 'Hers' }), /there are 64 groups already/);
+    // An account that has made every group there may be has not taken anyone's own group from them.
+    assert.equal(env.ask('group.default', { user: 'anna' }).created, true);
+    assert.equal(env.ask('group.default', { user: 'paul' }).created, true);
+    assert.equal(env.groups.snapshot().groups.length, MAX_GROUPS + 2);
+    // Those have a limit of their own, far above the number of accounts a server has.
+    assert.equal(MAX_DEFAULT_GROUPS, 1024);
+    for (let i = 2; i < MAX_DEFAULT_GROUPS; i++) { env.ask('group.default', { user: `account ${i}` }); }
+    assert.throws(() => env.ask('group.default', { user: 'one too many' }), (err) => err.refused === true && err.reason === 'conflict' && err.message === 'there are 1024 default groups already');
+    assert.equal(env.ask('group.default', { user: 'anna' }).created, false, 'an account that has one is still told which');
+    // And a default group that is deleted makes room for a default group, not for one made by hand.
+    env.ask('group.delete', { group: env.ask('group.default', { user: 'anna' }).group });
+    assert.throws(() => env.ask('group.create', { owner: 'anna', name: 'Hers' }), /there are 64 groups already/);
+    assert.equal(env.ask('group.default', { user: 'one too many' }).created, true);
+  });
+
+  test('an account makes as many groups as whoever asks allows it, counted where nothing comes in between', () => {
+    const env = setup();
+    const refused = (params) => {
+      try {
+        env.ask('group.create', params);
+      } catch (err) {
+        return [err.refused === true, err.reason ?? null, err.message];
+      }
+      return 'made';
+    };
+    for (let i = 0; i < 3; i++) { assert.equal(refused({ owner: 'paul', name: `Room ${i}`, max: 3 }), 'made'); }
+    assert.deepEqual(refused({ owner: 'paul', name: 'One more', max: 3 }), [true, 'conflict', 'an account makes at most 3 groups']);
+    assert.equal(refused({ owner: 'anna', name: 'Hers', max: 1 }), 'made', 'counted for each owner by itself');
+    assert.deepEqual(refused({ owner: 'anna', name: 'Hers too', max: 1 }), [true, 'conflict', 'an account makes at most 1 groups']);
+    // The group an account has without making it is not one it made.
+    env.ask('group.default', { user: 'eve' });
+    assert.equal(refused({ owner: 'eve', name: 'Hers', max: 1 }), 'made');
+    // With no limit named there is none but the server's own.
+    assert.equal(refused({ owner: 'paul', name: 'A fourth' }), 'made');
+    assert.equal(refused({ owner: 'paul', name: 'A fifth', max: null }), 'made');
+    assert.deepEqual(refused({ owner: 'paul', name: 'None at all', max: 0 }), [true, 'conflict', 'an account makes at most 0 groups']);
+    for (const max of [-1, 1.5, '3', true]) {
+      assert.deepEqual(refused({ owner: 'paul', name: 'Odd', max }), [true, 'invalid', 'max is a number of groups'], JSON.stringify(max));
+    }
+    // One that is deleted makes room again.
+    const [mine] = env.groups.snapshot().groups.filter((g) => g.owner === 'anna');
+    env.ask('group.delete', { group: mine.id });
+    assert.equal(refused({ owner: 'anna', name: 'Hers again', max: 1 }), 'made');
+    assert.equal(env.groups.snapshot().groups.filter((g) => g.owner === 'paul' && g.kind === 'user').length, 5);
   });
 });
 
@@ -765,7 +811,15 @@ describe('multiroom groups: play, pause, stop', { timeout: 60_000 }, () => {
       made.push(group);
     }
     for (const group of made.slice(0, MAX_PLAYING)) { env.ask('play', { group }); }
-    assert.throws(() => env.ask('play', { group: made.at(-1) }), /16 groups are playing already/);
+    // (Not a request that makes no sense, one that cannot be met now: a conflict.)
+    const full = (err) => err.refused === true && err.reason === 'conflict' && err.message === '16 groups are playing already';
+    assert.throws(() => env.ask('play', { group: made.at(-1) }), full);
+    // Tracks that were to be played as they are queued are not queued either: all of a request or none of it.
+    assert.throws(() => env.ask('queue.add', { group: made.at(-1), items: [item('a')], play: true }), full);
+    assert.equal(env.group(made.at(-1)).queue.size, 1);
+    // A group that is playing already is not one more: its queue takes them, and goes on to the first of them.
+    assert.equal(env.ask('queue.add', { group: made[1], items: [item('a')], play: true }).ids.length, 1);
+    assert.deepEqual([env.group(made[1]).queue.size, env.group(made[1]).state], [2, 'playing']);
     env.ask('pause', { group: made[0] });
     env.ask('play', { group: made.at(-1) });
     assert.equal(env.group(made.at(-1)).state, 'playing');
@@ -797,13 +851,13 @@ describe('multiroom groups: track-started and track-finished', { timeout: 60_000
     // A skip ends it, with what was heard of it: 1 s before the pause, 1 s after, half a second after the seek.
     env.ask('next', { group });
     await settle();
-    assert.deepEqual(env.happened('track-finished'), [{ event: 'track-finished', group, item: publicItem({ id: ids[0], ...item('a') }), playedMs: 2500, completed: false, at: WALL }]);
+    assert.deepEqual(env.happened('track-finished'), [{ event: 'track-finished', group, item: publicItem({ id: ids[0], ...item('a') }), playedMs: 2500, completed: false, outcome: 'skipped', at: WALL }]);
     await run(env, 250);
     assert.deepEqual(env.happened('track-started').map((e) => e.item.id), [ids[0], ids[1]]);
 
     // A track that plays out is completed, and the next play begins.
     await run(env, 6000);
-    assert.deepEqual(env.happened('track-finished')[1], { event: 'track-finished', group, item: publicItem({ id: ids[1], ...item('b') }), playedMs: 6000, completed: true, at: WALL });
+    assert.deepEqual(env.happened('track-finished')[1], { event: 'track-finished', group, item: publicItem({ id: ids[1], ...item('b') }), playedMs: 6000, completed: true, outcome: 'completed', at: WALL });
     assert.deepEqual(env.happened('track-started').map((e) => e.item.id), [ids[0], ids[1], ids[2]]);
     await run(env, 4000);
     assert.deepEqual(env.happened('track-finished').map((e) => [e.item.id, e.completed, e.playedMs]), [[ids[0], false, 2500], [ids[1], true, 6000], [ids[2], true, 4000]]);
@@ -837,6 +891,199 @@ describe('multiroom groups: track-started and track-finished', { timeout: 60_000
     env.ask('pause', { group });
     env.ask('queue.remove', { group, ids: [ids[2]] });
     assert.equal(env.happened('track-finished').length, 4);
+  });
+
+  test('how a play ended is said with it: played out, left for another track, or stopped', async () => {
+    const ended = (env) => env.happened('track-finished').map((e) => [e.item.title, e.outcome, e.completed]);
+
+    // Left for another track: by a skip, by a jump to another, by its own removal, by "next" on the last one.
+    let env = setup();
+    const first = await playing(env);
+    let group = first.group;
+    const ids = first.ids;
+    await run(env, 1250);
+    env.ask('next', { group });
+    await settle();
+    await run(env, 1250);
+    env.ask('queue.play', { group, id: ids[2] });
+    await settle();
+    await run(env, 1250);
+    env.ask('queue.remove', { group, ids: [ids[2]] });   // the last track, while it plays: nothing follows it
+    assert.deepEqual(ended(env), [['a', 'skipped', false], ['b', 'skipped', false], ['c', 'skipped', false]]);
+    assert.equal(env.group(group).state, 'stopped');
+    env.ask('play', { group });
+    await settle();
+    await run(env, 1250);
+    env.ask('queue.play', { group, id: ids[1] });
+    await settle();
+    await run(env, 1250);
+    assert.deepEqual(env.ask('next', { group }), { ended: true }, 'the last track, skipped: the queue is over');
+    assert.deepEqual(ended(env).slice(3), [['a', 'skipped', false], ['b', 'skipped', false]]);
+
+    // From rest as well: a paused track that is left for another was skipped, and one that is stopped was stopped.
+    env = setup();
+    ({ group } = await playing(env));
+    await run(env, 1250);
+    env.ask('pause', { group });
+    env.ask('next', { group });
+    assert.deepEqual(ended(env), [['a', 'skipped', false]]);
+    env.ask('play', { group });
+    await settle();
+    await run(env, 1250);
+    env.ask('pause', { group });
+    env.ask('stop', { group });
+    assert.deepEqual(ended(env).at(-1), ['b', 'stopped', false]);
+    env.ask('play', { group });
+    await settle();
+    await run(env, 1250);
+    env.ask('stop', { group });
+    assert.deepEqual(ended(env).at(-1), ['b', 'stopped', false]);
+    env.ask('play', { group });
+    await settle();
+    await run(env, 1250);
+    env.ask('queue.clear', { group });
+    assert.deepEqual(ended(env).at(-1), ['b', 'stopped', false]);
+    assert.equal(ended(env).length, 4);
+
+    // A track that plays out is completed, and a group that goes takes its play with it.
+    env = setup();
+    ({ group } = await playing(env, { tracks: ['c', 'a'] }));
+    await run(env, 250 + 4000 + 1000);
+    env.ask('group.delete', { group });
+    assert.deepEqual(ended(env), [['c', 'completed', true], ['a', 'stopped', false]]);
+    // Every one of them says the same thing twice, for whoever only reads the older word.
+    assert.ok(env.happened('track-finished').every((e) => e.completed === (e.outcome === 'completed')));
+  });
+
+  test('a play that is open while its group is paused: how it ends says how it was left', async () => {
+    const ended = (env) => env.happened('track-finished').map((e) => [e.item.title, e.outcome, e.playedMs]);
+    /** A second into a track and paused there, with that play open. `skipFirst`: on the second track, not the first. */
+    const paused = async ({ tracks = ['a', 'b', 'c'], skipFirst = false } = {}) => {
+      const env = setup();
+      const made = await playing(env, { tracks });
+      if (skipFirst) {
+        env.ask('next', { group: made.group });   // before anything of the first was heard: that was no play
+        await settle();
+      }
+      await run(env, 1250);
+      env.ask('pause', { group: made.group });
+      assert.deepEqual(ended(env), [], 'paused: the play is still open');
+      return { env, ...made };
+    };
+
+    // Left for another track: it was skipped.
+    let at = await paused();
+    at.env.ask('queue.remove', { group: at.group, ids: [at.ids[0]] });
+    assert.deepEqual(ended(at.env), [['a', 'skipped', 1000]], 'its own removal from the queue');
+    at = await paused();
+    at.env.ask('queue.play', { group: at.group, id: at.ids[1] });
+    await settle();
+    await run(at.env, 500);
+    assert.deepEqual(ended(at.env), [['a', 'skipped', 1000]], 'another track of the queue is played instead: it ends when that one is heard');
+    at = await paused({ tracks: ['a'] });
+    assert.deepEqual(at.env.ask('next', { group: at.group }), { ended: true });
+    assert.deepEqual(ended(at.env), [['a', 'skipped', 1000]], '"next" on the last track');
+    at = await paused({ skipFirst: true });
+    at.env.ask('previous', { group: at.group });
+    assert.deepEqual([ended(at.env), at.env.group(at.group).current.title], [[['b', 'skipped', 1000]], 'a'], '"previous", a second into a track: the one before it');
+
+    // Left for good: it was stopped.
+    at = await paused();
+    at.env.ask('group.delete', { group: at.group });
+    assert.deepEqual(ended(at.env), [['a', 'stopped', 1000]], 'its group is deleted');
+    at = await paused();
+    at.env.groups.stopAll();
+    assert.deepEqual(ended(at.env), [['a', 'stopped', 1000]], 'the engine stops');
+    // And a track that can no longer be played when it is asked to go on: nothing more of it is heard.
+    at = await paused({ tracks: ['a'] });
+    at.env.tracks[file('a')] = { fail: 'start' };
+    at.env.ask('play', { group: at.group });
+    await settle();
+    await run(at.env, 500);
+    assert.deepEqual([ended(at.env), at.env.group(at.group).state], [[['a', 'stopped', 1000]], 'stopped'], 'the file has gone since');
+    assert.notEqual(at.env.group(at.group).error, null);
+  });
+
+  test('what is refused says so, and of which kind; a mistake of the engine\'s own does not', () => {
+    const env = setup();
+    const refused = (work) => {
+      try {
+        work();
+      } catch (err) {
+        return [err.refused === true, err.reason ?? null, err.message];
+      }
+      return 'done';
+    };
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = connect(env, 'kitchen', { requested: group });
+
+    // What is not there.
+    assert.deepEqual(refused(() => env.ask('play', { group: 'nope' })), [true, 'not-found', 'no such group']);
+    assert.deepEqual(refused(() => env.ask('speaker.volume', { speaker: 'nobody', volume: 10 })), [true, 'not-found', 'no such speaker']);
+    assert.deepEqual(refused(() => env.ask('group.speakers', { group, add: ['nobody'] })), [true, 'not-found', 'no such speaker']);
+    assert.deepEqual(refused(() => env.ask('queue.play', { group, id: 'nope' })), [true, 'not-found', 'no such track in the queue']);
+    assert.deepEqual(refused(() => env.ask('queue.move', { group, id: 'nope', to: 0 })), [true, 'not-found', 'no such track in the queue']);
+
+    // What makes sense, but not now.
+    for (const command of ['play', 'seek', 'next', 'previous']) {
+      assert.deepEqual(refused(() => env.ask(command, { group, positionMs: 0 })), [true, 'conflict', 'the queue is empty'], command);
+    }
+    assert.deepEqual(refused(() => env.ask('speaker.forget', { speaker: 'kitchen' })), [true, 'conflict', 'that speaker is connected']);
+    kitchen.playerState.commands = [];
+    assert.deepEqual(refused(() => env.ask('speaker.volume', { speaker: 'kitchen', volume: 10 })), [true, 'conflict', 'that speaker does not take a volume']);
+    assert.deepEqual(refused(() => env.ask('speaker.mute', { speaker: 'kitchen', muted: true })), [true, 'conflict', 'that speaker cannot be muted from here']);
+    env.gone(kitchen);
+    assert.deepEqual(refused(() => env.ask('speaker.volume', { speaker: 'kitchen', volume: 10 })), [true, 'conflict', 'that speaker is not connected']);
+    assert.deepEqual(refused(() => env.ask('queue.add', { group, items: Array.from({ length: MAX_ITEMS + 1 }, () => item('a')) })), [true, 'conflict', `a queue holds at most ${MAX_ITEMS} tracks`]);
+    for (let i = 0; i < MAX_GROUPS; i++) { env.ask('group.create', { owner: 'paul', name: `Room ${i}` }); }
+    assert.deepEqual(refused(() => env.ask('group.create', { owner: 'paul', name: 'One more' })), [true, 'conflict', `there are ${MAX_GROUPS} groups already`]);
+    assert.deepEqual(refused(() => env.ask('group.create', { owner: 'anna', name: 'Hers', max: 2 })), [true, 'conflict', `there are ${MAX_GROUPS} groups already`]);
+    assert.deepEqual(refused(() => env.ask('group.create', { owner: 'paul', name: 'One more', max: 2 })), [true, 'conflict', 'an account makes at most 2 groups']);
+    assert.equal(refused(() => env.ask('group.default', { user: 'anna' })), 'done', 'the group every account has is outside that limit');
+
+    // What the server cannot do yet.
+    const [id] = env.ask('queue.add', { group, items: [item('a'), item('b')] }).ids;
+    env.ffmpeg = null;
+    assert.deepEqual(refused(() => env.ask('play', { group })), [true, 'unavailable', 'ffmpeg is not available on this server yet']);
+    env.ffmpeg = '/the/ffmpeg';
+    // The same while it plays: said before anything is moved, and as what it is.
+    env.ask('play', { group });
+    env.ffmpeg = null;
+    for (const [command, params] of [['seek', { positionMs: 1000 }], ['next', {}], ['queue.play', { id }]]) {
+      assert.deepEqual(refused(() => env.ask(command, { group, ...params })), [true, 'unavailable', 'ffmpeg is not available on this server yet'], command);
+    }
+    env.ffmpeg = '/the/ffmpeg';
+    env.ask('stop', { group });
+
+    // A RangeError the queue did not make on purpose is a mistake like any other, not the request's fault:
+    // only what the queue itself refuses is passed on as a refusal.
+    const odd = [item('a')];
+    Object.defineProperty(odd, 0, { get() { throw new RangeError('Invalid array length'); } });
+    assert.deepEqual(refused(() => env.ask('queue.add', { group, items: odd })), [false, null, 'Invalid array length']);
+
+    // What does not make sense as it was asked, the queue's own refusals among them.
+    const invalid = {
+      'group.rename': { group, name: '' },
+      'group.create': { owner: '', name: 'Kitchen' },
+      'group.speakers': { group, add: 'kitchen' },
+      'group.volume': { group, volume: 101 },
+      'speaker.mute': { speaker: 'kitchen', muted: 'yes' },
+      seek: { group, positionMs: -1 },
+      play: { group, positionMs: 'soon' },
+      repeat: { group, mode: 'twice' },
+      shuffle: { group, on: 'yes' },
+      'queue.add': { group, items: [] },
+      'queue.move': { group, id, to: 5 },
+    };
+    for (const [command, params] of Object.entries(invalid)) {
+      const [was, reason, message] = refused(() => env.ask(command, params));
+      assert.deepEqual([was, reason], [true, 'invalid'], `${command}: ${message}`);
+    }
+    assert.deepEqual(refused(() => env.ask('queue.add', { group, items: [{ file: 'relative.flac', path: 'x' }] })), [true, 'invalid', 'a queue item\'s file is an absolute path']);
+
+    // And what is nobody's request at all: a mistake stays one, whatever it is called.
+    assert.deepEqual(refused(() => env.groups.commands.play(undefined)).slice(0, 2), [false, null]);
+    assert.deepEqual(refusal('no'), Object.assign(new Error('no'), { refused: true, reason: 'invalid' }), 'a refusal with no kind given is of the request-makes-no-sense kind');
   });
 
   test('repeat one: the track comes round by itself, every time a play of its own, and "next" still moves on', async () => {
@@ -1286,6 +1533,7 @@ describe('multiroom groups: speakers that come, go and step out', { timeout: 60_
       await settle();
       assert.equal(env.group(group).state, 'playing', command);
       assert.deepEqual(plays(env), heard, command);
+      assert.deepEqual(env.happened('track-finished').map((e) => e.outcome), ['stopped'], `${command}: that play was over when its last listener left, whatever is asked for since`);
       await run(env, 2000);
       assert.equal(env.timers.fire(EMPTY_GRACE_MS), 1, `${command}: nobody came`);
       assert.deepEqual(where(env, group), expected, `${command}: paused where it was sent, not where it had got to since`);
@@ -1593,12 +1841,16 @@ describe('multiroom groups: the queue, while it plays and while it does not', { 
     assert.equal(env.group(group).current.id, a);
     assert.equal(c.length > 0, true);
 
-    // With no ffmpeg the tracks are in the queue all the same, and the request says why nothing plays.
+    // A request is done whole or not at all. With no ffmpeg nothing can be played, so nothing is queued
+    // either. (It used to queue the tracks and then refuse, and a client that tried again had them twice.)
     const quiet = setup();
     quiet.ffmpeg = null;
     const other = quiet.ask('group.default', { user: 'paul' }).group;
     assert.throws(() => quiet.ask('queue.add', { group: other, items: [item('a')], play: true }), /ffmpeg is not available/);
-    assert.equal(quiet.group(other).queue.size, 1);
+    assert.deepEqual([quiet.group(other).queue.size, quiet.group(other).queue.rev], [0, 1], 'the queue is as it was');
+    // Asked only to queue them, it does: that needs no ffmpeg.
+    quiet.ask('queue.add', { group: other, items: [item('a')] });
+    assert.deepEqual([quiet.group(other).queue.size, quiet.group(other).state], [1, 'stopped']);
   });
 
   test('an edit that does not touch what is about to play is not heard', async () => {
@@ -1955,21 +2207,28 @@ describe('multiroom groups: what is saved', { timeout: 60_000 }, () => {
 
   test('no more is loaded than may exist, and a speaker comes back with when it was last seen', () => {
     const id = (i) => `${String(i).padStart(3, '0')}${'x'.repeat(40)}`;
+    const own = (i) => `d${String(i).padStart(4, '0')}${'x'.repeat(38)}`;
     const saved = {
       version: 1,
-      groups: Array.from({ length: MAX_GROUPS + 5 }, (_, i) => ({ id: id(i), name: `Room ${i}`, owner: 'paul', kind: 'user', state: 'stopped', frame: 0 })),
+      // The groups accounts have without making them come first, and more of them than of any other kind there may be.
+      groups: [
+        ...Array.from({ length: MAX_DEFAULT_GROUPS + 3 }, (_, i) => ({ id: own(i), name: `account ${i}`, owner: `account ${i}`, kind: 'default', state: 'stopped', frame: 0 })),
+        ...Array.from({ length: MAX_GROUPS + 5 }, (_, i) => ({ id: id(i), name: `Room ${i}`, owner: 'paul', kind: 'user', state: 'stopped', frame: 0 })),
+      ],
       speakers: Array.from({ length: MAX_KNOWN_SPEAKERS + 20 }, (_, i) => ({ id: `speaker ${i}`, user: 'paul', name: `Speaker ${i}`, group: id(i % 3), lastSeen: i === 0 ? 'yesterday' : 1000 + i })),
     };
     const env = setup({ saved });
-    assert.equal(env.groups.snapshot().groups.length, MAX_GROUPS);
+    const kinds = (list) => [list.filter((g) => g.kind === 'default').length, list.filter((g) => g.kind === 'user').length];
+    assert.deepEqual(kinds(env.groups.snapshot().groups), [MAX_DEFAULT_GROUPS, MAX_GROUPS], 'each kind up to its own limit: one does not take the other\'s room');
     assert.equal(env.groups.snapshot().speakers.length, MAX_KNOWN_SPEAKERS);
-    assert.equal(env.logs.filter(([level, message]) => level === 'warn' && /a saved group could not be used/.test(message)).length, 5);
+    assert.equal(env.logs.filter(([level, message]) => level === 'warn' && /a saved group could not be used/.test(message)).length, 3 + 5);
     assert.throws(() => env.ask('group.create', { owner: 'paul', name: 'One more' }), /there are 64 groups already/);
+    assert.throws(() => env.ask('group.default', { user: 'paul' }), /there are 1024 default groups already/);
     // What was loaded is what the next save writes.
     env.ask('group.rename', { group: id(0), name: 'Renamed' });
     const written = env.store.saved();
     assert.deepEqual(written.speakers[7], { id: 'speaker 7', user: 'paul', name: 'Speaker 7', group: id(1), lastSeen: 1007 });
     assert.equal(written.speakers[0].lastSeen, 0, 'a time that is not a number is no time');
-    assert.deepEqual([written.groups.length, written.speakers.length], [MAX_GROUPS, MAX_KNOWN_SPEAKERS]);
+    assert.deepEqual([kinds(written.groups), written.speakers.length], [[MAX_DEFAULT_GROUPS, MAX_GROUPS], MAX_KNOWN_SPEAKERS]);
   });
 });

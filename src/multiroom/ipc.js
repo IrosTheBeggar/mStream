@@ -4,7 +4,15 @@
 //   request   {"id": 7, "cmd": "ping", "params": {...}}       main  → engine
 //   reply     {"id": 7, "ok": true, "result": {...}}          engine → main
 //             {"id": 7, "ok": false, "error": "why"}
+//             {"id": 7, "ok": false, "error": "why", "refused": true, "reason": "not-found"}
 //   event     {"event": "ready", ...}                         engine → main
+//
+// There are two ways of not doing what was asked, and the asker has to be
+// able to tell them apart. A request that is REFUSED is the request's fault
+// (no such group, an empty queue): its `error` is a sentence written to be
+// shown to whoever asked, and `reason` says which kind of refusal it is. Any
+// other failure is a mistake on the answering side, and its `error` is that
+// mistake's own message, which is for a log and for nobody else.
 //
 // The main server writes requests to the engine's stdin and reads replies and
 // events from its stdout; the engine's stderr is for a crash's last words.
@@ -94,7 +102,10 @@ export function createLineDecoder(onMessage, onBadLine = () => {}) {
  *
  *   request(cmd, params, timeoutMs)  → the reply's `result`, or rejects with
  *                                      the reply's error, a timeout, or
- *                                      whatever failAll() was given
+ *                                      whatever failAll() was given. An error
+ *                                      from a reply has code 'EREMOTE',
+ *                                      `refused` (was it a refusal?) and, for
+ *                                      a refusal, its `reason`
  *   settle(message)                  hand it every message that has an `id`;
  *                                      true when it answered a waiting request
  *   failAll(error)                   the other side is gone: reject everything
@@ -139,6 +150,8 @@ export function createRequester({ send, defaultTimeoutMs = 10000 }) {
     } else {
       const err = new Error(typeof message.error === 'string' && message.error !== '' ? message.error : `request failed (${waiter.cmd})`);
       err.code = 'EREMOTE';
+      err.refused = message.refused === true;
+      err.reason = err.refused && typeof message.reason === 'string' ? message.reason : null;
       waiter.reject(err);
     }
     return true;
@@ -159,7 +172,8 @@ export function createRequester({ send, defaultTimeoutMs = 10000 }) {
  * The answering side. `handlers` maps a command name to a function of its
  * params, sync or async; what it returns is the reply's `result`, and what it
  * throws becomes the reply's `error` (the message only: a stack belongs in the
- * log, which is what `onError` is for).
+ * log, which is what `onError` is for). An error that carries `refused: true`
+ * is a refusal, and the reply says so, with the error's `reason`.
  *
  *   handle(message)  → a promise that settles once the reply has been handed
  *                      to `send`. A message without an id and a command is not
@@ -183,7 +197,12 @@ export function createResponder({ handlers, send, onError = () => {} }) {
         (result) => { send({ id, ok: true, result: result === undefined ? null : result }); },
         (err) => {
           onError(cmd, err);
-          send({ id, ok: false, error: String(err?.message || err) });
+          const reply = { id, ok: false, error: String(err?.message || err) };
+          if (err?.refused === true) {
+            reply.refused = true;
+            if (typeof err.reason === 'string') { reply.reason = err.reason; }
+          }
+          send(reply);
         },
       );
   };

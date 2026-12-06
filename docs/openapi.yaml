@@ -122,6 +122,28 @@ tags:
       while the engine is not running. Files are named by
       library path ("library/folder/track.mp3") in both directions: no
       filesystem path is accepted from, or returned to, a client.
+  - name: Multiroom
+    description: >-
+      Synced playback to several speakers at once: the server owns a play
+      queue for each group and sends every speaker of the group the same
+      audio, time-stamped, so that they play it together. A speaker is a
+      Sendspin client; a browser connects as one through the WebSocket
+      endpoint /sendspin on this same port (not described here: it speaks
+      the Sendspin protocol, not HTTP). These routes are everything else:
+      what there is, who is in which group, the queue, and transport. Gate
+      on `features.multiroom` (GET /api/): false while the feature is
+      switched off, when every route here answers 403. A group belongs to
+      the account that made it; to any other account but an admin it does
+      not exist, and its routes answer 404 `no such group`. A speaker
+      belongs to the account whose login connected it: that account puts
+      it in its own groups, and nobody else but an admin puts it anywhere.
+      A body is JSON, and strictly so: a number is a number and a yes or no
+      is `true` or `false`, not the text of one. Tracks are named
+      by library path ("library/folder/track.mp3") in both directions: no
+      filesystem path is accepted from, or returned to, a client. Not
+      reachable with a remote-control (jukebox) token, a shared-playlist
+      token or a federation credential. A track that plays in a group is
+      counted in the stats of the account that queued it.
   - name: Jukebox
     description: Remote-control mode via WebSocket-backed REST.
   - name: YouTube DL
@@ -1924,6 +1946,89 @@ components:
         resetsInSeconds: { type: integer, description: "Seconds to the next UTC midnight, when the quota resets — the `Retry-After` a quota 429 carries." }
         activeStreams: { type: integer, description: "The key's `/media` responses open right now, guests' included." }
 
+    MultiroomItem:
+      type: object
+      description: One track of a group's queue.
+      properties:
+        id: { type: string, description: "The item's id in this queue. Queue routes take ids, not indexes: several clients may edit one queue." }
+        path: { type: string, description: "Library path." }
+        title: { type: string, nullable: true, description: "From the scanned library; the file's name for a track that has not been scanned. Plain text: a control character in a tag is a space here." }
+        artist: { type: string, nullable: true }
+        album: { type: string, nullable: true }
+        durationMs: { type: integer, nullable: true }
+        art: { type: string, nullable: true, description: "Album-art file name, as under `/album-art/`." }
+        by: { type: string, nullable: true, description: "The account that queued it. Its plays are counted for that account." }
+    MultiroomGroup:
+      type: object
+      properties:
+        id: { type: string, description: "43 URL-safe characters." }
+        name: { type: string }
+        owner: { type: string, description: "The account it belongs to." }
+        kind: { type: string, enum: [default, user], description: "`default`: the one every account has without making it." }
+        state: { type: string, enum: [playing, paused, stopped] }
+        current:
+          type: object
+          nullable: true
+          description: The track it is on; null when its queue is empty.
+          allOf:
+            - { $ref: "#/components/schemas/MultiroomItem" }
+        positionMs: { type: integer, description: "Where it is in that track at the state's `at`. While it plays it has moved on since, by `now - at`." }
+        repeat: { type: string, enum: ["off", one, all] }
+        shuffle: { type: boolean }
+        queue:
+          type: object
+          properties:
+            rev: { type: integer, description: "Goes up with every edit of the queue: fetch the queue again when it has changed." }
+            size: { type: integer }
+        speakers: { type: array, items: { type: string }, description: "Ids of the speakers that belong to it, connected or not." }
+        listening: { type: integer, description: "How many connections it is playing to right now." }
+        volume: { type: integer, nullable: true, minimum: 0, maximum: 100, description: "The mean of the speakers it can set; null when there is none." }
+        error:
+          type: object
+          nullable: true
+          description: The last track that could not be played.
+          properties:
+            item: { type: string, nullable: true, description: "Its id in the queue." }
+            message: { type: string, description: "One of a few fixed reasons, never ffmpeg's own words." }
+    MultiroomSpeaker:
+      type: object
+      properties:
+        id: { type: string, description: "The id its key gives it: the same every time it connects." }
+        name: { type: string }
+        user: { type: string, description: "The account whose login connected it." }
+        group: { type: string, nullable: true, description: "The group it belongs to." }
+        connected: { type: boolean }
+        away: { type: boolean, description: "It belongs to its group but sits out: in use by something else, or it asked to leave. The next start of playback puts it back." }
+        playing: { type: boolean }
+        volume: { type: integer, nullable: true, description: "What it last reported." }
+        muted: { type: boolean, nullable: true }
+        settable: { type: array, items: { type: string, enum: [volume, mute] }, description: "What it lets the server set." }
+    MultiroomState:
+      type: object
+      properties:
+        rev: { type: integer, description: "This server's revision of the state. Opaque: send it back as `since`, and never compare two for size." }
+        now: { type: integer, description: "The server's clock when it answered, epoch ms." }
+        state:
+          type: object
+          properties:
+            at: { type: integer, description: "The server's clock when this state was taken, epoch ms." }
+            groups: { type: array, items: { $ref: "#/components/schemas/MultiroomGroup" } }
+            speakers: { type: array, items: { $ref: "#/components/schemas/MultiroomSpeaker" } }
+
+  parameters:
+    MultiroomGroupId:
+      name: gid
+      in: path
+      required: true
+      schema: { type: string }
+      description: A group's id, or the word `default` for the caller's own default group (made the first time it is named).
+    MultiroomSpeakerId:
+      name: sid
+      in: path
+      required: true
+      schema: { type: string }
+      description: A speaker's id, as the state lists it.
+
   responses:
     EmptySuccess:
       description: Operation succeeded.
@@ -1964,6 +2069,45 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     ServerError:
       description: Server error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MultiroomOff:
+      description: >-
+        Multiroom is switched off on this server (`features.multiroom` is
+        false), or the caller is a remote-control guest, a shared-playlist
+        link or a federation credential.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MultiroomBadRequest:
+      description: >-
+        Not what this route takes: a field is missing, of another type, out
+        of range, or one the route does not know. Nothing was done, and
+        the engine was not asked.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MultiroomNoSuchGroup:
+      description: >-
+        `no such group`: there is none with that id, or it is another
+        account's. The two answer alike, so ids cannot be tried out.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MultiroomConflict:
+      description: >-
+        The request makes sense, but not now: `the queue is empty`, a limit
+        that has been reached. The message says which.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MultiroomUnavailable:
+      description: >-
+        The playback engine is not there (it is starting or restarting, or
+        did not answer in time), or the server has no ffmpeg yet. Ask again
+        shortly. Why the engine is not there is in the server log, never in
+        the answer.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -2070,6 +2214,16 @@ paths:
                       facts only: no counts, no library or content names,
                       no identity.
                     properties:
+                      multiroom:
+                        description: >
+                          Multiroom (`/api/v1/multiroom/*`, and the
+                          `/sendspin` speaker endpoint): `false` while the
+                          feature is switched off, else the generation of
+                          its API, an integer (1 today). Absent on servers
+                          without it — gate on this key.
+                        oneOf:
+                          - { type: boolean, enum: [false] }
+                          - { type: integer, minimum: 1 }
                       stats:
                         type: integer
                         description: >
@@ -2344,6 +2498,7 @@ paths:
                   moodScores: 1
                   federationProxy: { purpose: true }
                   ytdl: 1
+                  multiroom: 1
                   transcode: false
                   supportedAudioFiles: { mp3: true, flac: true }
         "401":
@@ -2454,6 +2609,15 @@ paths:
                       Youtube DL generation — the same fact as
                       `features.ytdl` on `GET /api`. Absent on older
                       servers.
+                  multiroom:
+                    description: >
+                      Multiroom: `false` while it is switched off, else the
+                      generation of its API — the same fact as
+                      `features.multiroom` on `GET /api`. Absent on older
+                      servers.
+                    oneOf:
+                      - { type: boolean, enum: [false] }
+                      - { type: integer, minimum: 1 }
                   supportedAudioFiles:
                     type: object
                     additionalProperties: { type: boolean }
@@ -7582,6 +7746,684 @@ paths:
                   scrobble:
                     type: boolean
                     nullable: true
+
+  # ── Multiroom (synced playback to several speakers) ─────────────────────
+
+  /api/v1/multiroom/state:
+    get:
+      tags: [Multiroom]
+      summary: Groups and speakers (long-poll)
+      description: >-
+        What the caller may see: its own groups, its own speakers and the
+        speakers in its groups; an admin sees everything. Asked plainly it
+        answers at once, with the state as it is that moment. Asked with
+        `since` set to the `rev` of an earlier answer it is a long-poll: it
+        answers at once when the state has another revision by now, and
+        otherwise waits for the next change, or 25 seconds, whichever comes
+        first (it then answers with the same `rev`: ask again). A change
+        another account made can end the wait; the answer still holds only
+        what the caller may see. Sixteen requests of one account may wait
+        that long, and 256 of all accounts; one that comes on top is
+        answered after two seconds at most, and asks again. Asking starts
+        the playback engine if it is not running. On any error, wait before
+        asking again: an error to a request with `since` comes a second late
+        for that reason, and says so in `Retry-After`.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0 }
+          description: The `rev` of the state the client holds.
+      responses:
+        "200":
+          description: The state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MultiroomState" }
+        "400": { description: "`since` is not a revision." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "503":
+          description: >-
+            The playback engine is not there, or the server is restarting.
+            To a request with `since` it comes with `Retry-After`, and a
+            second late unless the server is restarting: wait that long
+            before asking again.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+              description: Seconds to wait before asking again. Only on an answer to a request with `since`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/multiroom/groups:
+    post:
+      tags: [Multiroom]
+      summary: Make a group
+      description: >-
+        The group belongs to the caller. An account makes 8 groups at most,
+        and a server holds 64 made this way (409 past either). An admin is
+        held to the server's limit only. The default group every account
+        has is not one of them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, description: "Plain text, at most 64 bytes of UTF-8, no control characters." }
+      responses:
+        "200":
+          description: Made.
+          content:
+            application/json:
+              schema: { type: object, properties: { group: { type: string, description: "Its id." } } }
+        "400": { description: "The name is not one a group can have." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/default:
+    post:
+      tags: [Multiroom]
+      summary: The caller's default group
+      description: >-
+        Every account has one group without making it: it is made the first
+        time it is asked for, here or by naming `default` in a group's place
+        on any other route. It does not count towards the groups an account
+        or a server may make.
+      responses:
+        "200":
+          description: Its id.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  group: { type: string }
+                  created: { type: boolean, description: "True the first time." }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}:
+    delete:
+      tags: [Multiroom]
+      summary: Delete a group
+      description: What it was playing stops, and its speakers belong to no group.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/rename:
+    post:
+      tags: [Multiroom]
+      summary: Rename a group
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { description: "The name is not one a group can have." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/speakers:
+    post:
+      tags: [Multiroom]
+      summary: Put speakers in a group, or take them out
+      description: >-
+        A speaker belongs to one group at most, so putting it in takes it out
+        of where it was. An account puts in its own speakers (the ones its
+        login connected). A speaker of another account is an admin's to
+        place: for anyone else the answer is 404 `no such speaker` for one
+        the caller cannot see, and 403 for one it can see because it sits in
+        a group of its own. Nobody is kept in a group: an account may always
+        take its OWN speakers out of a group it does not command, with
+        `remove` alone, and is then told which of its own speakers are still
+        in there, not who else is. All of a request is done, or none of it.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: At least one of the two, not empty.
+              properties:
+                add: { type: array, items: { type: string }, description: "Speaker ids." }
+                remove: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: Who belongs to it now. For a caller that does not command the group, which of its own speakers still do.
+          content:
+            application/json:
+              schema: { type: object, properties: { speakers: { type: array, items: { type: string } } } }
+        "400": { description: "Nothing to add or remove, or not lists of ids." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: "`that speaker belongs to another account`; or multiroom is off." }
+        "404": { description: "`no such group` or `no such speaker`." }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/play:
+    post:
+      tags: [Multiroom]
+      summary: Play
+      description: >-
+        From rest: play the track the group is on, from where it was paused,
+        or from its start. With `positionMs`: from that place, also while it
+        plays (a seek). A start of playback includes every speaker of the
+        group that is connected and free, also one that had stepped out. At
+        most 16 groups play at once (409 past that).
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                positionMs: { type: number, minimum: 0, maximum: 43200000 }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/pause:
+    post:
+      tags: [Multiroom]
+      summary: Pause
+      description: The group rests where it is. A group that is not playing is left as it is.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/stop:
+    post:
+      tags: [Multiroom]
+      summary: Stop
+      description: The group rests at the start of the track it is on.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/next:
+    post:
+      tags: [Multiroom]
+      summary: Next track
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema: { type: object, properties: { ended: { type: boolean, description: "True when there was no next track: the group has stopped, on its first track." } } }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/previous:
+    post:
+      tags: [Multiroom]
+      summary: Previous track
+      description: More than three seconds into a track, back to its start; else to the track before it.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/seek:
+    post:
+      tags: [Multiroom]
+      summary: Seek in the current track
+      description: While it plays the speakers go on from there at once. At rest, it is where the group will start.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [positionMs]
+              properties:
+                positionMs: { type: number, minimum: 0, maximum: 43200000, description: "Kept inside the track where its length is known." }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/repeat:
+    post:
+      tags: [Multiroom]
+      summary: Set repeat
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties:
+                mode: { type: string, enum: ["off", one, all] }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/shuffle:
+    post:
+      tags: [Multiroom]
+      summary: Set shuffle
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: ["on"]
+              properties:
+                "on": { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/volume:
+    post:
+      tags: [Multiroom]
+      summary: Set the group's volume
+      description: >-
+        A group's volume is the mean of the speakers it can set. Setting it
+        moves each of them by the same amount, and shares out what a speaker
+        at 0 or 100 could not take. A speaker's own volume is what it reports
+        next, a moment later.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [volume]
+              properties:
+                volume: { type: number, minimum: 0, maximum: 100 }
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema: { type: object, properties: { speakers: { type: integer, description: "How many speakers it could set." } } }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/queue:
+    get:
+      tags: [Multiroom]
+      summary: A page of the queue
+      description: >-
+        The state names only the track a group is on and how long its queue
+        is. The tracks are fetched here, a page at a time, when the state's
+        `queue.rev` has changed.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+        - { name: from, in: query, required: false, schema: { type: integer, minimum: 0, default: 0 }, description: "Index of the first track wanted." }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 500 } }
+      responses:
+        "200":
+          description: The page.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rev: { type: integer, description: "The queue's own revision, as in the state's `queue.rev`." }
+                  size: { type: integer, description: "How many tracks the whole queue holds." }
+                  from: { type: integer }
+                  current: { type: string, nullable: true, description: "Id of the track the group is on." }
+                  repeat: { type: string, enum: ["off", one, all] }
+                  shuffle: { type: boolean }
+                  items: { type: array, items: { $ref: "#/components/schemas/MultiroomItem" } }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/queue/add:
+    post:
+      tags: [Multiroom]
+      summary: Queue tracks
+      description: >-
+        Tracks are named by library path. Each has to be in a library the
+        caller may read, a kind of file the server plays (`features.
+        supportedAudioFiles`) and there on disk; one that is not is left out
+        and named in `skipped`, and the rest are queued. The tracks are the
+        caller's: their plays are counted for the caller, whoever the group
+        belongs to. A queue holds 10,000 tracks at most (409 past that).
+        With `play`, the request is done whole or not at all: when nothing
+        can be played now (the server has no ffmpeg yet, 16 groups are
+        playing already) nothing is queued either, so asking again does not
+        queue the tracks twice.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items: { type: string, maxLength: 1024 }
+                  description: Library paths, in the order they are to be queued.
+                at:
+                  description: "Where they go: an index in the queue, or `next` for right after the current track. Left out: at the end."
+                  oneOf:
+                    - { type: integer, minimum: 0 }
+                    - { type: string, enum: [next] }
+                play: { type: boolean, default: false, description: "Play the first of them now." }
+      responses:
+        "200":
+          description: What was queued, and what was not.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ids: { type: array, items: { type: string }, description: "The new items' ids, in the order queued. Empty when nothing could be." }
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        file: { type: string, description: "As it was sent." }
+                        reason: { type: string, enum: [not-found, unsupported], description: "`not-found` also for a library the caller may not read: the two answer alike." }
+        "400": { description: "Not a list of paths, more than 1000 of them, an `at` that is no place in the queue, or more than one request can carry (very long paths: send fewer tracks at a time)." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/queue/remove:
+    post:
+      tags: [Multiroom]
+      summary: Take tracks out of the queue
+      description: >-
+        Ids that are not in the queue are ignored. When the track the group
+        is on is among them, what followed it is next, as after a skip.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids: { type: array, minItems: 1, maxItems: 1000, items: { type: string } }
+      responses:
+        "200":
+          description: Done.
+          content:
+            application/json:
+              schema: { type: object, properties: { removed: { type: integer } } }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/queue/move:
+    post:
+      tags: [Multiroom]
+      summary: Move one track in the queue
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, to]
+              properties:
+                id: { type: string }
+                to: { type: integer, minimum: 0, description: "Its new index, counted after it has been taken out." }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { description: "`to` is not an index in the queue." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { description: "`no such group` or `no such track in the queue`." }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/queue/play:
+    post:
+      tags: [Multiroom]
+      summary: Play one track of the queue now
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { description: "`no such group` or `no such track in the queue`." }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/queue/clear:
+    post:
+      tags: [Multiroom]
+      summary: Empty the queue
+      description: What was playing stops.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/speakers/{sid}/volume:
+    post:
+      tags: [Multiroom]
+      summary: Set one speaker's volume
+      description: >-
+        For the speaker's own account, whoever commands the group it is in,
+        and an admin. The speaker's volume in the state is what it reports
+        next, not what it was told.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomSpeakerId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [volume]
+              properties:
+                volume: { type: number, minimum: 0, maximum: 100 }
+      responses:
+        "200":
+          description: Sent.
+          content:
+            application/json:
+              schema: { type: object, properties: { sent: { type: integer, description: "To how many of its connections." } } }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { description: "`no such speaker`: there is none with that id, or it is not the caller's to set." }
+        "409": { description: "`that speaker is not connected`, or it does not take a volume from the server." }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/speakers/{sid}/mute:
+    post:
+      tags: [Multiroom]
+      summary: Mute or unmute one speaker
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomSpeakerId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [muted]
+              properties:
+                muted: { type: boolean }
+      responses:
+        "200":
+          description: Sent.
+          content:
+            application/json:
+              schema: { type: object, properties: { sent: { type: integer } } }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { description: "`no such speaker`: there is none with that id, or it is not the caller's to set." }
+        "409": { description: "`that speaker is not connected`, or it cannot be muted from the server." }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/speakers/{sid}/forget:
+    post:
+      tags: [Multiroom]
+      summary: Forget a speaker that is not connected
+      description: >-
+        It no longer belongs to its group, and is gone from the state until
+        it connects again. For the speaker's own account and an admin.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomSpeakerId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { description: "`no such speaker`: there is none with that id, or it is not the caller's." }
+        "409": { description: "`that speaker is connected`." }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/admin/multiroom/status:
+    get:
+      tags: [Multiroom]
+      summary: The playback engine and the speaker relay (admin)
+      description: Answers while multiroom is off as well, and does not start the engine.
+      responses:
+        "200":
+          description: How they are.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  running: { type: boolean, description: "The engine starts on the first speaker or the first API call." }
+                  playing: { type: boolean, description: "A group is playing. The automatic update does not restart the server meanwhile." }
+                  starting: { type: boolean }
+                  pid: { type: integer, nullable: true }
+                  startedAt: { type: string, format: date-time, nullable: true }
+                  starts: { type: integer }
+                  unexpectedExits: { type: integer }
+                  recovering: { type: boolean }
+                  restartPending: { type: boolean }
+                  lastExit: { type: object, nullable: true }
+                  mainThread: { type: object, nullable: true, description: "How long this server's own thread has been held up, while multiroom is on." }
+                  relay:
+                    type: object
+                    description: Speakers connected through /sendspin.
+                    properties:
+                      open: { type: integer }
+                      byUser: { type: object, additionalProperties: { type: integer } }
+                      unanswered: { type: integer, description: "How many have yet to answer the last ping." }
+                  waiting: { type: integer, description: "Requests waiting on the state." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "405": { $ref: "#/components/responses/AdminLocked" }
 
   # ── Server Playback (Rust audio proxy) ───────────────────────────────────
 

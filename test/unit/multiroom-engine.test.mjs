@@ -116,7 +116,7 @@ describe('multiroom engine: protocol', BLOCK, () => {
     const ready = e.messages[0];
     assert.deepEqual(Object.keys(ready), ['event', 'pid', 'protocol', 'state', 'serverId', 'relay']);
     assert.deepEqual({ event: ready.event, pid: ready.pid, protocol: ready.protocol, state: ready.state }, { event: 'ready', pid: 4242, protocol: PROTOCOL, state: 'missing' });
-    assert.equal(PROTOCOL, 2, 'the version with groups, queues and playback: a change to what the two sides say to each other changes it');
+    assert.equal(PROTOCOL, 3, 'the version in which a reply says whether it is a refusal: a change to what the two sides say to each other changes it');
     // and where speakers connect: a port and the secret that opens it
     assert.match(ready.serverId, /^[A-Za-z0-9_-]{43}$/);
     assert.deepEqual(Object.keys(ready.relay), ['port', 'secret']);
@@ -199,11 +199,12 @@ describe('multiroom engine: protocol', BLOCK, () => {
     assert.ok(rev > 0);
     assert.deepEqual([state.groups[0].id, state.groups[0].queue.size, state.groups[0].state], [group, 1, 'stopped']);
 
-    assert.deepEqual(await e.ask('play', { group: 'nope' }), { id: 5, ok: false, error: 'no such group' });
-    assert.deepEqual(await e.ask('queue.add', { group, items: [{ file: 'relative.flac', path: 'x' }] }), { id: 6, ok: false, error: 'a queue item\'s file is an absolute path' });
-    assert.deepEqual(await e.ask('play', { group }), { id: 7, ok: false, error: 'ffmpeg is not available on this server yet' });
+    // A refusal says that it is one, and of which kind: the main server turns that into an answer of its own.
+    assert.deepEqual(await e.ask('play', { group: 'nope' }), { id: 5, ok: false, error: 'no such group', refused: true, reason: 'not-found' });
+    assert.deepEqual(await e.ask('queue.add', { group, items: [{ file: 'relative.flac', path: 'x' }] }), { id: 6, ok: false, error: 'a queue item\'s file is an absolute path', refused: true, reason: 'invalid' });
+    assert.deepEqual(await e.ask('play', { group }), { id: 7, ok: false, error: 'ffmpeg is not available on this server yet', refused: true, reason: 'unavailable' });
     assert.deepEqual(e.logs().filter((m) => m.level !== 'debug'), [], 'a refused request is the asker\'s to hear about, not the log\'s');
-    assert.equal(e.logs().filter((m) => /command play failed: no such group/.test(m.msg)).length, 1);
+    assert.equal(e.logs().filter((m) => /command play refused: no such group/.test(m.msg)).length, 1);
 
     // The state event follows a change by a moment.
     const event = await e.next((m) => m.event === 'state');

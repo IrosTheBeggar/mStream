@@ -145,7 +145,9 @@ describe('multiroom queue: adding, removing, moving', () => {
     const many = Array.from({ length: MAX_ITEMS }, (_unused, i) => track(`t${i}`));
     queue.add(many);
     assert.equal(queue.size, MAX_ITEMS);
-    assert.throws(() => queue.add([track('one more')]), /holds at most/);
+    // Not a request that makes no sense, one that cannot be met now: the error says which (groups.js passes it on).
+    assert.throws(() => queue.add([track('one more')]), (err) => err instanceof RangeError && /holds at most/.test(err.message) && err.reason === 'conflict');
+    assert.throws(() => queue.add([]), (err) => err instanceof RangeError && err.reason === undefined, 'the other things a queue refuses carry no kind of their own');
     assert.equal(queue.size, MAX_ITEMS);
     assert.equal(new Set(ids(queue)).size, MAX_ITEMS, 'every id is its own');
     // Nor a batch that would take it over the limit: none of it gets in.

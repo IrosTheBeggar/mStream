@@ -144,7 +144,7 @@ function buildPublicModeUser() {
   return {
     ...sentinel,
     vpaths: allLibs.map(l => l.name),
-    username: 'mstream-user',
+    username: PUBLIC_MODE_USERNAME,
     admin: !adminLocked,
     // Pin to the always-present anonymous sentinel row in the
     // users table. Per-user tables (user_metadata, playlists,
@@ -214,6 +214,12 @@ function buildRealUser(decoded) {
   if (!user) {
     throw new WebError('Authentication Error', 401);
   }
+  return withLibraries(user);
+}
+
+// A users-table row as the routes see an account: its libraries by name, and
+// whether it is an admin.
+function withLibraries(user) {
   const libIds = db.getUserLibraryIds(user);
   const libraries = db.getAllLibraries().filter(l => libIds.includes(l.id));
   return {
@@ -221,6 +227,25 @@ function buildRealUser(decoded) {
     vpaths: libraries.map(l => l.name),
     admin: user.is_admin === 1
   };
+}
+
+// The name requests carry while the server has no accounts.
+export const PUBLIC_MODE_USERNAME = 'mstream-user';
+
+// The account a name stands for, exactly as the wall above builds it for
+// that account's own token. For work the server does on an account's behalf
+// when there is no request of that account's to read it from: multiroom
+// counts a play for whoever queued the track, who may have logged off long
+// before the track ends (src/state/multiroom-plays.js). Null when there is
+// no such account. While the server has no accounts, the one name requests
+// carry then stands for everybody, as it does at the wall.
+export function accountNamed(username) {
+  if (typeof username !== 'string' || username === '') { return null; }
+  if (db.getAllUsers().length === 0) {
+    return username === PUBLIC_MODE_USERNAME ? buildPublicModeUser() : null;
+  }
+  const user = db.getUserByUsername(username);
+  return user ? withLibraries(user) : null;
 }
 
 // NOTE (history, do not repeat): #932 briefly exported an optional-auth

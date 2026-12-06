@@ -64,6 +64,7 @@ import * as serverPlaybackApi from './api/server-playback.js';
 import * as serverAudio from './state/server-audio.js';
 import * as multiroom from './state/multiroom.js';
 import * as multiroomApi from './api/multiroom.js';
+import * as multiroomControlApi from './api/multiroom-control.js';
 import * as albumArtApi from './api/album-art.js';
 import * as waveformApi from './api/waveform.js';
 import * as scanApi from './api/scan.js';
@@ -684,6 +685,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // relay. It checks the login itself, on the upgrade; while multiroom is off
   // it answers 404.
   multiroomApi.setup(server);
+  // And what everything but a speaker uses: /api/v1/multiroom/*, behind the
+  // auth wall above (and, for its one admin route, the admin gate).
+  multiroomControlApi.setup(mstream);
   sharedApi.setupAfterSecurity(mstream);
   federationApi.setup(mstream);
   federationDiscoveryApi.setup(mstream);
@@ -1143,6 +1147,11 @@ export function reboot() {
     // restart.
     mdns.stop();
     serverAudio.stop().catch(() => {});
+    // Whoever is waiting on the multiroom state is answered first: a request
+    // that woke up to an engine that has gone would start it again, in the
+    // middle of this. (What counts plays is not stopped with it: the engine
+    // ends every open play as it goes down, just below, and those count.)
+    multiroomControlApi.stop();
     // The multiroom engine goes down with the app it served; the next request
     // after the reboot starts a fresh one, which reloads its saved state.
     multiroom.stop().catch(() => {});

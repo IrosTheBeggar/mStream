@@ -28,7 +28,9 @@ import { startLoopLagMonitor } from '../util/loop-lag.js';
 
 // Version of the main ↔ engine protocol, reported in the ready event.
 // 2: groups, queues and playback; state.get answers with the live state.
-export const PROTOCOL = 2;
+// 3: a reply says whether a request was refused, and why (ipc.js);
+//    track-finished says how the play ended (`outcome`).
+export const PROTOCOL = 3;
 // A stall this long in the engine's own thread is worth a log line: it is the
 // thread that stamps and paces audio.
 export const ENGINE_LAG_WARN_MS = 200;
@@ -134,11 +136,15 @@ export async function runEngine({ payload, input, output, exit, pid = process.pi
   const respond = createResponder({
     send,
     // A request that is refused (no such group, an empty queue) is the main
-    // server's to report to whoever asked. A mistake of ours is worth a line
-    // here, with where it happened.
+    // server's to report to whoever asked: the reply says that it was one
+    // (ipc.js). Anything else is a mistake of ours, and worth a line here
+    // with where it happened: the main server tells nobody what it was.
     onError: (cmd, err) => {
-      const ours = err instanceof TypeError || err instanceof ReferenceError;
-      log(ours ? 'error' : 'debug', `command ${cmd} failed: ${ours ? err.stack : err?.message || err}`);
+      if (err?.refused === true) {
+        log('debug', `command ${cmd} refused: ${err.message}`);
+      } else {
+        log('error', `command ${cmd} failed: ${err?.stack || err}`);
+      }
     },
     handlers: Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [name, (params) => {
       if (typeof params.ffmpegPath === 'string' && params.ffmpegPath !== '') { ffmpeg = params.ffmpegPath; }
