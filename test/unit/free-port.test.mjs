@@ -8,16 +8,23 @@
  * reported as not ready (ports 4045, 5061 and 6666, on a Windows machine
  * that hands out 1024 to 15000).
  *
+ * The list, and the listener that hands a listed port back, are the server's
+ * own (src/util/fetch-ports.js: its bridge to a federation peer is called
+ * with fetch too). The helper passes both on and adds findFreePort, so what
+ * is held here about them is held about the server's.
+ *
  * Held here:
- *  - every port on the helper's list is one the Node running the tests
- *    refuses, and the ports either side of each are not. A port that Node
- *    came to refuse somewhere else would not show here: asking about every
- *    port takes 24 seconds. (Node 24.13, asked once, refuses these 82 and no
- *    other.)
+ *  - every port on the list is one the Node running the tests refuses, and
+ *    the ports either side of each are not. A port that Node came to refuse
+ *    somewhere else would not show here: asking about every port takes 24
+ *    seconds. (Node 24.13, asked once, refuses these 82 and no other.)
  *  - handed a listed port, the helper asks the OS again, for a port to give
  *    away (findFreePort) and for a listener of the test's own
  *    (listenOnFreePort);
  *  - it gives up, and says so, on an OS that hands out nothing else;
+ *  - the listener does the same on Bun, which the compiled server runs on.
+ *    Bun's fetch has no such list; closing a listener and asking it to
+ *    listen again is the part that could differ there;
  *  - the suites that boot a server of their own, which once each had a
  *    port finder of their own, take the port from the helper. That one is
  *    read from their sources, the way harness-ffmpeg-offline.test.mjs reads
@@ -25,20 +32,25 @@
  *    machine whose OS hands a listed port out, and then one run in several.
  *
  * No request leaves fetch in the first part: a dispatcher that throws stands
- * where the network would be. In the second the OS is played: a listener
- * asks the real one for a port, and is then made to report a listed one.
- * Binding the listed ports themselves would depend on the machine: most are
- * below 1024, and any of them may be taken.
+ * where the network would be. In the second the OS is played
+ * (helpers/fake-os-ports.mjs): a listener asks the real one for a port, and
+ * is then made to report a listed one. Binding the listed ports themselves
+ * would depend on the machine: most are below 1024, and any of them may be
+ * taken. The Bun part runs fixtures/fetch-ports-listener.mjs under it, and
+ * skips where no bun is installed, except in CI (helpers/bun.mjs).
  */
 
 import { describe, test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FETCH_REFUSES, fetchRefuses, findFreePort, listenOnFreePort } from '../helpers/free-port.mjs';
+import { whileTheOsHandsOut } from '../helpers/fake-os-ports.mjs';
+import { BUN_BIN, noBun } from '../helpers/bun.mjs';
 
 const TEST_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,7 +91,7 @@ describe('free-port: the list is this Node\'s', () => {
       const says = await fetchSays(port);
       if (says === 'bad port') { refused.push(port); } else if (says !== STOPPED) { lost.push(`${port}: ${says}`); }
     }
-    assert.deepEqual(refused, [], 'this Node\'s fetch refuses these, and the list in helpers/free-port.mjs does not have them');
+    assert.deepEqual(refused, [], 'this Node\'s fetch refuses these, and the list in src/util/fetch-ports.js does not have them');
     assert.deepEqual(lost, [],
       'these requests were not handed to the stand-in dispatcher, so this cannot tell what fetch made of them');
   });
@@ -92,36 +104,6 @@ describe('free-port: the list is this Node\'s', () => {
     assert.equal(fetchRefuses(6001), false);
   });
 });
-
-// The OS, handing out `ports` first, for as long as `fn` runs. A listener
-// that asks for any port gets a real one from the real listen(), and reports
-// the next of `ports` in its place until it is closed. Resolves with what
-// `fn` did, with each listener that was handed one of `ports`, and with the
-// ports the OS really gave out, in order.
-async function whileTheOsHandsOut(ports, fn) {
-  const queue = [...ports];
-  const handed = [];
-  const real = [];
-  const realListen = net.Server.prototype.listen;
-  const realAddress = net.Server.prototype.address;
-  net.Server.prototype.listen = function listen(...args) {
-    if (args[0] === 0) {
-      this.once('listening', () => real.push(realAddress.call(this).port));
-      if (queue.length > 0) {
-        const entry = { said: queue.shift(), closed: false };
-        handed.push(entry);
-        this.address = () => ({ ...realAddress.call(this), port: entry.said });
-        this.once('close', () => { delete this.address; entry.closed = true; });
-      }
-    }
-    return realListen.apply(this, args);
-  };
-  try {
-    return { result: await fn(), handed, real };
-  } finally {
-    net.Server.prototype.listen = realListen;
-  }
-}
 
 const shut = (server) => new Promise((resolve) => server.close(() => resolve()));
 
@@ -214,6 +196,34 @@ describe('free-port: a port fetch refuses is handed back', () => {
     }
     assert.equal(stray.listenerCount('error') + stray.listenerCount('listening'), 0);
     assert.equal(stray.listening, false);
+  });
+});
+
+// The compiled server runs on Bun, and the listener's way of handing a port
+// back (close, then listen again on the same server) is the runtime's. The
+// fixture does it there on a net.Server that answers HTTP, as the federation
+// client's bridge is one, and calls it with that runtime's fetch. Node runs
+// the same fixture, so the two are held to one answer.
+const LISTENER_FIXTURE = path.join(TEST_ROOT, 'fixtures', 'fetch-ports-listener.mjs');
+
+function runListenerFixture(execPath) {
+  const r = spawnSync(execPath, [LISTENER_FIXTURE], { encoding: 'utf8', timeout: 60_000, windowsHide: true });
+  assert.equal(r.status, 0, `the fixture exited ${r.status} (${r.error?.message ?? r.signal ?? ''}):\n${r.stderr}`);
+  return JSON.parse(r.stdout.trim().split('\n').pop());
+}
+
+const LISTENER_DOES = {
+  moved: { said: [6665, 6666, 6667], closedOnEach: true, refusedPort: false, listening: true, portIsTheServers: true, fetched: 'here' },
+  gaveUp: { message: 'the OS handed out 16 ports in a row that fetch refuses (the last was N)', asked: 16, leftListening: false },
+};
+
+describe('free-port: the listener in a process of its own', () => {
+  test('node: handed listed ports it moves, and fetch reaches it; handed nothing else it gives up', () => {
+    assert.deepEqual(runListenerFixture(process.execPath), { runtime: 'node', ...LISTENER_DOES });
+  });
+
+  test('bun: the same', { skip: noBun }, () => {
+    assert.deepEqual(runListenerFixture(BUN_BIN), { runtime: 'bun', ...LISTENER_DOES });
   });
 });
 

@@ -17,54 +17,19 @@
  * fetch, and a stand-in for a service that the server under test calls with
  * fetch.
  *
+ * The list of those ports and the listener that hands one back are the
+ * server's (src/util/fetch-ports.js), which has such a listener of its own:
+ * the loopback bridge to a federation peer. There is one list, and
+ * test/unit/free-port.test.mjs holds it against Node's fetch.
+ *
  * Kept apart from server.mjs for the reason server-env.mjs is: importing
  * server.mjs registers a root-level after().
  */
 
 import net from 'node:net';
+import { listenOnFetchablePort } from '../../src/util/fetch-ports.js';
 
-// The ports Node's fetch refuses: the Fetch standard's list
-// (https://fetch.spec.whatwg.org/#port-blocking) as Node 24 has it, which is
-// without the standard's port 0. test/unit/free-port.test.mjs holds each of
-// them, and the ports either side, against the fetch of the Node that runs
-// the tests.
-export const FETCH_REFUSES = Object.freeze([
-  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
-  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
-  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532,
-  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723,
-  2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
-  6679, 6697, 10080,
-]);
-
-const REFUSED = new Set(FETCH_REFUSES);
-
-/** Whether fetch refuses to use `port`. */
-export const fetchRefuses = (port) => REFUSED.has(Number(port));
-
-// How many refused ports in a row are put down to the OS. An OS that counts
-// upwards hands out the list's longest run, 6665 to 6669, one after the other.
-const ASK_AGAIN_LIMIT = 16;
-
-const closed = (server) => new Promise((resolve) => server.close(() => resolve()));
-
-// Settles once `server` listens on a port of the OS's choosing, or cannot.
-function listening(server, host) {
-  return new Promise((resolve, reject) => {
-    const onListening = () => { server.off('error', onError); resolve(); };
-    const onError = (err) => { server.off('listening', onListening); reject(err); };
-    server.once('listening', onListening);
-    server.once('error', onError);
-    try {
-      server.listen(0, host);
-    } catch (err) {
-      // A server that is listening already: thrown, not emitted.
-      server.off('listening', onListening);
-      server.off('error', onError);
-      reject(err);
-    }
-  });
-}
+export { FETCH_REFUSES, fetchRefuses } from '../../src/util/fetch-ports.js';
 
 /**
  * Start `server` (net, http or https) on a free port of `host` that fetch
@@ -74,17 +39,9 @@ function listening(server, host) {
  * OS hands it a port fetch refuses is it closed and asked again, so a
  * 'listening' or 'close' listener already on it hears of that port as well.
  */
-export async function listenOnFreePort(server, host = '127.0.0.1') {
-  for (let asked = 1; ; asked++) {
-    await listening(server, host);
-    const { port } = server.address();
-    if (!fetchRefuses(port)) { return port; }
-    await closed(server);
-    if (asked >= ASK_AGAIN_LIMIT) {
-      throw new Error(`the OS handed out ${asked} ports in a row that fetch refuses (the last was ${port})`);
-    }
-  }
-}
+export const listenOnFreePort = listenOnFetchablePort;
+
+const closed = (server) => new Promise((resolve) => server.close(() => resolve()));
 
 /**
  * A free loopback port that fetch will talk to, for a server about to be
