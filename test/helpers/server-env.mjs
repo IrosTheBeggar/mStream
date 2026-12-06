@@ -68,9 +68,11 @@ const NO_YTDLP = fileURLToPath(new URL('./no-yt-dlp-for-test-servers', import.me
 // warn-level line, and is over. The suites about updates bring a feed of
 // their own through this key (test/integration/update-check.test.mjs).
 //   What this does not change: the check still runs, and before it asks
-// anyone it reads the boot-failure holds in the user's data folder and drops
-// the ones the running version disproves. A test that has a server check on
-// purpose gives it a data folder of its own
+// anyone it reads the boot-failure holds in the user's data folder, and
+// makes that folder if it is not there. A server that is a managed install
+// (a test makes one with MSTREAM_UPDATE_ROOT) also drops the holds its
+// version disproves; any other leaves them as they are. A test that has a
+// server check on purpose gives it a data folder of its own
 // (test/integration/harness-update-check-offline.test.mjs).
 //
 // Spread it after NODE_ENV and before a suite's own keys, so a suite that

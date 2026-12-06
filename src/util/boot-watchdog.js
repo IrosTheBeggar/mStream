@@ -15,8 +15,9 @@
 // actually happen — and:
 //
 //   1. counts boot attempts per version in the data home
-//      (boot-attempts.json; cleared by server.js the moment a listen
-//      succeeds, so only boots that never got that far accumulate);
+//      (boot-attempts.json; cleared by server.js the moment a listen of
+//      the managed install succeeds, so only its boots that never got that
+//      far accumulate);
 //   2. on the third unacknowledged attempt of a managed install whose
 //      `current` is committed to THIS version, appends the version to
 //      update-hold.json (so the checker never re-stages it), re-points

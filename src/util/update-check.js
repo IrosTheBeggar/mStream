@@ -538,8 +538,10 @@ function detectInstall() {
 
 // ownsBootRecords for this process. Asked by pruneHolds, and by server.js
 // before a listen acknowledges the boot (markBootOk in boot-watchdog.js).
-// Never throws: server.js asks from its listen callback. The two detectors'
-// answers are parameters for the unit tests only.
+// A layout the guard cannot read is an answer, not a throw: server.js asks
+// from its listen callback, where the updater's answer is the one setup()
+// already cached. The two detectors' answers are parameters for the unit
+// tests only.
 export function isBootRecordOwner({ method = detectInstall().method, guard = findManagedContext } = {}) {
   let guardManaged = false;
   try {

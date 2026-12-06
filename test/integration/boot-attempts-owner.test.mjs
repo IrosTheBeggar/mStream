@@ -42,6 +42,9 @@ const envFor = (home) => ({
   XDG_DATA_HOME: path.join(home, '.local', 'share'),
   LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
   MSTREAM_RELEASE_BASE: 'http://127.0.0.1:9',
+  // Empty reads as unset. A managed root in the shell that runs the suite
+  // would make the source run below a managed install.
+  MSTREAM_UPDATE_ROOT: '',
 });
 
 // The bundle key an installer would use on this host (parseBundleName).

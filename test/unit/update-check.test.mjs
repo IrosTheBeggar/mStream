@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import winston from 'winston';
 import {
   compareVersions,
@@ -359,6 +362,26 @@ test('isBootRecordOwner asks both detectors, and a layout it cannot read is not 
     assert.equal(isBootRecordOwner({ method: 'managed', guard: unreadable }), true);
   } finally {
     winston.remove(quiet);
+  }
+});
+
+// With nothing injected the guard's leg is the boot guard's own detector,
+// which reads this process's environment: a managed root there, with
+// `current` on a bundle, is a yes even for a method the updater calls docker.
+test('isBootRecordOwner with no guard injected asks the boot guard\'s findManagedContext', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-owner-')));
+  const bundle = path.join(root, 'mStream-6.22.0-linux-x64');
+  fs.mkdirSync(bundle);
+  fs.symlinkSync(bundle, path.join(root, 'current'), process.platform === 'win32' ? 'junction' : 'dir');
+  const inherited = process.env.MSTREAM_UPDATE_ROOT;
+  try {
+    delete process.env.MSTREAM_UPDATE_ROOT;
+    assert.equal(isBootRecordOwner({ method: 'docker' }), false, 'a source run with no managed root');
+    process.env.MSTREAM_UPDATE_ROOT = root;
+    assert.equal(isBootRecordOwner({ method: 'docker' }), true, 'the guard finds the layout');
+  } finally {
+    if (inherited === undefined) { delete process.env.MSTREAM_UPDATE_ROOT; } else { process.env.MSTREAM_UPDATE_ROOT = inherited; }
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

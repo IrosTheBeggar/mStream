@@ -30,10 +30,12 @@ describe('test harness: a test server\'s update check does not reach the release
   let home;
 
   before(async () => {
-    // A check also reads the boot-failure holds in the user's data folder
-    // and drops the ones this version disproves (pruneHolds). This server is
-    // asked to check on every run of the suite, so it is given a data folder
-    // of its own: the developer's holds are not this test's to prune.
+    // A check also reads the boot-failure holds in the user's data folder,
+    // and makes that folder if it is not there. (Only a managed install
+    // drops the holds its version disproves, and this server is not one:
+    // pruneHolds.) It is asked to check on every run of the suite, so it is
+    // given a data folder of its own: the developer's is not this test's to
+    // touch.
     // (userDataHome() in src/util/esm-helpers.js: LOCALAPPDATA on Windows,
     // XDG_DATA_HOME on Linux, the home directory on macOS.)
     home = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-update-offline-'));

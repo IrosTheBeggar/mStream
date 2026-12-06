@@ -18,7 +18,9 @@
  * Each server here gets a data folder of its own, and a release feed that
  * answers nothing: the prune runs before the check asks the feed. The check
  * is the one the schedule runs, asked for through the admin route so that
- * nothing has to wait 30 s.
+ * nothing has to wait 30 s. The managed server's own schedule is off: its
+ * boot check prunes as well, and on a slow machine that one could land in
+ * the middle of a test.
  */
 
 import { describe, before, after, test } from 'node:test';
@@ -41,6 +43,9 @@ const envFor = (home) => ({
   XDG_DATA_HOME: path.join(home, '.local', 'share'),
   LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
   MSTREAM_RELEASE_BASE: 'http://127.0.0.1:9',
+  // Empty reads as unset. A managed root in the shell that runs the suite
+  // would make the source run below a managed install.
+  MSTREAM_UPDATE_ROOT: '',
 });
 
 // Older than any checkout, and newer than any: the first is a hold a boot of
@@ -104,10 +109,16 @@ describe('update holds: the managed install drops the ones its own boot disprove
     // MSTREAM_UPDATE_ROOT is the product's own switch for "this is a managed
     // install" on a source run (detectInstallMethod); the root need not exist
     // for a check that stages nothing.
+    //   updates.check: false takes this server's own schedule away. Its boot
+    // check, 30 s after setup, prunes too: on a machine slow enough it would
+    // run before the first read below, or be the check the second test's
+    // request joins, having read the file before that test planted its hold.
+    // A check asked for by hand runs whatever the setting.
     server = await startServer({
       dlnaMode: 'disabled',
       waitForScan: false,
       env: { ...envFor(home), MSTREAM_UPDATE_ROOT: path.join(home, 'app') },
+      extraConfig: { updates: { check: false } },
     });
   });
 
