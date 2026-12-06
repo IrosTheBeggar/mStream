@@ -14,7 +14,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
 import { ensureFixtures } from './fixtures.mjs';
-import { FFMPEG_OFFLINE_ENV } from './server-env.mjs';
+import { NO_DOWNLOADS_ENV } from './server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -466,21 +466,14 @@ export async function startServer(opts = {}) {
     {
       cwd: REPO_ROOT,
       stdio: captureLogs ? 'inherit' : [stdin, 'pipe', 'pipe'],
-      // MSTREAM_SIDECAR_BASE → dead local port: same guard family as the
-      // seedListUrl one above. When no sidecar binary is on disk, a suite
-      // that enables discoveryP2p would otherwise have the server fetch the
-      // manifest-pinned binary from the REAL sidecar release mid-test; the
-      // dead base makes that path fail instantly and locally instead (the
-      // stack degrades exactly like the missing-binary case). Suites that
-      // exercise the fetch itself bring their own loopback store and
-      // override this via `env`.
-      //
-      // FFMPEG_OFFLINE_ENV → the same dead port for the ffmpeg installer's
-      // mirror, so no test server fetches ffmpeg or swaps the pair the suite
-      // shares (server-env.mjs has the why; the suites that spawn their own
-      // server spread it too). A suite that exercises a download brings its
-      // own loopback mirror through `env`.
-      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', MSTREAM_SIDECAR_BASE: 'http://127.0.0.1:9', MSTREAM_PLAYER_BASE: 'http://127.0.0.1:9', ...FFMPEG_OFFLINE_ENV, ...env },
+      // NO_DOWNLOADS_ENV → every installer's download base on a dead local
+      // port, the same guard family as the seedListUrl one above: no test
+      // server fetches ffmpeg, yt-dlp, the sidecar or the player, or swaps a
+      // binary the suite shares (server-env.mjs has the why of each; the
+      // suites that spawn their own server spread it too). A suite that
+      // exercises a fetch brings its own loopback store and overrides the
+      // base through `env`.
+      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', ...NO_DOWNLOADS_ENV, ...env },
     },
   );
   live.add(proc);

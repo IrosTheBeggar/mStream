@@ -18,7 +18,7 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -60,7 +60,7 @@ async function boot(tmpDir, musicDir) {
   }
   await fs.writeFile(configPath, JSON.stringify(config));
   const proc = spawn(process.execPath, ['cli-boot-wrapper.js', '-j', configPath],
-    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV } });
+    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV } });
   proc.stdout.on('data', () => {}); proc.stderr.on('data', () => {});
   const baseUrl = `http://127.0.0.1:${port}`;
   try { await waitForReady(baseUrl); } catch (err) { try { proc.kill('SIGKILL'); } catch { /* gone */ } throw err; }
