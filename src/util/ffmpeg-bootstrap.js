@@ -50,6 +50,7 @@ import winston from 'winston';
 import * as config from '../state/config.js';
 import { appRoot, dataRoot } from './esm-helpers.js';
 import { writeJsonAtomic } from './atomic-json.js';
+import { spawnFailureSaysNothing, endedFromOutside } from './probe-verdict.js';
 
 const binaryExt = process.platform === 'win32' ? '.exe' : '';
 // dataRoot, not appRoot: ffmpeg is never shipped in the bundle, so this is a
@@ -679,77 +680,21 @@ const VERSION_PROBE_TIMEOUT_MS = Math.max(100, Number(process.env.MSTREAM_TEST_F
 const VERSION_PROBE_RETRY_TIMEOUT_MS = VERSION_PROBE_TIMEOUT_MS * 6;
 
 // Running out of time is not the only way a probe ends without having said
-// anything about the binary. Any ending without a version used to read as
-// "unusable", which unlinks an install mStream made, and two of them have
-// nothing to do with the binary:
-//   - The machine has no memory left for the probe. On Windows that is a
-//     synchronous "spawn UNKNOWN" (EUNKNOWN under Bun), or a process that
-//     starts and is gone at once with 0xC000012D (STATUS_COMMITMENT_LIMIT),
-//     0xC0000017 or 0xC0000409 and no output. Elsewhere it is EAGAIN or
-//     ENOMEM, or the OOM killer.
-//   - The probe is killed. A stop that takes the whole process tree works
-//     from the leaves up (`taskkill /T /F`, tree-kill), and on a loaded
-//     machine a parent can outlive its child for long enough to see it die:
-//     a signal on POSIX, on Windows exit code 1 and no output.
-// Those endings are `noVerdict`, like a timeout: callers leave the binary
-// where it is. And no probe without a version is believed the first time
-// (probeVersion). Every other ending still counts against the binary: an
-// answer that is no usable version, a file the system will not run as a
-// program, a crash, an exit without a word.
-
-// spawn() errors that are the machine's, not the file's: no memory, no
-// process or file slot left, or the file held busy by another process.
-const NO_ROOM_SPAWN_ERRORS = new Set(['EAGAIN', 'ENOMEM', 'EMFILE', 'ENFILE', 'EBUSY', 'ETXTBSY']);
-// The spawn error libuv has no name for (Bun spells it EUNKNOWN). Windows
-// reports "no memory to start this" through it, and also a file that does
-// not begin like a program, such as one a crash left zero-filled: the two
-// are told apart by looking at the file (hasImageHeader).
-const UNNAMED_SPAWN_ERRORS = new Set(['UNKNOWN', 'EUNKNOWN']);
-// Signals somebody sends, as opposed to the ones a broken build raises
-// against itself (SIGSEGV, SIGBUS, SIGILL, ...). SIGKILL is the OOM killer's,
-// but not on macOS, where it is also how the kernel ends a binary whose code
-// signature no longer matches, which is a damaged file.
-const SENT_SIGNALS = new Set(['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', ...(process.platform === 'darwin' ? [] : ['SIGKILL'])]);
-// Windows has no signals. A probe that was killed, one the system starved as
-// it started and one that crashed all leave an exit code and nothing else,
-// and the starved one's code varies (three were seen), so the list is of the
-// crashes: an access violation (what a full-size binary with a zeroed tail
-// dies of) and an illegal instruction.
-const WINDOWS_CRASH_EXITS = new Set([0xC0000005, 0xC000001D]);
-
-// Whether `file` begins like a Windows program: "MZ", and "PE\0\0" where its
-// header says. Tells the two meanings of an unnamed spawn error apart. A file
-// that cannot be read at all is given the benefit of the doubt.
-function hasImageHeader(file) {
-  try {
-    const fd = fs.openSync(file, 'r');
-    try {
-      const head = Buffer.alloc(4096);
-      const read = fs.readSync(fd, head, 0, head.length, 0);
-      if (read < 64 || head.toString('latin1', 0, 2) !== 'MZ') { return false; }
-      const at = head.readUInt32LE(0x3c);
-      return at + 4 > read || head.toString('latin1', at, at + 4) === 'PE\0\0';
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (err) {
-    winston.warn(`[ffmpeg-bootstrap] could not read ${file} to check it: ${err.message}`);
-    return true;
-  }
-}
+// anything about the binary. A machine with no memory left for the probe and
+// a probe that is killed under the server leave no version either, and
+// neither is the binary's doing (probe-verdict.js has what they look like,
+// and tells them from a crash and from a file that is no program). Any
+// ending without a version used to read as "unusable", which unlinks an
+// install mStream made. Those two are `noVerdict`, like a timeout: callers
+// leave the binary where it is. And no probe without a version is believed
+// the first time (probeVersion). Every other ending still counts against
+// the binary: an answer that is no usable version, a file the system will
+// not run as a program, a crash, an exit without a word.
 
 // A probe that could not be started. `error` is the spawn error's code.
 function notStarted(err, binPath) {
   const code = String(err?.code || err?.message || 'unknown error');
-  const noVerdict = NO_ROOM_SPAWN_ERRORS.has(code)
-    || (process.platform === 'win32' && UNNAMED_SPAWN_ERRORS.has(code) && (!path.isAbsolute(binPath) || hasImageHeader(binPath)));
-  return { major: 0, versionLine: '', error: code, ...(noVerdict ? { noVerdict: true } : {}) };
-}
-
-// Whether a probe that started, and printed nothing, was ended from outside.
-function endedFromOutside(code, signal) {
-  if (signal) { return SENT_SIGNALS.has(signal); }
-  return process.platform === 'win32' && !WINDOWS_CRASH_EXITS.has(code >>> 0);
+  return { major: 0, versionLine: '', error: code, ...(spawnFailureSaysNothing(code, binPath) ? { noVerdict: true } : {}) };
 }
 
 // Resolves { major, versionLine } for a binary that printed a version line
@@ -994,7 +939,7 @@ async function installInto(dir) {
  * Binaries are deleted or downloaded over only when they are definitely
  * broken AND mStream installed them (isManagedDir). A probe that times out,
  * is killed, or finds the machine with no room to start it proves nothing
- * (see VERSION_PROBE_TIMEOUT_MS and SENT_SIGNALS), and an operator's binaries
+ * (see VERSION_PROBE_TIMEOUT_MS and probe-verdict.js), and an operator's binaries
  * in a custom ffmpegDirectory are never touched. In both cases the chain
  * skips the download and falls through to the system PATH.
  *
@@ -1053,7 +998,7 @@ export async function ensureFfmpeg() {
         return resolved(bundledFfmpeg, bundledFfprobe, 'bundled', ff.versionLine);
       }
       if (ff.noVerdict || fp?.noVerdict) {
-        // Slow, killed or starved is not broken (see SENT_SIGNALS). Keep
+        // Slow, killed or starved is not broken (see probe-verdict.js). Keep
         // them, and don't download over them; transcode's retry probes them
         // again.
         const [name, probe] = ff.noVerdict ? ['ffmpeg', ff] : ['ffprobe', fp];

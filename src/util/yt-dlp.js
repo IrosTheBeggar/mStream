@@ -16,6 +16,7 @@ import fs from 'node:fs/promises';
 import commandExists from 'command-exists';
 import winston from 'winston';
 import { parseFile } from 'music-metadata';
+import { spawnFailureSaysNothing, builtForAnotherMachine, endedFromOutside, exitCodeText } from './probe-verdict.js';
 
 // yt-dlp's --audio-format names differ from our codec names for two.
 export const AUDIO_FORMAT_MAP = Object.freeze({ ogg: 'vorbis', m4b: 'm4a' });
@@ -87,8 +88,8 @@ function killTree(proc) {
 const OUTPUT_KEEP_MAX = 4 * 1024 * 1024;
 const OUTPUT_KEEP_TAIL = 2 * 1024 * 1024;
 
-// Spawn yt-dlp. Resolves { code, stdout, stderr }; line callbacks fire as
-// output arrives; an AbortSignal kills the process tree.
+// Spawn yt-dlp. Resolves { code, signal, stdout, stderr }; line callbacks
+// fire as output arrives; an AbortSignal kills the process tree.
 export function spawnYtDlp(bin, args, { signal, onStdoutLine, onStderrLine } = {}) {
   const proc = spawn(bin.cmd, [...bin.prefix, ...args], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -118,21 +119,24 @@ export function spawnYtDlp(bin, args, { signal, onStdoutLine, onStderrLine } = {
       const next = buf + chunk;
       return next.length > OUTPUT_KEEP_MAX ? next.slice(-OUTPUT_KEEP_TAIL) : next;
     };
-    proc.stdout.on('data', (d) => {
+    // Listened for before the streams are touched: with the process or file
+    // table full (EMFILE, ENFILE) Node hands back a child that has no stdio
+    // at all, and an 'error' event nobody hears takes the server down.
+    proc.on('error', reject);
+    proc.stdout?.on('data', (d) => {
       const s = d.toString();
       stdout = keep(stdout, s);
       if (onStdoutLine) { outBuf = lines(outBuf, s, onStdoutLine); }
     });
-    proc.stderr.on('data', (d) => {
+    proc.stderr?.on('data', (d) => {
       const s = d.toString();
       stderr = keep(stderr, s);
       if (onStderrLine) { errBuf = lines(errBuf, s, onStderrLine); }
     });
-    proc.on('error', reject);
-    proc.on('close', (code) => {
+    proc.on('close', (code, signal) => {
       if (onStdoutLine && outBuf.trim()) { onStdoutLine(outBuf.replace(/\r$/, '')); }
       if (onStderrLine && errBuf.trim()) { onStderrLine(errBuf.replace(/\r$/, '')); }
-      resolve({ code, stdout, stderr });
+      resolve({ code, signal, stdout, stderr });
     });
   });
   if (signal) {
@@ -143,23 +147,43 @@ export function spawnYtDlp(bin, args, { signal, onStdoutLine, onStderrLine } = {
   return { proc, done };
 }
 
+// An error for a version check that ended without an answer: nothing was
+// learned about the binary (probe-verdict.js), so it is worth asking again.
+function noAnswer(message, cause) {
+  return Object.assign(new Error(message, cause ? { cause } : undefined), { noAnswer: true });
+}
+
 // What `--version` prints (yt-dlp's are dates: "2026.02.04"). Running it is
 // the only honest availability check: a path can exist and still not be
 // something the OS will execute (a script without its interpreter, a file
-// without the execute bit). Rejects with a message an admin can act on.
+// without the execute bit). Rejects with a message an admin can act on. The
+// error carries `noAnswer: true` when the check ended without one — out of
+// time, no memory to start it, ended from outside before it said a word —
+// which says the host was busy, not that this yt-dlp is broken.
 export async function version(bin, { timeoutMs = 8000 } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     const { done } = spawnYtDlp(bin, ['--version'], { signal: ac.signal });
-    const { code, stdout, stderr } = await done;
-    if (ac.signal.aborted) { throw new Error(`did not answer within ${Math.round(timeoutMs / 1000)} s`); }
+    const { code, signal, stdout, stderr } = await done;
+    if (ac.signal.aborted) { throw noAnswer(`did not answer within ${Math.round(timeoutMs / 1000)} s`); }
     const line = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
-    if (code !== 0 || !line) { throw new Error(lastMeaningfulLine(stderr) || `exited with code ${code}`); }
+    if (code !== 0 || !line) {
+      if (!line && !String(stderr || '').trim() && endedFromOutside(code, signal)) {
+        throw noAnswer(signal ? `was ended by ${signal} before it answered` : `was gone before it answered (exit code ${exitCodeText(code)})`);
+      }
+      throw new Error(lastMeaningfulLine(stderr) || (signal ? `was ended by ${signal}` : `exited with code ${exitCodeText(code)}`));
+    }
     return line.slice(0, 64);
   } catch (err) {
     const code = err && err.code;
     if (code === 'ENOENT') { throw new Error('not found', { cause: err }); }
+    // No memory or no process slot for it. On Windows that is the same bare
+    // UNKNOWN a file that is no program gets, or one built for another
+    // machine: told apart by the file.
+    if (typeof code === 'string' && spawnFailureSaysNothing(code, bin.cmd) && !builtForAnotherMachine(bin.cmd)) {
+      throw noAnswer(`could not be started just now (${code})`, err);
+    }
     // UNKNOWN is what Windows answers for a file that is named like a
     // program and is not one.
     if (code === 'EACCES' || code === 'EFTYPE' || code === 'EPERM' || code === 'ENOEXEC' || code === 'UNKNOWN') {
