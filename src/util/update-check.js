@@ -241,6 +241,11 @@ export function autoAppliesUnasked(method) {
 // release again. The same reasoning keeps writeStatus() to the
 // launcher-supervised instance.
 //
+// The headless guard's attempt count (boot-attempts.json, boot-watchdog.js)
+// is the same case: only the guard writes it, for a managed layout, and a
+// listen acknowledges a boot only of that install. Any server that listened
+// used to clear it, which threw away the crashed boots counted so far.
+//
 // Managed as EITHER detector sees it, so that no managed install loses
 // anything it did before. The updater's (detectInstallMethod) knows the
 // macOS ~/Applications copy, which the guard's geometry walk does not; the
@@ -531,8 +536,9 @@ function detectInstall() {
   return _install;
 }
 
-// ownsBootRecords for this process. Asked by pruneHolds.
-function isBootRecordOwner() {
+// ownsBootRecords for this process. Asked by pruneHolds, and by server.js
+// before a listen acknowledges the boot (markBootOk in boot-watchdog.js).
+export function isBootRecordOwner() {
   let guardManaged = false;
   try {
     guardManaged = findManagedContext() !== null;

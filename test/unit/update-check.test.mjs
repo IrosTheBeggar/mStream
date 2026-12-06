@@ -304,12 +304,13 @@ test('auto mode applies managed and inno on its own, never a pkg', () => {
 
 // ── ownsBootRecords ─────────────────────────────────────────────────────────
 // Whose boot counts for the boot-failure records in the data home: the holds
-// (update-hold.json). Everything that writes them acts on a managed layout
-// only, and the file sits in a data home every instance of the user shares:
-// a source run or a portable copy that boots a newer version says nothing
-// about the bundle that failed. inno and pkg installs download updates too,
-// but nothing ever writes a hold for them. (End to end:
-// test/integration/update-hold-prune.test.mjs.)
+// (update-hold.json) and the headless guard's attempt count
+// (boot-attempts.json). Everything that writes them acts on a managed layout
+// only, and the files sit in a data home every instance of the user shares:
+// a source run or a portable copy that boots a newer version, or listens,
+// says nothing about the bundle that failed. inno and pkg installs download
+// updates too, but nothing ever writes either file for them. (End to end:
+// test/integration/update-hold-prune.test.mjs and boot-attempts-owner.test.mjs.)
 
 const OTHER_METHODS = ['inno', 'pkg', 'deb-rpm', 'docker', 'npm-source', 'portable', null];
 

@@ -94,9 +94,16 @@ export function clearAttempts(dataHome = userDataHome()) {
   try { fs.unlinkSync(attemptsFilePath(dataHome)); } catch { /* absent is clear */ }
 }
 
-// Called from server.js the moment a listen succeeds: this boot is
-// acknowledged, the counter starts over. Unconditional and cheap — the
-// file only ever exists for unsupervised managed boots.
+// Called from server.js the moment a managed install's listen succeeds:
+// this boot is acknowledged, the counter starts over. Cheap — the file only
+// ever exists for unsupervised managed boots — but not for every server:
+// the file sits in the data home, which every instance this user runs
+// shares, and a development checkout, a docker exec, a second portable copy
+// or a test server that reaches listen has acknowledged nothing about the
+// install whose boots are being counted. server.js asks first
+// (isBootRecordOwner in update-check.js, which this module is too light to
+// import); any boot of the managed install counts, under the launcher or
+// not, whatever `current` is committed to.
 export function markBootOk() {
   clearAttempts();
 }
