@@ -725,11 +725,20 @@ function getFfmpegVersion(binPath, timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
       clearTimeout(timer);
       resolve(result);
     };
+    // Listened for before the stream is touched. With the process's or the
+    // system's file table full (EMFILE, ENFILE) Node hands back a child that
+    // has no stdio at all, and reports the failure through this event a tick
+    // later: `p.stdout.on` threw, the promise rejected, and the event, heard
+    // by nobody, was an uncaught exception.
+    p.on('error', e => finish(notStarted(e, binPath)));
     timer = setTimeout(() => {
-      p.kill('SIGKILL');
+      // Settled before the kill. A kill that fails emits 'error' on the spot
+      // (EPERM, when the probe is going as the timer fires), and that read
+      // as "could not start it": a verdict, where running out of time is not.
       finish({ major: 0, versionLine: '', timedOut: true, noVerdict: true });
+      p.kill('SIGKILL');
     }, timeoutMs);
-    p.stdout.on('data', d => { o += d; });
+    p.stdout?.on('data', d => { o += d; });
     p.on('close', (code, signal) => {
       const line = o.split('\n')[0] || '';
       // Git/snapshot builds (BtbN, martin-riedl snapshot) print "version N-<n>"
@@ -746,7 +755,6 @@ function getFfmpegVersion(binPath, timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
       const noVerdict = !o.includes('\n') && endedFromOutside(code, signal);
       finish({ major: 0, versionLine: line, exitCode: code, signal, ...(noVerdict ? { noVerdict: true } : {}) });
     });
-    p.on('error', e => finish(notStarted(e, binPath)));
   });
 }
 
