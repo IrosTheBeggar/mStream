@@ -51,9 +51,11 @@ folders boot a server and/or generate fixtures, so they need:
   their own server point every installer's download base (ffmpeg, yt-dlp, the
   sidecar, the player) at a dead local port
   ([helpers/server-env.mjs](helpers/server-env.mjs)), so no binary is fetched or
-  swapped in during a run. A test server also has no yt-dlp, whatever the
-  machine has, unless the suite brings a stand-in (`MSTREAM_YTDLP_BIN`). A new
-  suite that spawns `cli-boot-wrapper.js` itself has to spread
+  swapped in during a run. The update check's release feed points at the same
+  dead port: a test server that stays up half a minute does not ask GitHub
+  whether a newer mStream is out. A test server also has no yt-dlp, whatever
+  the machine has, unless the suite brings a stand-in (`MSTREAM_YTDLP_BIN`). A
+  new suite that spawns `cli-boot-wrapper.js` itself has to spread
   `NO_DOWNLOADS_ENV` into its `env` too.
 - **rust-parser** (optional) at `bin/rust-parser/` or `rust-parser/target/release/`.
   Scanner-parity tests skip cleanly when it's absent and fall back to the JS scanner.

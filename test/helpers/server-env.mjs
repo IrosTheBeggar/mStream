@@ -15,8 +15,9 @@ const NOWHERE = 'http://127.0.0.1:9';
 // A yt-dlp that is not there: no file has this name.
 const NO_YTDLP = fileURLToPath(new URL('./no-yt-dlp-for-test-servers', import.meta.url));
 
-// A test server downloads no binary. Left to itself each of its installers
-// would, and into the checkout the whole suite shares.
+// A test server downloads no binary, and its update check reaches no one.
+// Left to itself each of its installers would download one, into the
+// checkout the whole suite shares, and its update check would ask GitHub.
 //
 // MSTREAM_FFMPEG_MIRROR. Every test server resolves the checkout's
 // bin/ffmpeg, the one pair the whole suite shares, with the real installer
@@ -57,6 +58,21 @@ const NO_YTDLP = fileURLToPath(new URL('./no-yt-dlp-for-test-servers', import.me
 // server fetch the manifest-pinned build from the real release mid-test. The
 // stack degrades exactly as it does for a missing binary instead.
 //
+// MSTREAM_RELEASE_BASE. Not an installer, and the same kind of thing: a
+// server still up 30 s after boot asks the release feed for mStream's own
+// manifest.json, and once a day after that (src/util/update-check.js). The
+// feed is the latest release on GitHub unless this key names another, so
+// every test server that lived half a minute sent a request there. With
+// nothing newer released the check logs nothing, which is how it went
+// unseen. Asked at the dead port, the check is refused, says so in one
+// warn-level line, and is over. The suites about updates bring a feed of
+// their own through this key (test/integration/update-check.test.mjs).
+//   What this does not change: the check still runs, and before it asks
+// anyone it reads the boot-failure holds in the user's data folder and drops
+// the ones the running version disproves. A test that has a server check on
+// purpose gives it a data folder of its own
+// (test/integration/harness-update-check-offline.test.mjs).
+//
 // Spread it after NODE_ENV and before a suite's own keys, so a suite that
 // exercises a download can still bring its own loopback store:
 //   env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV }
@@ -73,4 +89,5 @@ export const NO_DOWNLOADS_ENV = Object.freeze({
   MSTREAM_YTDLP_BASE: NOWHERE,
   MSTREAM_SIDECAR_BASE: NOWHERE,
   MSTREAM_PLAYER_BASE: NOWHERE,
+  MSTREAM_RELEASE_BASE: NOWHERE,
 });
