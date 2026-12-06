@@ -30,6 +30,16 @@
  * never match the committed pins, so nothing installs and what is asserted
  * is whether a download was ATTEMPTED, and what is on disk afterwards. The
  * system-PATH rung answers "not installed", whatever this machine has.
+ *
+ * Two endings are staged from what Node's ChildProcess does, checked on
+ * Node 24.13 by making a child's handle answer the libuv codes:
+ *   - spawn failing with EMFILE or ENFILE hands back a child with NO stdio
+ *     and emits 'error' a tick later. The probe used to touch `p.stdout`
+ *     before it listened for 'error': a TypeError, and then an event nobody
+ *     heard, which is an uncaught exception.
+ *   - kill() failing with EPERM emits 'error' inside the call. The probe
+ *     used to kill before it settled a timeout, so that read as "could not
+ *     start it", which is a verdict.
  */
 
 import { describe, before, after, beforeEach, test } from 'node:test';
@@ -56,6 +66,14 @@ const exits = (code) => ({ code });
 const signalled = (signal) => ({ signal });
 const neverStarts = (error) => ({ error });                 // the async 'error' event
 const spawnThrows = (error) => ({ error, sync: true });     // Windows throws for these
+const noSlot = (error) => ({ error, noStdio: true });       // a full file table: the child has no streams
+const hangs = (how = {}) => ({ hang: true, ...how });       // until the probe's own timer kills it
+
+// One probe may take this long here, the second six times it: the cases
+// that wait a budget out do not sit through ten seconds and then a minute.
+// Every other ending is staged for the turn after the spawn, ahead of any
+// timer.
+const FIRST_BUDGET_MS = 150;
 
 // What the server sees of a probe that was killed under it.
 const KILLED = isWindows ? exits(1) : signalled('SIGTERM');
@@ -64,6 +82,9 @@ const KILLED = isWindows ? exits(1) : signalled('SIGTERM');
 const STARVED = isWindows
   ? { 'spawn UNKNOWN': spawnThrows('UNKNOWN'), 'spawn EUNKNOWN (Bun)': spawnThrows('EUNKNOWN'), 'exit 0xC000012D': exits(0xC000012D), 'exit 0xC0000017': exits(0xC0000017), 'exit 0xC0000409': exits(0xC0000409) }
   : { 'spawn EAGAIN': neverStarts('EAGAIN'), 'spawn ENOMEM': neverStarts('ENOMEM'), ...(isMac ? {} : { 'the OOM killer': signalled('SIGKILL') }) };
+// No slot for it, on any system: this process is out of file descriptors, or
+// the system's file table is full.
+Object.assign(STARVED, { 'spawn EMFILE': noSlot('EMFILE'), 'spawn ENFILE': noSlot('ENFILE') });
 // A build that brings itself down.
 const CRASHED = isWindows ? exits(0xC0000005) : signalled('SIGSEGV');
 
@@ -82,10 +103,18 @@ function fakeSpawn(command, args, options) {
   const ending = plan ? (plan.length > 1 ? plan.shift() : plan[0]) : neverStarts('ENOENT');
   if (ending.sync) { throw Object.assign(new Error(`spawn ${ending.error}`), { code: ending.error }); }
   const child = new EventEmitter();
+  const fail = () => child.emit('error', Object.assign(new Error(`spawn ${command} ${ending.error}`), { code: ending.error }));
+  // What Node hands back when a file table is full: no streams, and the
+  // error a tick later.
+  if (ending.noStdio) { process.nextTick(fail); return child; }
   child.stdout = new EventEmitter();
-  child.kill = () => true;
+  // A kill that fails says so at once, through 'error', as Node's does.
+  child.kill = ending.killFails
+    ? () => { child.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' })); return false; }
+    : () => true;
+  if (ending.hang) { return child; }
   setImmediate(() => {
-    if (ending.error) { return child.emit('error', Object.assign(new Error(`spawn ${command} ${ending.error}`), { code: ending.error })); }
+    if (ending.error) { return fail(); }
     if (ending.output) { child.stdout.emit('data', Buffer.from(ending.output)); }
     child.emit('close', ending.signal ? null : ending.code, ending.signal || null);
   });
@@ -140,6 +169,8 @@ describe('ffmpeg-bootstrap: a starved or killed probe deletes nothing', { skip: 
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     process.env.MSTREAM_FFMPEG_MIRROR = `http://127.0.0.1:${server.address().port}`;
+    // Read by the bootstrap when it is imported, below.
+    process.env.MSTREAM_TEST_FFMPEG_PROBE_TIMEOUT_MS = String(FIRST_BUDGET_MS);
 
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-ffmpeg-no-verdict-'));
     config = await import('../../src/state/config.js');
@@ -220,6 +251,18 @@ describe('ffmpeg-bootstrap: a starved or killed probe deletes nothing', { skip: 
       assert.deepEqual(hits, []);
     });
   }
+
+  test('a probe that runs out of time and cannot be killed has still run out of time: the pair stays', async () => {
+    // The kill of a probe that is going as the timer fires can fail, and a
+    // failed kill reports itself through the probe's own 'error' event.
+    const dir = managedDir({ ffmpeg: [hangs({ killFails: true })], ffprobe: [answers('7.1')] });
+    const before = snapshot(dir);
+
+    assert.equal(await bootstrap.ensureFfmpeg(), null);
+    assert.equal(probesOf(dir, FFMPEG), 2, 'asked twice');
+    assert.deepEqual(snapshot(dir), before, 'the failed kill was not read as "could not start it"');
+    assert.deepEqual(hits, [], 'and nothing was downloaded over the pair');
+  });
 
   test('a build that crashes, twice, is still deleted and re-downloaded', async () => {
     const dir = managedDir({ ffmpeg: [answers('7.1')], ffprobe: [CRASHED] });
