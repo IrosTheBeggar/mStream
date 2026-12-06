@@ -21,16 +21,25 @@
  *     the server's on a tie; the decision is cached
  *   - the daily check is a no-op under the hook, with updates off, and for
  *     an explicit binary
+ *   - a `--version` that ends without an answer (no room to start it, out
+ *     of time) is asked once more with a longer wait: the server's own copy
+ *     is not passed over for a download, and a live update is not refused
+ *     as a wrong build, because the host was busy
  *
  * Hermetic: a loopback server plays the mirror (MSTREAM_YTDLP_BASE — the
  * documented override, so the pins still gate what is installed) and the
- * probe is injected; nothing here executes a download.
+ * probe is injected; nothing here executes a download. The last block runs
+ * the real version check, with child_process.spawn staged for the commands
+ * it asks.
  */
 
 import { describe, before, after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -507,6 +516,223 @@ describe('yt-dlp bootstrap', () => {
       boot.startAutoUpdate();
       boot.stopAutoUpdate();
       boot.stopAutoUpdate();
+    });
+  });
+
+  describe('a --version that ends without an answer', () => {
+    const noUpdate = () => Promise.reject(new Error('update must not run'));
+
+    // child_process.spawn, staged for the commands under test. An ending
+    // cannot be had from a real yt-dlp on demand.
+    const realSpawn = childProcess.spawn;
+    const plans = new Map();   // command -> endings, in order (the last one repeats)
+    const asked = [];
+    const answers = (version) => ({ output: `${version}\n`, code: 0 });
+    const noRoom = () => ({ error: 'EAGAIN' });                       // no process slot for it
+    const noSlot = () => ({ error: 'EMFILE', noStdio: true });        // the file table is full
+    const spawnThrows = (error) => ({ error, sync: true });           // Windows throws for these
+    const complains = (line) => ({ stderr: `${line}\n`, code: 1 });   // an answer, and an error
+
+    function fakeSpawn(command, args, options) {
+      const plan = plans.get(command);
+      if (!plan) { return realSpawn(command, args, options); }
+      asked.push(command);
+      const ending = plan.length > 1 ? plan.shift() : plan[0];
+      if (ending.sync) { throw Object.assign(new Error(`spawn ${ending.error}`), { code: ending.error }); }
+      const child = new EventEmitter();
+      const fail = () => child.emit('error', Object.assign(new Error(`spawn ${command} ${ending.error}`), { code: ending.error }));
+      // No process stands behind this child. yt-dlp.js leaves one alone that
+      // has an exit code, so a staged child can never be signalled by a pid.
+      child.exitCode = 0;
+      child.signalCode = null;
+      child.kill = () => true;
+      // What Node hands back for EMFILE and ENFILE: no streams, and the error
+      // on the next tick.
+      if (ending.noStdio) { process.nextTick(fail); return child; }
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      setImmediate(() => {
+        if (ending.error) { return fail(); }
+        if (ending.output) { child.stdout.emit('data', Buffer.from(ending.output)); }
+        if (ending.stderr) { child.stderr.emit('data', Buffer.from(ending.stderr)); }
+        child.emit('close', ending.code, null);
+      });
+      return child;
+    }
+
+    let savedPath;
+    before(() => {
+      // A yt-dlp on PATH for the resolver to find. It is never run: spawn is
+      // staged for the name.
+      const onPath = path.join(tmpRoot, 'on-path');
+      fs.mkdirSync(onPath);
+      const isWindows = process.platform === 'win32';
+      fs.writeFileSync(path.join(onPath, isWindows ? 'yt-dlp.cmd' : 'yt-dlp'), isWindows ? '@echo off\r\n' : '#!/bin/sh\n', { mode: 0o755 });
+      savedPath = process.env.PATH;
+      process.env.PATH = `${onPath}${path.delimiter}${savedPath}`;
+      // yt-dlp.js imports { spawn } from the builtin: the sync makes its
+      // binding follow the replacement.
+      childProcess.spawn = fakeSpawn;
+      syncBuiltinESMExports();
+    });
+
+    after(() => {
+      childProcess.spawn = realSpawn;
+      syncBuiltinESMExports();
+      process.env.PATH = savedPath;
+    });
+
+    beforeEach(() => {
+      plans.clear();
+      asked.length = 0;
+    });
+
+    test('askVersion: one more try, with a longer wait, only when the first ended without an answer', async () => {
+      const bin = { cmd: 'some-yt-dlp', prefix: [] };
+      const unanswered = (message) => Object.assign(new Error(message), { noAnswer: true });
+      const calls = [];
+      const scripted = (...outcomes) => (_bin, opts) => {
+        calls.push(opts);
+        const outcome = outcomes.shift();
+        return outcome instanceof Error ? Promise.reject(outcome) : Promise.resolve(outcome);
+      };
+
+      assert.equal(await boot.askVersion(bin, { ask: scripted(PIN_TAG) }), PIN_TAG);
+      assert.deepEqual(calls, [undefined], 'an answer the first time: asked once, with the usual wait');
+
+      calls.length = 0;
+      const began = Date.now();
+      const lines = await quietly(async (out) => {
+        assert.equal(await boot.askVersion(bin, { ask: scripted(unanswered('did not answer within 8 s'), PIN_TAG) }), PIN_TAG);
+        return out;
+      });
+      assert.deepEqual(calls, [undefined, { timeoutMs: boot.VERSION_RETRY_TIMEOUT_MS }], 'the second try waits longer');
+      assert.equal(boot.VERSION_RETRY_TIMEOUT_MS, 32_000);
+      assert.ok(Date.now() - began >= 400, 'and does not follow on the heels of the first (half a second)');
+      assert.deepEqual(lines, ['warn: [yt-dlp] some-yt-dlp gave no answer to --version (did not answer within 8 s) — asking once more, with 32 s']);
+
+      calls.length = 0;
+      await quietly(() => assert.rejects(
+        boot.askVersion(bin, { pauseMs: 0, ask: scripted(unanswered('did not answer within 8 s'), unanswered('did not answer within 32 s')) }),
+        /did not answer within 32 s/));
+      assert.equal(calls.length, 2, 'twice, not for ever');
+
+      calls.length = 0;
+      await assert.rejects(boot.askVersion(bin, { pauseMs: 0, ask: scripted(new Error('is not something this system can run (EACCES)'), PIN_TAG) }), /EACCES/);
+      assert.equal(calls.length, 1, 'an answer that is an error is not asked for again');
+    });
+
+    test('a full file table (EMFILE): Node hands back a child with no stdio, and that is no answer and no crash', async () => {
+      plans.set('yt-dlp', [noSlot(), answers(PIN_TAG)]);
+      const v = await quietly(() => boot.askVersion({ cmd: 'yt-dlp', prefix: [] }, { pauseMs: 0 }));
+      assert.equal(v, PIN_TAG);
+      assert.equal(asked.length, 2, 'asked twice');
+    });
+
+    test('"spawn UNKNOWN" is asked again for a program built for this machine, and is a verdict on one built for another', { skip: process.platform !== 'win32' && 'the unnamed spawn error is Windows\'s' }, async () => {
+      // The Machine field of a Windows program, by the architecture it is for.
+      const MACHINE = { x64: 0x8664, arm64: 0xAA64, ia32: 0x014C, arm: 0x01C4 };
+      const own = MACHINE[process.arch] ?? MACHINE.x64;
+      const program = (name, machine) => {
+        const b = Buffer.alloc(512, 0x20);
+        b.write('MZ', 0, 'latin1');
+        b.writeUInt32LE(0x80, 0x3c);
+        b.writeUInt32LE(0x00004550, 0x80);   // "PE", two zero bytes
+        b.writeUInt16LE(machine, 0x84);
+        const file = path.join(tmpRoot, name);
+        fs.writeFileSync(file, b);
+        return file;
+      };
+
+      const ours = program('yt-dlp-for-this-machine.exe', own);
+      plans.set(ours, [spawnThrows('UNKNOWN'), answers(PIN_TAG)]);
+      assert.equal(await quietly(() => boot.askVersion({ cmd: ours, prefix: [] }, { pauseMs: 0 })), PIN_TAG);
+      assert.equal(asked.length, 2, 'no memory to start it is no answer: asked twice');
+
+      asked.length = 0;
+      const theirs = program('yt-dlp-for-another-machine.exe', own === MACHINE.arm64 ? MACHINE.x64 : MACHINE.arm64);
+      plans.set(theirs, [spawnThrows('UNKNOWN'), answers(PIN_TAG)]);
+      await assert.rejects(boot.askVersion({ cmd: theirs, prefix: [] }, { pauseMs: 0 }), /is not something this system can run \(UNKNOWN\)$/);
+      assert.equal(asked.length, 1, 'a build for another machine is a verdict: asked once');
+    });
+
+    test('the server\'s own copy, with no room to start it the first time, is asked again and runs: nothing is fetched', async () => {
+      const installDir = freshInstallDir('sys-starved-once');
+      plans.set('yt-dlp', [noRoom(), answers(PIN_TAG)]);
+      let fetched = 0;
+      const d = await quietly(() => boot.locate('yt-dlp', { ensure: () => { fetched++; return Promise.resolve(null); }, update: noUpdate, installDir, entry }));
+      assert.deepEqual(d.bin, { cmd: 'yt-dlp', prefix: [] });
+      assert.equal(d.source, 'system');
+      assert.equal(d.version, PIN_TAG);
+      assert.equal(d.note, null);
+      assert.equal(asked.length, 2, 'asked twice');
+      assert.equal(fetched, 0, 'mStream\'s own copy was not fetched over it');
+      assert.equal(hits.length, 0);
+    });
+
+    test('still no answer the second time: that copy is passed over, the way one that cannot be run always was', async () => {
+      const installDir = freshInstallDir('sys-starved-twice');
+      plans.set('yt-dlp', [noRoom()]);
+      let fetched = 0;
+      const d = await quietly(() => boot.locate('yt-dlp', { ensure: () => { fetched++; return Promise.resolve(null); }, update: noUpdate, installDir, entry }));
+      assert.equal(asked.length, 2, 'twice, not for ever');
+      assert.equal(fetched, 1, 'mStream\'s own copy is what is tried next');
+      assert.equal(d.bin, null);
+      assert.match(d.reason, /cannot be run \(could not be started just now \(EAGAIN\)\)/);
+    });
+
+    test('a copy on the server that answers with an error is asked once', async () => {
+      const installDir = freshInstallDir('sys-broken');
+      plans.set('yt-dlp', [complains('ModuleNotFoundError: No module named yt_dlp'), answers(PIN_TAG)]);
+      const d = await quietly(() => boot.locate('yt-dlp', { ensure: () => Promise.resolve(null), update: noUpdate, installDir, entry }));
+      assert.equal(asked.length, 1, 'the answer that would have followed was never asked for');
+      assert.match(d.reason, /cannot be run \(ModuleNotFoundError: No module named yt_dlp\)/);
+    });
+
+    test('a live update that cannot be started the first time is asked again, and installs', async () => {
+      const installDir = await installPin('update-starved-once');
+      serve.latestSums = `${sha256(NEWER)}  ${FILE}\n`;
+      serve.latestBody = NEWER;
+      plans.set(path.join(installDir, `.staging-${KEY}`), [noRoom(), answers('2026.09.30')]);
+
+      const r = await quietly(() => boot.refresh({ installDir, entry }));
+
+      assert.deepEqual({ updated: r.updated, version: r.version }, { updated: true, version: '2026.09.30' });
+      assert.equal(asked.length, 2, 'asked twice');
+      assert.deepEqual(fs.readFileSync(path.join(installDir, KEY)), NEWER);
+      assert.equal(receiptOf(installDir).version, '2026.09.30');
+    });
+
+    test('a live update that gives no answer twice is refused as unanswered, and the installed build stays', async () => {
+      const installDir = await installPin('update-starved-twice');
+      const staged = path.join(installDir, `.staging-${KEY}`);
+      serve.latestSums = `${sha256(NEWER)}  ${FILE}\n`;
+      serve.latestBody = NEWER;
+      plans.set(staged, [noRoom()]);
+
+      await quietly(() => assert.rejects(boot.refresh({ installDir, entry }), (err) => {
+        assert.match(err.message, /it gave no answer to its --version execution probe \(could not be started just now \(EAGAIN\)\) — not installed/);
+        assert.doesNotMatch(err.message, /wrong platform build/, 'a busy host is not a wrong build');
+        return true;
+      }));
+
+      assert.equal(asked.length, 2, 'twice, not for ever');
+      assert.deepEqual(fs.readFileSync(path.join(installDir, KEY)), PINNED, 'the installed build is untouched');
+      assert.equal(receiptOf(installDir).version, PIN_TAG);
+      assert.equal(fs.existsSync(staged), false, 'staging swept');
+    });
+
+    test('a live update that answers with an error is refused at once, as a wrong build', async () => {
+      const installDir = await installPin('update-broken');
+      serve.latestSums = `${sha256(NEWER)}  ${FILE}\n`;
+      serve.latestBody = NEWER;
+      plans.set(path.join(installDir, `.staging-${KEY}`), [complains('ERROR: this build is broken'), answers('2026.09.30')]);
+
+      await quietly(() => assert.rejects(boot.refresh({ installDir, entry }),
+        /failed its --version execution probe — wrong platform build or unsupported host$/));
+
+      assert.equal(asked.length, 1, 'asked once');
+      assert.deepEqual(fs.readFileSync(path.join(installDir, KEY)), PINNED);
     });
   });
 });
