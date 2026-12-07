@@ -9,6 +9,7 @@ import { isActiveJukeboxToken } from '../api/remote.js';
 import * as federationAuth from './federation-auth.js';
 import * as federationGuest from '../state/federation-guest.js';
 import WebError from '../util/web-error.js';
+import { quoteForLog } from '../util/log-text.js';
 
 export function setup(mstream) {
   // When admin API is locked, force all server-level write permissions off.
@@ -173,7 +174,10 @@ function verifyToken(token, req) {
   try {
     return jwt.verify(token, config.program.secret);
   } catch (err) {
-    winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${err.message}`);
+    // Not the message as it comes. For a payload that is not JSON it is the
+    // JSON parser's own, which quotes the sender's text back, line breaks and
+    // all: quoted for the log, it stays on this line.
+    winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${quoteForLog(err.message)}`);
     throw new WebError('Authentication Error', 401);
   }
 }
