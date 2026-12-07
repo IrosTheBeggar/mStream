@@ -380,6 +380,11 @@ set `writeLogs` to `true` to enable writing logs to the filesystem
 
 Folder that contains the frontend for mStream.  Defaults to `public` if not set
 
+If you point this at a frontend of your own, keep its file and folder names to
+letters, digits, `-`, `_`, `.` and `@`. A caller that `adminAccess` keeps out
+of the admin panel is served this folder only for paths written with those
+characters.
+
 ## Supported Files
 
 ```json

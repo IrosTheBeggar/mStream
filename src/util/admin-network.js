@@ -102,19 +102,23 @@ export function invalidateWhitelistCache() {
 // current mode. Uses req.ip (which already honors Express "trust proxy",
 // configured in server.js). Logs the cause on every denial — project
 // convention is to always log why a request was refused.
-export function isAdminAllowed(req) {
+//
+// `quiet` leaves the log line out, for a caller that only wants to know: the
+// webapp's folder in server.js asks about requests that are not for the
+// admin surface at all, and refuses none of them by the answer.
+export function isAdminAllowed(req, { quiet = false } = {}) {
   const adminAccess = config.program.adminAccess || {};
   const mode = adminAccess.mode || 'all';
 
   if (mode === 'all') { return true; }
   if (mode === 'none') {
-    winston.warn(`[admin-network] denied admin access from ${req.ip || 'unknown'} to ${req.path} (mode=none)`);
+    if (!quiet) { winston.warn(`[admin-network] denied admin access from ${req.ip || 'unknown'} to ${req.path} (mode=none)`); }
     return false;
   }
 
   // localhost / whitelist both need a usable client IP.
   if (!req.ip) {
-    winston.warn(`[admin-network] denied admin access: req.ip is undefined for ${req.path} (mode=${mode})`);
+    if (!quiet) { winston.warn(`[admin-network] denied admin access: req.ip is undefined for ${req.path} (mode=${mode})`); }
     return false;
   }
 
@@ -127,7 +131,7 @@ export function isAdminAllowed(req) {
     allowed = getWhitelistBlockList(adminAccess.whitelist || []).check(ip, type);
   }
 
-  if (!allowed) {
+  if (!allowed && !quiet) {
     // Log both the raw req.ip and the address actually checked — they differ
     // for IPv4-mapped clients, and the gap is confusing during the exact
     // whitelist-debugging this log exists for.
