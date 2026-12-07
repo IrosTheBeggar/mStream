@@ -800,8 +800,10 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     rebootInFlight = false;   // a reboot's re-serve is complete
     // A successful listen acknowledges this boot: the headless boot
     // watchdog's attempt counter (armed pre-boot in cli-boot-wrapper.js)
-    // starts over. Cheap no-op everywhere the guard never ran.
-    bootWatchdog.markBootOk();
+    // starts over. Only when this server is the managed install whose boots
+    // are counted: the counter sits in the data home, which every instance
+    // of this user shares, and it is not another instance's to clear.
+    if (updateCheck.isBootRecordOwner()) { bootWatchdog.markBootOk(); }
     winston.info(`Access mStream locally: ${protocol}://localhost:${config.program.port}`);
 
     // First-boot invitation, keyed to the one-time setupComplete marker
