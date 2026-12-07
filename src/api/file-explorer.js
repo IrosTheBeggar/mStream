@@ -146,6 +146,8 @@ export function setup(mstream) {
     fsOld.mkdirSync(pathInfo.fullPath, { recursive: true });
 
     const bb = busboy({ headers: req.headers, defParamCharset: 'utf8' });
+    let writeFailed = false;
+    const writes = [];
     bb.on('file', (fieldname, file, info) => {
       // Sanitize filename — strip path separators and traversal sequences
       const rawName = info.filename || 'upload';
@@ -162,10 +164,25 @@ export function setup(mstream) {
         return;
       }
       winston.info(`Uploading from ${req.user.username} to: ${saveTo}`);
-      file.pipe(fsOld.createWriteStream(saveTo));
+      const out = fsOld.createWriteStream(saveTo);
+      // .pipe() does not forward errors: without a listener a failed write
+      // (target is a directory, permission denied, disk full) is an uncaught
+      // exception that takes the whole server down.
+      out.on('error', (err) => {
+        writeFailed = true;
+        winston.error(`Upload write failed for ${saveTo}`, { stack: err });
+        file.unpipe(out);
+        file.resume(); // drain so the request can finish
+      });
+      writes.push(new Promise(resolve => { out.on('close', resolve); }));
+      file.pipe(out);
     });
 
-    bb.on('close', () => { res.json({}); });
+    bb.on('close', async () => {
+      await Promise.all(writes); // a write error surfaces after busboy is done
+      if (writeFailed) { return res.status(500).json({ error: 'Upload failed' }); }
+      res.json({});
+    });
     req.pipe(bb);
   });
 
