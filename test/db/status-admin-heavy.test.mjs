@@ -26,10 +26,24 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startServer } from '../helpers/server.mjs';
 
-// Captured at import by enrichment-status-lib.js — set before the dynamic
-// imports below. Long enough that back-to-back calls in one test stay
-// inside the window, short enough that "aging out" is a quick sleep.
-process.env.MSTREAM_TEST_COVERAGE_TTL_MS = '150';
+// The window enrichment-status-lib.js keeps its memos for. It captures the
+// value at import, so it is set before the dynamic imports below.
+const TTL_MS = 150;
+process.env.MSTREAM_TEST_COVERAGE_TTL_MS = String(TTL_MS);
+
+// The memos' windows are measured with Date.now(), and the cache tests below
+// hold that clock and move it by hand: nothing but Date is held, so timers
+// and the event loop run as usual, and node:test puts the real clock back
+// when the test ends. Returns the way to move it.
+//   Left to the real clock, those tests depended on how busy the machine
+// was. "Back to back" was taken to mean "inside the window", and a first,
+// cold compute that took longer than the window had aged the global memo
+// out before the second signature asked. On a loaded machine that was a
+// failure in every few runs.
+function holdClock(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  return (ms) => t.mock.timers.tick(ms);
+}
 
 let testRoot;
 let config, manager, ddb, coverage, adminUtil;
@@ -113,43 +127,58 @@ describe('discovery V2 indexes', () => {
 // ── H6: stale-while-revalidate coverage ─────────────────────────────────────
 
 describe('getEnrichmentCoverage caching', () => {
-  test('fresh window serves the memo; expiry serves STALE and refreshes off-request', async () => {
+  test('fresh window serves the memo; expiry serves STALE and refreshes off-request', async (t) => {
+    const advance = holdClock(t);
     coverage.invalidateCoverageCache();
     const c1 = coverage.getEnrichmentCoverage([L1]);
     assert.equal(c1.totals.tracks, 5);
+    advance(TTL_MS - 1);
     assert.equal(coverage.getEnrichmentCoverage([L1]), c1, 'inside the TTL: same object');
 
     // Change the world, age the memo out.
     manager.getDB().prepare("INSERT INTO tracks (filepath, library_id, title) VALUES ('a5.mp3', ?, 'A5')")
       .run(L1);
-    await sleep(200);   // > MSTREAM_TEST_COVERAGE_TTL_MS
+    advance(2);         // one millisecond past the window
 
     const stale = coverage.getEnrichmentCoverage([L1]);
     assert.equal(stale, c1, 'expired memo is served AS-IS — the poll never blocks on a recompute');
     assert.equal(stale.totals.tracks, 5, 'still the old count');
 
-    // The chunked background refresh lands within a few ticks.
-    let fresh;
-    for (let i = 0; i < 50; i++) {
+    // The chunked background refresh lands within a few turns of the event
+    // loop. How long those take is the machine's business: ask until it has.
+    let fresh = c1;
+    for (let i = 0; i < 500 && fresh === c1; i++) {
       await sleep(20);
       fresh = coverage.getEnrichmentCoverage([L1]);
-      if (fresh !== c1) { break; }
     }
     assert.notEqual(fresh, c1, 'background refresh replaced the memo');
+    // Six, not five: the refresh began after the insert. One begun by the
+    // read inside the window would have counted before it.
     assert.equal(fresh.totals.tracks, 6, 'and it sees the new track');
   });
 
-  test('globally-scoped passes are shared across library signatures', () => {
+  test('globally-scoped passes are shared across library signatures', (t) => {
+    // One window: the clock stands still while both signatures ask.
+    const advance = holdClock(t);
     coverage.invalidateCoverageCache();
     const a = coverage.getEnrichmentCoverage([L1]);
     const b = coverage.getEnrichmentCoverage([L2]);
     assert.notEqual(a, b, 'different signatures, different snapshots');
+    assert.ok(a.passes.waveform && a.passes.discovery, 'both global passes have counts to share');
     assert.equal(a.passes.waveform, b.passes.waveform,
       'waveform counts computed once for both signatures');
     assert.equal(a.passes.discovery, b.passes.discovery,
       'discovery counts computed once for both signatures');
     assert.equal(a.totals.tracks, 6);
     assert.equal(b.totals.tracks, 3, 'library-scoped counts still differ');
+
+    // And for one window only. A signature that first asks after it has
+    // passed gets counts of its own, which is also the proof that the clock
+    // held here is the one the memo reads.
+    advance(TTL_MS + 1);
+    const c = coverage.getEnrichmentCoverage([L3]);
+    assert.notEqual(c.passes.waveform, a.passes.waveform, 'a new window, a new waveform count');
+    assert.notEqual(c.passes.discovery, a.passes.discovery, 'and a new discovery count');
   });
 
   test('force recomputes synchronously', () => {
