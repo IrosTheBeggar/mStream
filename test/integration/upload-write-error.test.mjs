@@ -3,6 +3,9 @@
  * existing directory, so createWriteStream fails with EISDIR) used to emit
  * an unhandled 'error' on the write stream and take the whole server down.
  * It must fail that one request and keep serving.
+ *
+ * Runs under this Node, and under bun where installed: the shipped binaries
+ * are Bun builds.
  */
 
 import { describe, test, before, after } from 'node:test';
@@ -11,14 +14,16 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../helpers/server.mjs';
+import { BUN_BIN, noBun } from '../helpers/bun.mjs';
 
-describe('upload write errors', () => {
+function scenario(execPath) {
   let server, token, uploadRoot;
 
   before(async () => {
     uploadRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-upload-'));
     await fs.mkdir(path.join(uploadRoot, 'clash'));
     server = await startServer({
+      execPath,
       dlnaMode: 'disabled',
       waitForScan: false,
       extraFolders: { uploads: uploadRoot },
@@ -54,4 +59,7 @@ describe('upload write errors', () => {
     });
     assert.equal(alive.status, 200);
   });
-});
+}
+
+describe('upload write errors (node)', { timeout: 60_000 }, () => scenario(process.execPath));
+describe('upload write errors (bun)', { skip: noBun, timeout: 60_000 }, () => scenario(BUN_BIN));

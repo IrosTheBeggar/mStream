@@ -21,6 +21,10 @@
  * FormData cannot build a broken body, so every request here is written by
  * hand. The server has no users: that is the configuration where anybody who
  * can reach it may upload.
+ *
+ * Runs under this Node, and under bun where installed: the shipped binaries
+ * are Bun builds, and all of this rests on when a runtime's streams say
+ * 'error', 'end' and 'close'.
  */
 
 import { describe, test, before, after } from 'node:test';
@@ -30,6 +34,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../helpers/server.mjs';
+import { BUN_BIN, noBun } from '../helpers/bun.mjs';
 
 const BOUNDARY = 'XBOUNDARY';
 const part = (filename, body) =>
@@ -49,13 +54,14 @@ async function waitFor(check, what, timeoutMs = 10_000) {
   }
 }
 
-describe('upload: a body that cannot be read', { timeout: 120_000 }, () => {
+function scenario(execPath) {
   let server;
   let uploadRoot;
 
   before(async () => {
     uploadRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-upload-bad-body-'));
     server = await startServer({
+      execPath,
       dlnaMode: 'disabled',
       waitForScan: false,
       extraFolders: { uploads: uploadRoot },
@@ -160,4 +166,7 @@ describe('upload: a body that cannot be read', { timeout: 120_000 }, () => {
   test('and none of them was logged as a failed write', async () => {
     assert.deepEqual(await logLines('Upload write failed'), []);
   });
-});
+}
+
+describe('upload: a body that cannot be read (node)', { timeout: 120_000 }, () => scenario(process.execPath));
+describe('upload: a body that cannot be read (bun)', { skip: noBun, timeout: 120_000 }, () => scenario(BUN_BIN));
