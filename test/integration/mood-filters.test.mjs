@@ -75,7 +75,7 @@ const relaxedScore = (title) => SCORES[title][HEADS.indexOf('relaxed')];
 before(async () => {
   server = await startServer();
   dbPath = path.join(server.tmpDir, 'db', 'mstream.db');
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(dbPath, { timeout: 5000 });
   try {
     const ins = db.prepare(`INSERT INTO track_moods (track_id, ${HEADS.join(', ')})
       SELECT id, ${HEADS.map(() => '?').join(', ')} FROM tracks WHERE title = ?`);
@@ -315,7 +315,7 @@ describe('mood filters without scores', () => {
   });
 
   test('no scores: nothing is filtered, and no answer carries the key', async () => {
-    const db = new DatabaseSync(dbPath);
+    const db = new DatabaseSync(dbPath, { timeout: 5000 });
     try {
       db.exec('DELETE FROM track_moods');
     } finally {

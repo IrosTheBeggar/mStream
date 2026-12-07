@@ -141,7 +141,7 @@ describe('discovery export — enabled at boot, real data round-trip', () => {
     // Seed through a second connection, the same way any external writer
     // would; insert order deliberately differs from export_id order.
     const embedding = Buffer.from(new Float32Array([0.25, -1, 0.5]).buffer);
-    const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+    const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
     try {
       const ins = db.prepare(`
         INSERT INTO discovery_tracks

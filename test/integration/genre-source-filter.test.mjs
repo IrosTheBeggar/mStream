@@ -33,7 +33,7 @@ const titles = (songs) => songs.map((s) => s.metadata.title).sort();
 
 before(async () => {
   server = await startServer();
-  const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+  const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
   try {
     const trackId = (title) => db.prepare('SELECT id FROM tracks WHERE title = ?').get(title).id;
     const ambient = db.prepare("SELECT id FROM genres WHERE name = 'Ambient'").get().id;

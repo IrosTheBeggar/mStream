@@ -9,27 +9,15 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from './free-port.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
 import { ensureFixtures } from './fixtures.mjs';
-import { FFMPEG_OFFLINE_ENV } from './server-env.mjs';
+import { NO_DOWNLOADS_ENV } from './server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -188,6 +176,11 @@ async function bodyExcerpt(res) {
 // request and never answered. That last case is why each request is bounded
 // by what is left of the budget: fetch would wait five minutes on it, and the
 // ceiling would not be one.
+//
+// A request that failed is reported with its cause's code, and with the
+// cause's message when it has none. "bad port" is such a cause: fetch sending
+// nothing, because the port is on its list of ones it refuses (free-port.mjs).
+// The port the harness finds for a server never is; one a caller names can be.
 async function waitForReady(baseUrl, { timeoutMs = READY_TIMEOUT_MS, getExitError = () => null } = {}) {
   const start = Date.now();
   let last = null;
@@ -202,7 +195,8 @@ async function waitForReady(baseUrl, { timeoutMs = READY_TIMEOUT_MS, getExitErro
     } catch (err) {
       const waited = Date.now() - asked;
       if (err.name !== 'TimeoutError') {
-        last = `${err.message}${err.cause?.code ? ` (${err.cause.code})` : ''}`;
+        const why = err.cause?.code || err.cause?.message;
+        last = `${err.message}${why ? ` (${why})` : ''}`;
       } else if (!last || waited >= UNANSWERED_TELLS_MS) {
         last = `a request went ${waited}ms without an answer`;
       }
@@ -299,6 +293,10 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
  * @param {number}  [opts.readyTimeoutMs=90000]    How long the API may take to answer.
  *                                                 A ceiling, not a wait; the harness's
  *                                                 own tests shorten it.
+ * @param {number}  [opts.port]                    Port to start the server on. A free
+ *                                                 one that fetch will talk to is found
+ *                                                 when omitted, which is what a suite
+ *                                                 wants; the harness's own tests name one.
  * @param {boolean} [opts.captureLogs=false]       Pipe stdout/stderr to the test process
  * @param {string[]} [opts.extraArgs]              Extra CLI args after `-j <config>`
  *                                                 (e.g. ['--supervised'])
@@ -324,6 +322,7 @@ export async function startServer(opts = {}) {
     rustPlayerPort,
     waitForScan   = true,
     readyTimeoutMs = READY_TIMEOUT_MS,
+    port: namedPort,
     captureLogs   = false,
     extraArgs     = [],
     stdin         = 'ignore',
@@ -349,7 +348,7 @@ export async function startServer(opts = {}) {
 
   const musicDir = await ensureFixtures();
   const tmpDir   = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-test-'));
-  const port     = await findFreePort();
+  const port     = namedPort ?? await findFreePort();
 
   // Separate-port DLNA needs its own free port if the caller didn't pick one.
   const dPort = dlnaMode === 'separate-port'
@@ -466,21 +465,14 @@ export async function startServer(opts = {}) {
     {
       cwd: REPO_ROOT,
       stdio: captureLogs ? 'inherit' : [stdin, 'pipe', 'pipe'],
-      // MSTREAM_SIDECAR_BASE → dead local port: same guard family as the
-      // seedListUrl one above. When no sidecar binary is on disk, a suite
-      // that enables discoveryP2p would otherwise have the server fetch the
-      // manifest-pinned binary from the REAL sidecar release mid-test; the
-      // dead base makes that path fail instantly and locally instead (the
-      // stack degrades exactly like the missing-binary case). Suites that
-      // exercise the fetch itself bring their own loopback store and
-      // override this via `env`.
-      //
-      // FFMPEG_OFFLINE_ENV → the same dead port for the ffmpeg installer's
-      // mirror, so no test server fetches ffmpeg or swaps the pair the suite
-      // shares (server-env.mjs has the why; the suites that spawn their own
-      // server spread it too). A suite that exercises a download brings its
-      // own loopback mirror through `env`.
-      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', MSTREAM_SIDECAR_BASE: 'http://127.0.0.1:9', MSTREAM_PLAYER_BASE: 'http://127.0.0.1:9', ...FFMPEG_OFFLINE_ENV, ...env },
+      // NO_DOWNLOADS_ENV → every installer's download base on a dead local
+      // port, the same guard family as the seedListUrl one above: no test
+      // server fetches ffmpeg, yt-dlp, the sidecar or the player, or swaps a
+      // binary the suite shares (server-env.mjs has the why of each; the
+      // suites that spawn their own server spread it too). A suite that
+      // exercises a fetch brings its own loopback store and overrides the
+      // base through `env`.
+      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', ...NO_DOWNLOADS_ENV, ...env },
     },
   );
   live.add(proc);

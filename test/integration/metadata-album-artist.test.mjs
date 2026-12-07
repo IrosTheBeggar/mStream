@@ -27,27 +27,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { FFMPEG_OFFLINE_ENV } from '../helpers/server-env.mjs';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
 
 async function waitForReady(baseUrl, timeoutMs = 90_000) {
   const start = Date.now();
@@ -83,7 +71,7 @@ async function bootMstream(tmpDir, musicDir) {
   const proc = spawn(
     process.execPath,
     ['cli-boot-wrapper.js', '-j', configPath],
-    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...FFMPEG_OFFLINE_ENV } },
+    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV } },
   );
   proc.stdout.on('data', () => {});
   proc.stderr.on('data', () => {});

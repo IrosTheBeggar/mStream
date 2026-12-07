@@ -629,7 +629,7 @@ async function seedVectors() {
     await sleep(100);
   }
   const mdb = new DatabaseSync(path.join(DB_DIR, 'mstream.db'), { readOnly: true });
-  const ddb = new DatabaseSync(dpath);
+  const ddb = new DatabaseSync(dpath, { timeout: 5000 });
   try {
     const rows = mdb.prepare(`
       SELECT COALESCE(t.audio_hash, t.file_hash) AS hash, t.title, t.duration, a.name AS artist

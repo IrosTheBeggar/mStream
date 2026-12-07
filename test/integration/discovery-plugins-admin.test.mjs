@@ -252,7 +252,10 @@ describe('discovery plug-ins · admin API', { skip: hasFfmpeg ? false : 'bundled
 });
 
 // No yt-dlp hook here: the configured binary decides, which is how a real
-// server runs. Public mode (no users) — the admin API needs no token.
+// server runs. The harness gives every server the hook, naming a yt-dlp that
+// is not there (helpers/server-env.mjs), and the hook beats the config, so
+// this server has it taken out: `undefined` leaves the key out of its
+// environment. Public mode (no users) — the admin API needs no token.
 describe('discovery plug-ins · admin API · the configured binary', () => {
   let plain;
   let dir;
@@ -264,7 +267,7 @@ describe('discovery plug-ins · admin API · the configured binary', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-dpadmin2-'));
     plain = await startServer({
       dlnaMode: 'disabled', waitForScan: false,
-      env: { MSTREAM_TEST_DISCOVERY_NOOP_PLUGIN: '1' },
+      env: { MSTREAM_TEST_DISCOVERY_NOOP_PLUGIN: '1', MSTREAM_YTDLP_BIN: undefined },
       extraConfig: {
         discoveryPlugins: { youtube: { enabled: true, binary: path.join(dir, 'no-such-yt-dlp') }, 'noop-acquire': { enabled: true } },
         discoveryJobs: { stagingDir: path.join(dir, 'staging') },

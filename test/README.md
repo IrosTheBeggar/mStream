@@ -46,14 +46,29 @@ folders boot a server and/or generate fixtures, so they need:
 
 - **ffmpeg** at `bin/ffmpeg/` — used to synthesize the fixture library. A fresh
   git worktree won't have it; copy `bin/ffmpeg/` from your main checkout.
-  Test servers use that pair as it is: the harness
-  ([helpers/server.mjs](helpers/server.mjs)) and the suites that spawn their
-  own server point the installer's download mirror at a dead local port
-  ([helpers/server-env.mjs](helpers/server-env.mjs)), so nothing is fetched or
-  swapped in during a run. A new suite that spawns `cli-boot-wrapper.js` itself
-  has to spread `FFMPEG_OFFLINE_ENV` into its `env` too.
+  Test servers use that pair as it is, and download no other binary either: the
+  harness ([helpers/server.mjs](helpers/server.mjs)) and the suites that spawn
+  their own server point every installer's download base (ffmpeg, yt-dlp, the
+  sidecar, the player) at a dead local port
+  ([helpers/server-env.mjs](helpers/server-env.mjs)), so no binary is fetched or
+  swapped in during a run. The update check's release feed points at the same
+  dead port: a test server that stays up half a minute does not ask GitHub
+  whether a newer mStream is out. A test server also has no yt-dlp, whatever
+  the machine has, unless the suite brings a stand-in (`MSTREAM_YTDLP_BIN`). A
+  new suite that spawns `cli-boot-wrapper.js` itself has to spread
+  `NO_DOWNLOADS_ENV` into its `env` too.
 - **rust-parser** (optional) at `bin/rust-parser/` or `rust-parser/target/release/`.
   Scanner-parity tests skip cleanly when it's absent and fall back to the JS scanner.
+
+A test that needs a port takes it from [helpers/free-port.mjs](helpers/free-port.mjs):
+`findFreePort()` for a server it is about to start, `listenOnFreePort(server)`
+for a listener of its own, in place of `server.listen(0, '127.0.0.1')`. Node's
+`fetch` refuses to send a request to some ports, and an OS whose range of ports
+to hand out starts low hands those out too: the server boots, and the test
+cannot reach it. A listener that only `node:http` or a raw socket talks to is
+not affected. The list of those ports is the server's own, in
+`src/util/fetch-ports.js`: its loopback bridge to a federation peer is called
+with `fetch` too.
 
 ## Manual harnesses (opt-in)
 
@@ -67,3 +82,29 @@ npm run test:smoke:windows  # native-Windows Transmission / qBittorrent
 
 The two `test:smoke:*` harnesses need their daemons brought up first — see
 [smoke/README.md](smoke/README.md).
+
+## Writing to a running server's database
+
+A test that writes to the database of a server it has booted opens its
+connection as the server opens its own, with a 5 s busy timeout:
+
+```js
+const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
+```
+
+`node:sqlite` does not wait for a lock unless told to. The server, its scanner
+and its workers write when they have something to write, and a test's INSERT
+that meets their write lock fails at once with `database is locked`: rarely,
+and in whichever test happens to be writing at that moment.
+
+A transaction that reads before it writes also has to begin with
+`BEGIN IMMEDIATE`. Once a transaction has read, SQLite does not let it wait
+for the write lock: its first write fails at once, whatever the timeout, when
+another process holds the lock or has committed since the read (`transaction()`
+in [src/db/manager.js](../src/db/manager.js) follows the same rule).
+
+A connection that only reads is not exposed this way: a test server's
+databases are in WAL mode, where a reader does not wait for a writer. It says
+so with `{ readOnly: true }`. A connection opened on a harness server's
+`tmpDir` with neither option fails
+[unit/server-db-connections.test.mjs](unit/server-db-connections.test.mjs).

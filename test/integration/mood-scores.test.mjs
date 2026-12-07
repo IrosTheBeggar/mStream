@@ -76,7 +76,7 @@ let lib2Dir;
 const tokens = {};
 
 function plantScores(srv, table) {
-  const mdb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'));
+  const mdb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
   try {
     const ins = mdb.prepare(`
       INSERT INTO track_moods (track_id, ${HEADS.join(', ')})
@@ -419,7 +419,7 @@ describe('mood-scores: a deleted track', () => {
   test('its path answers null, like one that never existed', async () => {
     // What a rescan does when the file is gone: the tracks row goes, and
     // its track_moods row with it (ON DELETE CASCADE).
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
       const gone = mdb.prepare("DELETE FROM tracks WHERE filepath = 'Vosto/Untitled EP/01 - Sketch 1.mp3'").run();
       assert.equal(Number(gone.changes), 1);

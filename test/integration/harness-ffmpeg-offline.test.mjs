@@ -91,7 +91,7 @@ describe('test harness: a test server cannot fetch ffmpeg', { skip: isMusl && 'm
 // (`--boot-probe`, `--help` and a config that cannot parse never reach the
 // installer, so the suites that only run those are not servers here.)
 const BOOTS_A_SERVER = /cli-boot-wrapper\.js['"],\s*['"]-j['"]/;
-const SPREADS_THE_GUARD = /\.\.\.FFMPEG_OFFLINE_ENV\b/;
+const SPREADS_THE_GUARD = /\.\.\.NO_DOWNLOADS_ENV\b/;
 
 test('every suite that boots its own server spreads the same guard into its environment', () => {
   const suites = fs.readdirSync(TEST_ROOT, { recursive: true })
@@ -102,5 +102,5 @@ test('every suite that boots its own server spreads the same guard into its envi
 
   const unguarded = suites.filter(({ source }) => !SPREADS_THE_GUARD.test(source)).map(({ file }) => file);
   assert.deepEqual(unguarded, [],
-    'these spawn cli-boot-wrapper.js without ...FFMPEG_OFFLINE_ENV (test/helpers/server-env.mjs) in the env');
+    'these spawn cli-boot-wrapper.js without ...NO_DOWNLOADS_ENV (test/helpers/server-env.mjs) in the env');
 });
