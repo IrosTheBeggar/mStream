@@ -38,6 +38,10 @@
  *   - a speaker that becomes unavailable loses its stream, one that asks for
  *     another format gets it on the same stream, and one that this thread
  *     fell behind for is caught up from far enough ahead
+ *   - the group is told when a speaker begins to be sent audio, and when one
+ *     stops being sent it while the playback goes on: once for a stream, not
+ *     for every chunk, not for another format on the same stream, and not
+ *     for a stop the group asked for itself
  */
 
 import { describe, test as nodeTest } from 'node:test';
@@ -1909,6 +1913,73 @@ describe('multiroom scheduler: speakers that change', { timeout: 60_000 }, () =>
     await run(env, 100);
     assert.deepEqual(speaker.kinds(), ['start', 'end', 'start']);
     assert.ok(speaker.audio[sent].ts >= env.clock.us - 100_000 + SAFETY_LEAD_MS * 1000);
+  });
+
+  test('the group is told when a speaker begins to be sent audio, and when one stops while the playback goes on', async () => {
+    // The group's state says which of its speakers play. A speaker's first chunk goes out some time after
+    // whatever put it on the timeline (a tick later, an encoder's start later, when its socket has drained),
+    // so that moment is one the group has to hear of: `told` is what each speaker was at each telling.
+    const told = [];
+    const all = [];
+    const env = setup({ tracks: { '/a': { frames: 60 * SECOND, marker: 1 } }, order: ['/a'], hooks: { streaming: () => { told.push(all.map((speaker) => speaker.streaming)); } } });
+    const first = fakeSpeaker('first', { formats: [PCM, FLAC] });
+    all.push(first);
+    env.scheduler.add(first);
+    env.scheduler.start(env.first);
+    assert.deepEqual(told, [], 'nothing while the start is prepared');
+    await settle();
+    assert.deepEqual(told, [[true]], 'with its first chunk: it is on a stream by the time the group hears of it');
+    await run(env, 500);
+    assert.equal(told.length, 1, 'once for a stream, not for every chunk of it');
+
+    // One that joins a group that is playing: when its own first chunk goes out, not when it was added.
+    const late = fakeSpeaker('late');
+    late.backlog = SOCKET_HIGH_WATER_BYTES + 1;
+    all.push(late);
+    env.scheduler.add(late);
+    await run(env, 300);
+    assert.deepEqual([late.streaming, told.length], [false, 1], 'its socket is busy: nothing has been sent to it, and nothing is told');
+    late.backlog = 0;
+    await run(env, 100);
+    assert.deepEqual(told.slice(1), [[true, true]]);
+
+    // Another format on a stream that goes on is not a stream that began.
+    first.playerState.format = FLAC;
+    env.scheduler.changed(first);
+    await run(env, 3000);
+    assert.deepEqual(first.kinds(), ['start', 'start']);
+    assert.equal(told.length, 2);
+
+    // One that stops being ready loses its stream while the others play on, and has one again when it is back.
+    late.isReady = false;
+    env.scheduler.changed(late);
+    assert.deepEqual(told.slice(2), [[true, false]]);
+    late.isReady = true;
+    env.scheduler.changed(late);
+    await run(env, 100);
+    assert.deepEqual(told.slice(3), [[true, true]]);
+    // One that is taken out is told its stream is over, and the group that it is.
+    env.scheduler.remove(first);
+    assert.deepEqual(told.slice(4), [[false, true]]);
+    // One that was never sent anything had no stream to lose.
+    const silent = fakeSpeaker('silent');
+    silent.backlog = SOCKET_HIGH_WATER_BYTES + 1;
+    env.scheduler.add(silent);
+    await run(env, 100);
+    env.scheduler.remove(silent);
+    assert.equal(told.length, 5);
+    // A stop is the group's own doing: it is not told what it asked for.
+    env.scheduler.stop();
+    assert.equal(told.length, 5);
+    assert.deepEqual(late.kinds(), ['start', 'end', 'start', 'end']);
+    // And a group that does not care to hear has no such hook at all.
+    const plain = setup({ tracks: { '/a': { frames: 60 * SECOND, marker: 1 } }, order: ['/a'], hooks: { streaming: undefined } });
+    const alone = fakeSpeaker('alone');
+    plain.scheduler.add(alone);
+    plain.scheduler.start(plain.first);
+    await settle();
+    plain.scheduler.remove(alone);
+    assert.deepEqual([alone.kinds(), plain.scheduler.phase], [['start', 'end'], 'playing']);
   });
 
   test('one that was sent nothing yet is told nothing when it is removed, or when it all stops', async () => {

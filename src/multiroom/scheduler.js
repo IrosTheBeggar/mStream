@@ -198,6 +198,12 @@ function configOf(format, header) {
  *     finished(item, how) it has stopped ({ completed, playedFrames })
  *     failed(item, err)   it could not be decoded, or not to its end
  *     ended(why)          nothing is left to play (why.error when it gave up)
+ *     streaming()         a speaker has begun to be sent audio, or one has
+ *                         stopped being sent it while the playback goes on
+ *                         (optional). A speaker's first chunk goes out some
+ *                         time after whatever put it on the timeline: after a
+ *                         start, after it joined. Whoever shows which speakers
+ *                         play has to hear of that moment too
  *   createDecoder, createEncoder, timers   for the unit tests
  *
  * Returns:
@@ -607,7 +613,10 @@ export function createScheduler({
   /** End a speaker's stream, if it has one, and forget it. */
   function dropStream(stream) {
     streams.delete(stream.speaker);
-    if (stream.announced !== null && stream.speaker.open) { stream.speaker.streamEnd(); }
+    if (stream.announced !== null && stream.speaker.open) {
+      stream.speaker.streamEnd();
+      hooks.streaming?.();
+    }
     if (lanes.has(stream.lane) && streamsOn(stream.lane).length === 0) {
       closeLane(stream.lane);   // nobody is on it any more
     }
@@ -686,8 +695,10 @@ export function createScheduler({
       if (chunk.config.key !== stream.announced) {
         // The first chunk of its stream, or of another format on a stream
         // that goes on: every chunk from here is in this one.
+        const began = stream.announced === null;
         speaker.streamStart(chunk.config.player);
         stream.announced = chunk.config.key;
+        if (began) { hooks.streaming?.(); }
       }
       speaker.sendAudio(timestamp, chunk.data);
       stream.sent.push({ endUs: originUs + chunk.endUs, bytes: chunk.bytes });

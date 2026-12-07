@@ -65,6 +65,7 @@ import * as serverAudio from './state/server-audio.js';
 import * as multiroom from './state/multiroom.js';
 import * as multiroomApi from './api/multiroom.js';
 import * as multiroomControlApi from './api/multiroom-control.js';
+import * as multiroomPageApi from './api/multiroom-page.js';
 import * as albumArtApi from './api/album-art.js';
 import * as waveformApi from './api/waveform.js';
 import * as scanApi from './api/scan.js';
@@ -603,6 +604,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       return res.redirect(302, '/login');
     }
   });
+  // The page a group is played from (/group): the same gate, and `/group/`
+  // sent to `/group`. Who gets the page is decided behind the wall.
+  multiroomPageApi.setupGate(mstream);
   mstream.get('/login', (req, res, next) => {
     if (dbManager.getAllUsers().length === 0) {
       return res.redirect(302, '..');
@@ -688,6 +692,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // And what everything but a speaker uses: /api/v1/multiroom/*, behind the
   // auth wall above (and, for its one admin route, the admin gate).
   multiroomControlApi.setup(mstream);
+  // The page a group is played from: /group, the web app with the group
+  // player in the browser player's place.
+  multiroomPageApi.setup(mstream);
   sharedApi.setupAfterSecurity(mstream);
   federationApi.setup(mstream);
   federationDiscoveryApi.setup(mstream);

@@ -3846,6 +3846,107 @@ body.on-federated-server .side-nav-note {
   .ytdl-strip .ytdl-strip-all, .ytdl-strip .ytdl-strip-all:focus { min-height: 40px; margin: 0 -8px; padding: 0 8px; }
 }
 
+/* ── Speakers (alpha/speakers.js) and the group page's badge ─────────────────
+   Multiroom: the groups an account has and the speakers it can see. The
+   window's tokens on the page, as the Add from YouTube panel has them. Every
+   control is a real <button> or <input>; the kind rules name :focus too,
+   because Materialize paints a focused <button> teal. */
+.spk-panel {
+  --win: #2d333b; --card: #23282f; --well: #1a1e25; --btn: #363d47; --btn-h: #414957; --hover: #2c323c;
+  --div: #3a4149; --bord: #444c56; --field: #6b7482;
+  --t1: #f0f2f5; --t2: #dfe3ea; --t3: #b8bcc6; --t4: #a0a7b3;
+  --ink: #0f1216; --ok: #4fc27a; --warn: #f5a05b; --err: #e0616a; --errt: #ec8a90;
+  --src: #4fb8a8; --src-2: #5ec9b9;
+  display: flex; flex-direction: column; gap: 12px; padding: 0 12px 16px 6px;
+  color: var(--t2); font-size: 13px; line-height: 1.4; text-align: left;
+}
+.spk-panel :focus-visible { outline: 2px solid var(--src); outline-offset: 2px; }
+/* Where the keyboard rests when what it was on has gone (speakers.js): in the panel, with nothing to see */
+.spk-panel .spk-rest { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.spk-panel .spk-rest:focus, .spk-panel .spk-rest:focus-visible { outline: none; }
+.spk-card { padding: 12px 14px 4px; border-radius: 6px; background: var(--card); }
+.spk-panel .spk-title { margin: 0 0 2px; font-size: 10.5px; line-height: 1.4; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--t4); }
+.spk-panel .spk-help { margin: 0 0 8px; font-size: 12px; line-height: 1.45; color: var(--t4); }
+.spk-note { padding: 6px 0 8px; font-size: 12.5px; color: var(--t3); }
+.spk-panel > .spk-note { padding: 8px 14px; border-radius: 6px; background: var(--card); }
+.spk-note.is-warn { color: var(--warn); }
+.spk-note.is-ok { color: var(--ok); }
+/* One speaker, or one group: its name and tags, a line about it, its controls */
+.spk-row { padding: 10px 0; border-top: 1px solid var(--div); }
+.spk-row-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.spk-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--field); }
+.spk-row.is-playing .spk-dot { background: var(--ok); }
+.spk-row.is-offline .spk-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--field); }
+.spk-name { min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--t1); overflow-wrap: anywhere; }
+.spk-row.is-offline .spk-name { color: var(--t4); }
+.spk-tag {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 8px; background: var(--well); color: var(--t4);
+  font-size: 9.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap;
+}
+.spk-tag.is-here { background: rgba(79, 184, 168, .18); color: var(--src-2); }
+.spk-row-sub { margin: 2px 0 0 16px; font-size: 12px; color: var(--t4); overflow-wrap: anywhere; }
+.spk-row-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 8px 0 0 16px; }
+.spk-card > .spk-row-controls { margin: 0; padding-bottom: 10px; }
+.spk-card > .spk-row-controls.spk-new { padding-top: 10px; border-top: 1px solid var(--div); }
+.spk-panel > .spk-row-controls { margin: 0; }
+.spk-ask { margin-right: 4px; font-size: 12.5px; color: var(--t2); }
+.spk-btn, .spk-btn:focus {
+  display: inline-flex; align-items: center; justify-content: center; height: 32px; margin: 0; padding: 0 12px; box-sizing: border-box;
+  border: 0; border-radius: 4px; background: var(--btn); color: var(--t2); cursor: pointer;
+  font-family: inherit; font-size: 12.5px; font-weight: 600; line-height: 1; white-space: nowrap;
+}
+.spk-btn:hover { background: var(--btn-h); color: var(--t1); }
+.spk-btn.is-main, .spk-btn.is-main:focus { background: var(--src); color: var(--ink); }
+.spk-btn.is-main:hover { background: var(--src-2); color: var(--ink); }
+.spk-btn.is-danger, .spk-btn.is-danger:focus { background: var(--err); color: var(--ink); }
+.spk-btn.is-danger:hover { background: var(--errt); color: var(--ink); }
+/* Muted: the button that takes it off again reads as on */
+.spk-btn.is-on, .spk-btn.is-on:focus { background: transparent; box-shadow: inset 0 0 0 1px var(--warn); color: var(--warn); }
+.spk-btn.is-on:hover { background: var(--hover); color: var(--warn); }
+.spk-btn[aria-disabled="true"], .spk-btn[aria-disabled="true"]:hover { opacity: .6; cursor: progress; }
+.spk-input, .spk-input[type="text"] {
+  flex: 1 1 160px; min-width: 0; max-width: 320px; height: 32px; margin: 0; padding: 0 8px; box-sizing: border-box;
+  border: 1px solid var(--bord); border-radius: 4px; background: var(--well); color: var(--t1); font-size: 12.5px; box-shadow: none;
+}
+.spk-input[type="text"]:focus { outline: none; border-color: var(--src); box-shadow: none; }
+.spk-input::placeholder { color: var(--t4); opacity: 1; }
+/* A speaker's volume: Materialize styles every range, so each part is said again */
+.spk-panel input[type="range"].spk-volume {
+  -webkit-appearance: none; appearance: none; display: block; flex: 1 1 140px; min-width: 0; max-width: 260px; width: auto; height: 32px;
+  margin: 0; padding: 0; border: 0; border-radius: 4px; background: transparent; cursor: pointer;
+}
+.spk-panel input[type="range"].spk-volume::-webkit-slider-runnable-track { height: 4px; border: 0; border-radius: 2px; background: var(--bord); }
+.spk-panel input[type="range"].spk-volume::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; margin-top: -6px; border: 0; border-radius: 50%; background: var(--src); box-shadow: none; }
+.spk-panel input[type="range"].spk-volume::-moz-range-track { height: 4px; border: 0; border-radius: 2px; background: var(--bord); }
+.spk-panel input[type="range"].spk-volume::-moz-range-thumb { width: 16px; height: 16px; margin-top: 0; border: 0; border-radius: 50%; background: var(--src); box-shadow: none; }
+.spk-panel input[type="range"].spk-volume:focus { outline: none; }
+.spk-panel input[type="range"].spk-volume:focus-visible { outline: 2px solid var(--src); outline-offset: 2px; }
+/* (Materialize puts a teal halo round the thumb of a range the keyboard is on,
+   with more weight than the thumb rules above: the outline is this panel's.) */
+.spk-panel.spk-panel input[type="range"].spk-volume:focus:not(.active)::-webkit-slider-thumb { box-shadow: none; }
+.spk-panel.spk-panel input[type="range"].spk-volume:focus:not(.active)::-moz-range-thumb { box-shadow: none; }
+.spk-volume-value { flex: none; min-width: 26px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--t3); text-align: right; }
+/* Which group this page plays, where the visualizer's button is on the
+   player's own page (src/api/multiroom-page.js). Pressing it opens the
+   panel. A <button>: the :focus rule too, because Materialize paints a
+   focused button teal. */
+.group-mode-badge, .group-mode-badge:focus {
+  /* (its parent is a flex row: without align-self it is stretched to the row's height) */
+  display: inline-block; align-self: center; flex: 0 1 auto; min-width: 0; max-width: 100%; margin: 0; padding: 3px 10px; box-sizing: border-box;
+  border: 0; border-radius: 4px; background: #264679; color: #fff;
+  font-family: inherit; font-size: 11px; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; opacity: .9;
+}
+.group-mode-badge:hover, .group-mode-badge:focus-visible { opacity: 1; }
+.group-mode-badge:focus-visible { outline: 2px solid #4fb8a8; outline-offset: 2px; }
+.group-mode-badge:empty { display: none; }
+/* A phone: room to tap, and a field that does not make the page zoom */
+@media (max-width: 600px) {
+  .spk-panel { padding: 0 8px 16px 8px; }
+  .spk-btn, .spk-btn:focus { height: 40px; padding: 0 14px; }
+  .spk-input, .spk-input[type="text"] { height: 44px; max-width: none; font-size: 16px; }
+  .spk-panel input[type="range"].spk-volume { height: 44px; max-width: none; }
+}
+
 /* ── The Discover page (m.js discoveryPanel) ─────────────────────────────
    The history-seeded page in #browser: a gray configuration bar (the
    window, "More options" → the seed chips).

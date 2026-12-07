@@ -371,6 +371,15 @@ function scenario(execPath) {
     await step('a seek', '/seek', { positionMs: 20_000 }, 'stream/clear');
     const sought = await theGroup();
     assert.ok(sought.state === 'playing' && sought.positionMs >= 19_000 && sought.positionMs < 30_000, `after the seek it is at ${sought.positionMs} ms`);
+    // A seek may say which track it means. For any other than the one the group is on it is refused, and
+    // the group goes on where it was: a seek that was on its way while a track ended does not land in the
+    // next one. For the one it is on, it is a seek like any other.
+    const late = await as(PAUL).post(mr(`/groups/${group}/seek`), { positionMs: 1000, item: 'a-track-that-is-over' });
+    assert.deepEqual([late.status, late.body.error], [409, 'the group is on another track by now']);
+    const still = await theGroup();
+    assert.ok(still.current.id === sought.current.id && still.positionMs >= 19_000, `after a seek that was refused it is at ${still.positionMs} ms`);
+    await step('a seek that names its track', '/seek', { positionMs: 25_000, item: sought.current.id }, 'stream/clear');
+    assert.ok((await theGroup()).positionMs >= 24_000);
     // (The long track has to have been heard at all for its play to end as one that was skipped.)
     await sleep(1200);
     assert.deepEqual(await step('a skip', '/next', {}, 'stream/clear'), { ended: false });
@@ -571,7 +580,7 @@ function scenario(execPath) {
       // "Under a second" is the aim on a machine that is not starved. This bound only catches a hang.
       assert.ok(ms < SLOW, `${what} took ${ms} ms`);
     }
-    assert.equal(timings.length, 5);
+    assert.equal(timings.length, 6);
     for (const note of notes) { t.diagnostic(note); }
   });
 }

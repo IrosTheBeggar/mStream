@@ -435,7 +435,14 @@ const VUEPLAYERCORE = (() => {
   function asidePlay(owner, url, on) {
     const token = asideClaim(owner, on);
     const s = asideMainStats();
-    if (s && s.playing === true) {
+    if (typeof groupMode !== 'undefined') {
+      // On a group's page (/group) the "main player" is a queue that plays
+      // in every room of the group, for everyone who listens there. A clip
+      // on one phone does not pause all of that: it plays beside it, and
+      // what the group does meanwhile neither ends the clip nor is undone
+      // when the clip is over.
+      aside.mainWasPlaying = true;
+    } else if (s && s.playing === true) {
       aside.pausedMain = true;
       MSTREAMPLAYER.playPause();
     } else if (!aside.pausedMain) {
@@ -5291,6 +5298,13 @@ const VUEPLAYERCORE = (() => {
         VIZ.toggleDom();
       },
       toggleMute: function () {
+        // A player that keeps what the volume was itself says so (a group's
+        // page: this page's lastVol starts at 100, and "unmute" from a page
+        // that never muted would set every room of the group to full).
+        if (typeof MSTREAMPLAYER.toggleMute === 'function') {
+          MSTREAMPLAYER.toggleMute();
+          return;
+        }
         if (this.playerStats.volume === 0) {
           MSTREAMPLAYER.changeVolume(this.lastVol);
         } else {
@@ -5367,8 +5381,9 @@ const VUEPLAYERCORE = (() => {
     if (element === 'input' || element === 'textarea' || element === 'select' || target.isContentEditable) { return true; }
     // (and Add from YouTube's panel: its buttons, radios and menus are on
     // the page, not in a window — and its bar button and strip, which
-    // Space presses)
-    return typeof target.closest === 'function' && target.closest('.dmodal-shadow, .browse-keep, .browse-keep-tab, .browse-keep-more, .ytdl-panel, .ytdl-bar-btn, .ytdl-strip') !== null;
+    // Space presses; and the Speakers panel and a group page's badge, the
+    // same: Space on "Delete" presses Delete, it does not pause the house)
+    return typeof target.closest === 'function' && target.closest('.dmodal-shadow, .browse-keep, .browse-keep-tab, .browse-keep-more, .ytdl-panel, .ytdl-bar-btn, .ytdl-strip, .spk-panel, .group-mode-badge') !== null;
   }
 
   window.addEventListener("keydown", (event) => {

@@ -494,7 +494,7 @@ describe('multiroom control: the queue', LIMIT, () => {
     const top = (await env.as(PAUL).post(`/groups/${group}/queue/add`, { files: ['Music/d.flac'], at: 0 })).body.ids;
     const order = async () => (await env.as(PAUL).get(`/groups/${group}/queue`)).body.items.map((item) => item.title);
     assert.deepEqual(await order(), ['d', 'a', 'c', 'b']);
-    assert.deepEqual(env.engine.asked('queue.add').map((params) => [params.at, params.play]), [[undefined, false], ['next', false], [0, false]]);
+    assert.deepEqual(env.engine.asked('queue.add').map((params) => [params.at, params.play, params.start]), [[undefined, false, false], ['next', false, false], [0, false, false]]);
 
     // Asked to play them as well, on a server with no ffmpeg yet: nothing can be played, so nothing is queued.
     assert.deepEqual(await said(env.as(PAUL).post(`/groups/${group}/queue/add`, { files: ['Music/e.flac'], play: true })), [503, 'ffmpeg is not available on this server yet']);
@@ -514,6 +514,13 @@ describe('multiroom control: the queue', LIMIT, () => {
     assert.deepEqual((await env.as(PAUL).get(`/groups/${group}/queue`, { from: '2', limit: '500' })).body.items.map((item) => item.title), ['c'], 'what rides in the address is text');
     assert.equal((await env.as(PAUL).post(`/groups/${group}/queue/clear`, {})).status, 200);
     assert.deepEqual(await order(), []);
+
+    // Asked to start them if nothing was queued: that is the engine's to decide, and it is said to it as
+    // it was asked. Unlike `play` it refuses nothing: what cannot be played now (no ffmpeg here) is queued.
+    const started = await env.as(PAUL).post(`/groups/${group}/queue/add`, { files: ['Music/a.flac'], start: true });
+    assert.deepEqual([started.status, started.body.ids.length], [200, 1]);
+    assert.deepEqual([env.engine.asked('queue.add').at(-1).start, env.engine.asked('queue.add').at(-1).play], [true, false]);
+    assert.deepEqual(await order(), ['a']);
   });
 
   test('more than the engine takes in one request is refused before the engine hears of it', async () => {
@@ -540,6 +547,7 @@ describe('multiroom control: the queue', LIMIT, () => {
       ['queue/add', { files: ['Music/a.flac'], at: 'soon' }], ['queue/add', { files: ['Music/a.flac'], at: -1 }], ['queue/add', { files: ['Music/a.flac'], at: 1.5 }],
       ['queue/add', { files: ['Music/a.flac'], at: '0' }],
       ['queue/add', { files: ['Music/a.flac'], play: 'yes' }], ['queue/add', { files: ['Music/a.flac'], play: 'true' }],
+      ['queue/add', { files: ['Music/a.flac'], start: 'yes' }], ['queue/add', { files: ['Music/a.flac'], start: 1 }],
       ['queue/add', { files: ['Music/a.flac'], items: [{ file: '/etc/passwd', path: 'x' }] }],
       ['queue/remove', {}], ['queue/remove', { ids: [] }], ['queue/remove', { ids: 'x' }], ['queue/remove', { ids: ['a', 'a'] }], ['queue/remove', { ids: [''] }],
       ['queue/remove', { ids: many(1001) }], ['queue/remove', { ids: ['x'.repeat(129)] }],
@@ -547,6 +555,7 @@ describe('multiroom control: the queue', LIMIT, () => {
       ['queue/play', {}], ['queue/play', { id: '' }], ['queue/play', { id: 'x'.repeat(129) }], ['queue/clear', { all: true }],
       ['play', { positionMs: -1 }], ['play', { positionMs: 'soon' }], ['play', { positionMs: '5' }],
       ['seek', {}], ['seek', { positionMs: '5' }], ['seek', { positionMs: 12 * 3600 * 1000 + 1 }],
+      ['seek', { positionMs: 5, item: '' }], ['seek', { positionMs: 5, item: 7 }], ['seek', { positionMs: 5, item: 'x'.repeat(129) }], ['seek', { item: 'x' }],
       ['repeat', { mode: 'twice' }], ['repeat', {}], ['shuffle', { on: 1 }], ['shuffle', { on: 'true' }], ['shuffle', {}],
       ['volume', { volume: 101 }], ['volume', { volume: -1 }], ['volume', { volume: '30' }], ['volume', {}],
       ['pause', { now: true }], ['stop', { now: true }], ['next', { by: 2 }], ['previous', { by: 2 }],
@@ -588,6 +597,11 @@ describe('multiroom control: transport, modes and what the engine says back', LI
     assert.deepEqual(await sent('stop', undefined, 'stop'), [200, { group }]);
     assert.deepEqual(await sent('seek', { positionMs: 30_000 }, 'seek'), [200, { group, positionMs: 30_000 }]);
     assert.deepEqual([(await env.group(PAUL, group)).state, (await env.group(PAUL, group)).positionMs], ['paused', 30_000], 'a place in a track that is not playing is where it will start');
+    // A seek may say which track it means. It is passed on as it is, and the engine's "it is on another by now" is a 409.
+    const current = (await env.group(PAUL, group)).current.id;
+    assert.deepEqual(await sent('seek', { positionMs: 20_000, item: current }, 'seek'), [200, { group, positionMs: 20_000, item: current }]);
+    assert.deepEqual(await said(env.as(PAUL).post(`/groups/${group}/seek`, { positionMs: 1000, item: 'another-track' })), [409, 'the group is on another track by now']);
+    assert.equal((await env.group(PAUL, group)).positionMs, 20_000, 'and nothing was moved');
     assert.deepEqual(await sent('next', {}, 'next'), [200, { group }]);
     assert.equal((await env.group(PAUL, group)).current.title, 'b');
     assert.deepEqual(await sent('previous', {}, 'previous'), [200, { group }]);

@@ -421,6 +421,9 @@ function setBrowserRootPanel(panelName, showBar) {
   // Add from YouTube's panel is a Vue instance in #filelist: it goes with
   // the column (its draft stays for the next visit).
   if (typeof YTDLUI !== 'undefined') { YTDLUI.unmountPanel(); }
+  // The Speakers panel follows the server's state for as long as it is up:
+  // it lets go with the column (alpha/speakers.js).
+  if (typeof SPEAKERS !== 'undefined') { SPEAKERS.close(); }
   // The Auto DJ page's drawers (Seeds, Genres) belong to it: a view that
   // takes the column under one (a toast's Details, say: toasts sit above
   // its scrim) closes it, the keyboard left where it is.
@@ -781,6 +784,9 @@ async function queueAlbum(cardEl) {
       queueRow(peer, song.filepath, song.metadata || {});
     });
 
+    // (On a group's page a connected server's tracks are not queued, and the
+    // group player has said so: no "queued" on top of that.)
+    if (peer && typeof groupMode !== 'undefined') { return; }
     iziToast.success({
       title: t('toast.albumQueued'),
       message: t('toast.albumQueuedMessage', { count: response.length }),
@@ -828,6 +834,10 @@ async function init() {
     if (typeof MSTREAMPLAYER.statsInit === 'function') { MSTREAMPLAYER.statsInit(); }
     // The listening page (/stats) reads the same API; its nav entry follows the flag.
     document.getElementById('nav-stats').classList.toggle('super-hide', MSTREAMAPI.currentServer.stats < 2);
+    // Multiroom (the `multiroom` flag: false while it is off, else the
+    // API's generation): the Speakers panel's nav entry, alpha/speakers.js.
+    MSTREAMAPI.currentServer.multiroom = Number(response.multiroom) || 0;
+    document.getElementById('nav-speakers')?.classList.toggle('super-hide', MSTREAMAPI.currentServer.multiroom < 1);
     // Discovery capability — the now-playing Discover panel and its "From
     // the network", the Auto-DJ panel's sonic-similarity section, Sonic
     // Path's nav row.
@@ -893,7 +903,10 @@ async function init() {
   } catch (e) {}
 
   try{
-    if (typeof serverAudioMode === 'undefined' || serverAudioMode !== true) {
+    // Not on the server-audio page, and not on a group's page (/group): the
+    // queue there is the server's, and on a group's page it is shared.
+    // Opening the page must not put a playlist of this browser's over it.
+    if ((typeof serverAudioMode === 'undefined' || serverAudioMode !== true) && typeof groupMode === 'undefined') {
       VUEPLAYERCORE.livePlaylist.name = localStorage.getItem('live-playlist-auto-start') ? localStorage.getItem('live-playlist-auto-start') : false;
     }
 
@@ -4567,6 +4580,9 @@ function applyServerInfo(info) {
   VUEPLAYERCORE.setAdmin(admin);
   MSTREAMAPI.currentServer.username = info && info.user && typeof info.user.username === 'string' ? info.user.username : ytdlTokenUser();
   ytdlStart(MSTREAMAPI.currentServer.username);
+  // What the Speakers panel offers on a row depends on who this is: one
+  // that was opened before the answer came is drawn again.
+  if (typeof SPEAKERS !== 'undefined') { SPEAKERS.redraw(); }
   peerRecsSetEntry(peerRecsEntryNow() !== null);
 }
 

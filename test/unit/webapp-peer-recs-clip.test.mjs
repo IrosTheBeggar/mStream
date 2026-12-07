@@ -96,7 +96,9 @@ class FakeAudio {
 }
 FakeAudio.made = [];
 
-function makeClip({ plugins = [DEEZER], playing = false, answers = [], available = true } = {}) {
+// `group`: the page is a group's (/group, where `groupMode` is defined and the
+// main player is the group's shared queue).
+function makeClip({ plugins = [DEEZER], playing = false, answers = [], available = true, group = false } = {}) {
   FakeAudio.made = [];
   // the main player: playPause() toggles; its watcher is delivered by the
   // test, as Vue does — later, and only for a value that changed
@@ -124,6 +126,7 @@ function makeClip({ plugins = [DEEZER], playing = false, answers = [], available
     },
   };
   const body = `
+    ${group ? "const groupMode = { group: 'default' };" : ''}
     ${DECLS.map(vpModuleDecl).join('\n')}
     ${ASIDE_FNS.map(vpModuleFn).join('\n')}
     return {
@@ -220,6 +223,36 @@ describe('the aside player: one element, the main player paused once and resumed
     h.vm.clipStop('user');
     await h.step();
     assert.deepEqual(h.player.toggles, []);
+  });
+
+  test('on a group\'s page the main player is everyone\'s: a clip plays beside it, never pauses it, and is not ended by it', async () => {
+    // /group (assets/js/mstream.group-player.js): MSTREAMPLAYER.playPause() there pauses the group in every
+    // room, for everyone who listens. A 30-second clip on one phone is no reason for that.
+    const h = makeClip({ playing: true, answers: [ok(SIGNAL), ok(HARBOR)], group: true });
+    await h.vm.clipStart(SIGNAL);
+    await h.step();
+    assert.deepEqual([h.c.status, h.player.toggles, h.player.playerStats.playing, h.el().paused], ['playing', [], true, false], 'the group plays on, and the clip plays beside it');
+    // Somebody else pauses the group and starts it again meanwhile: that is none of the clip's business.
+    h.player.playerStats.playing = false;
+    await h.step();
+    await h.userPlays();
+    assert.deepEqual([h.c.status, h.el().paused], ['playing', false], 'a group that starts does not end the clip');
+    // A hand-off, an end and a stop: the group is not touched by any of them.
+    await h.vm.clipStart(HARBOR);
+    await h.step();
+    h.el().fire('ended');
+    await h.step();
+    h.vm.clipStop('user');
+    await h.step();
+    assert.deepEqual([h.player.toggles, h.player.playerStats.playing, h.c.status], [[], true, 'idle']);
+    // A group that is paused when the clip starts is left paused when it ends (nothing to "resume").
+    const quiet = makeClip({ playing: false, answers: [ok(SIGNAL)], group: true });
+    await quiet.vm.clipStart(SIGNAL);
+    await quiet.step();
+    quiet.el().fire('ended');
+    await quiet.step();
+    assert.deepEqual([quiet.player.toggles, quiet.c.status], [[], 'idle']);
+    // (And on the player's own page it is as it was: the tests around this one.)
   });
 
   test('a session ends by itself once nobody carries it on: a clip played out, a none, a refused play — each resumes the main player once', async () => {
