@@ -1,0 +1,18 @@
+{
+  "package": "@sendspin/sendspin-js",
+  "version": "6.1.0",
+  "bundled": {
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0"
+  },
+  "leftOut": [
+    "opus-encdec"
+  ],
+  "changed": [
+    "the address it connects to is written to the console without its query, which carries the login"
+  ],
+  "builder": "bun 1.4.4",
+  "sha256": "548682dd8c6de2e5e3a208a19a60ec4231633370e7fdb88f6d4076df11a1e94b",
+  "bytes": 195006
+}

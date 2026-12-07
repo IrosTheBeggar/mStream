@@ -19,6 +19,8 @@
  *   - a speaker that becomes unavailable, or leaves, sits alone until the next
  *     start of playback; one that connects or is added while a group plays
  *     joins it; one whose connection closes is simply gone
+ *   - the state says a speaker plays from the moment it is sent audio: that
+ *     moment is a change of its own, told and not saved
  *   - a group nobody listens to is paused after a while, where its last
  *     listener left, and what played to nobody is not reported as played
  *   - the only listener stepping out pauses the group at once
@@ -38,7 +40,7 @@ import {
   MAX_SPEAKERS_PER_ACCOUNT, MAX_KNOWN_SPEAKERS,
 } from '../../src/multiroom/groups.js';
 import { MAX_ITEMS } from '../../src/multiroom/queue.js';
-import { createScheduler, TICK_MS, MIN_LEAD_MS, COMMIT_MS } from '../../src/multiroom/scheduler.js';
+import { createScheduler, TICK_MS, MIN_LEAD_MS, COMMIT_MS, SOCKET_HIGH_WATER_BYTES } from '../../src/multiroom/scheduler.js';
 import { fakeClock, fakeTimers, fakeLibrary, fakeEncoders, fakeConnection, fakeStore, settle, readFrame, violations, FLAC } from '../helpers/multiroom-fakes.mjs';
 
 /**
@@ -74,7 +76,8 @@ function setup({ saved = undefined, broken = [] } = {}) {
   // `wall` is the time of day, which a test may move on; `brokenStart` makes a scheduler's start() throw, and
   // `mistake` makes the next event the groups send throw, once: a mistake somewhere in what a hook does.
   // `tracks` is what the library can decode, by file: a test may break one that played a moment ago.
-  const env = { clock, timers, tracks, library, encoders, store, events, logs, ffmpeg: '/the/ffmpeg', wall: WALL, brokenStart: false, mistake: false };
+  // `schedulers` is every scheduler a group has made, with the hooks it was given: [{ scheduler, hooks }].
+  const env = { clock, timers, tracks, library, encoders, store, events, logs, ffmpeg: '/the/ffmpeg', wall: WALL, brokenStart: false, mistake: false, schedulers: [] };
   env.groups = createGroups({
     clock, store, timers,
     wallClock: () => env.wall,
@@ -89,6 +92,7 @@ function setup({ saved = undefined, broken = [] } = {}) {
     ffmpegPath: () => env.ffmpeg,
     scheduler: (options) => {
       const scheduler = createScheduler({ ...options, timers, createDecoder: library.createDecoder, createEncoder: encoders.createEncoder });
+      env.schedulers.push({ scheduler, hooks: options.hooks });
       const start = scheduler.start;
       scheduler.start = (first) => {
         if (env.brokenStart) { throw new Error('the scheduler could not start'); }
@@ -617,6 +621,37 @@ describe('multiroom groups: play, pause, stop', { timeout: 60_000 }, () => {
     assert.throws(() => env.ask('play', { group, positionMs: -5 }), /positionMs/);
     const empty = env.ask('group.create', { owner: 'paul', name: 'Empty' }).group;
     assert.throws(() => env.ask('seek', { group: empty, positionMs: 0 }), /the queue is empty/);
+  });
+
+  test('a seek that says which track it means is refused once the group is on another: it does not land in the next', async () => {
+    const env = setup();
+    const { group, connections: [kitchen], ids: [a, b] } = await playing(env);
+    await run(env, 1000);
+    env.ask('seek', { group, positionMs: 4000, item: a });
+    await settle();
+    assert.equal(env.group(group).positionMs, 4000);
+    // The group goes on to the next track (a skip, here; a track that ends by itself is the same). What was
+    // meant for the one before is not done to this one: a request that was on its way is too late, and says so.
+    env.ask('next', { group });
+    await settle();
+    assert.equal(env.group(group).current.id, b);
+    const told = kitchen.log.length;
+    const rev = env.groups.rev;
+    assert.throws(() => env.ask('seek', { group, positionMs: 9000, item: a }), (err) => err.message === 'the group is on another track by now' && err.reason === 'conflict');
+    assert.deepEqual([env.group(group).current.id, kitchen.log.length, env.groups.rev], [b, told, rev], 'nothing was done, and nothing said');
+    assert.ok(env.group(group).positionMs < 1000, 'the next track plays on from its start');
+    // For the track it is on: done. With no track named: whichever is current, as before.
+    env.ask('seek', { group, positionMs: 3000, item: b });
+    env.ask('seek', { group, positionMs: 2000 });
+    await settle();
+    assert.equal(env.group(group).positionMs, 2000);
+    // At rest the same.
+    env.ask('pause', { group });
+    assert.throws(() => env.ask('seek', { group, positionMs: 1000, item: a }), /another track/);
+    env.ask('seek', { group, positionMs: 1000, item: b });
+    assert.deepEqual([env.group(group).state, env.group(group).positionMs], ['paused', 1000]);
+    // Something that is no id is not the track the group is on.
+    for (const item of [null, 5, '', {}]) { assert.throws(() => env.ask('seek', { group, positionMs: 0, item }), /another track/); }
   });
 
   test('next and previous: a skip while playing, and only the place at rest', async () => {
@@ -1186,6 +1221,71 @@ describe('multiroom groups: speakers that come, go and step out', { timeout: 60_
     await run(env, 2500);
     assert.ok(kitchen.audio.length > sent, 'the other one plays on');
     assert.equal(lastAudio(kitchen).marker, MARKER.b);
+  });
+
+  test('the state says a speaker plays from the moment it is sent audio, not from when something next changes', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    await run(env, 1000);
+    const of = (event, id) => event.state.speakers.find((speaker) => speaker.id === id);
+    // One that joins while the group plays, and whose first chunk is a while in coming: its socket is busy.
+    // (For a real one it is an encoder's start, or a tick: later, either way, than the state that tells of its coming.)
+    const hall = connect(env, 'hall', { requested: group });
+    hall.backlog = SOCKET_HIGH_WATER_BYTES + 1;
+    await run(env, 500);
+    assert.equal(env.timers.fire(STATE_EVENT_DELAY_MS), 1);
+    const coming = env.happened('state').at(-1);
+    assert.deepEqual([of(coming, 'hall').connected, of(coming, 'hall').playing, of(coming, 'kitchen').playing], [true, false, true], 'the state that told of its coming: connected, and sent nothing yet');
+    assert.equal(coming.rev, env.groups.rev, 'and nothing has changed since');
+    assert.equal(env.timers.fire(STATE_EVENT_DELAY_MS), 0);
+    hall.backlog = 0;
+    await run(env, 300);
+    assert.equal(hall.kinds().at(-1), 'start');
+    assert.equal(env.timers.fire(STATE_EVENT_DELAY_MS), 1, 'its audio began: that is a change, and whoever follows the state hears of it');
+    const begun = env.happened('state').at(-1);
+    assert.ok(begun.rev > coming.rev);
+    assert.equal(of(begun, 'hall').playing, true, 'a page that shows the speakers no longer says "ready" of one that plays');
+    // It is said, not saved: nothing that is kept has changed.
+    const study = connect(env, 'study', { requested: group });
+    study.backlog = SOCKET_HIGH_WATER_BYTES + 1;
+    await run(env, 300);
+    env.timers.fire(STATE_EVENT_DELAY_MS);
+    const saves = env.store.saves;
+    study.backlog = 0;
+    await run(env, 300);
+    assert.equal(env.timers.fire(STATE_EVENT_DELAY_MS), 1);
+    assert.equal(of(env.happened('state').at(-1), 'study').playing, true);
+    assert.equal(env.store.saves, saves, 'the moment a stream begins is not written down');
+  });
+
+  test('a scheduler the group has let go of is not heard when it tells of a stream', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    await run(env, 500);
+    env.timers.fire(STATE_EVENT_DELAY_MS);
+    const [{ hooks }] = env.schedulers;
+    // While it is the group's, what it tells is a change.
+    const rev = env.groups.rev;
+    hooks.streaming();
+    assert.equal(env.groups.rev, rev + 1);
+    assert.equal(env.timers.fire(STATE_EVENT_DELAY_MS), 1);
+    // Paused: the group has no scheduler, and the one it had is nobody's.
+    env.ask('pause', { group });
+    env.timers.fire(STATE_EVENT_DELAY_MS);
+    const paused = env.groups.rev;
+    hooks.streaming();
+    assert.equal(env.groups.rev, paused, 'nothing has changed');
+    assert.equal(env.timers.fire(STATE_EVENT_DELAY_MS), 0, 'and nobody is told that something has');
+    // Played again, with a scheduler of its own: the first one is still nobody's.
+    env.ask('play', { group });
+    await settle();
+    env.timers.fire(STATE_EVENT_DELAY_MS);
+    assert.equal(env.schedulers.length, 2);
+    const again = env.groups.rev;
+    hooks.streaming();
+    assert.equal(env.groups.rev, again);
+    env.schedulers[1].hooks.streaming();
+    assert.equal(env.groups.rev, again + 1);
   });
 
   test('one that reports its state later is not sent a stream before', async () => {
@@ -1851,6 +1951,76 @@ describe('multiroom groups: the queue, while it plays and while it does not', { 
     // Asked only to queue them, it does: that needs no ffmpeg.
     quiet.ask('queue.add', { group: other, items: [item('a')] });
     assert.deepEqual([quiet.group(other).queue.size, quiet.group(other).state], [1, 'stopped']);
+  });
+
+  test('added with start: the first plays only if nothing was queued, and a group that cannot begin is queued to in silence', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = connect(env, 'kitchen', { requested: group });
+    // Into an empty queue: what a browser's own player does with the first track of a list.
+    const [a] = env.ask('queue.add', { group, items: [item('a'), item('b')], start: true }).ids;
+    assert.equal(env.group(group).queue.rev, 2, 'one change to the queue, as with play');
+    await settle();
+    assert.deepEqual([env.group(group).state, env.group(group).current.id], ['playing', a]);
+    assert.deepEqual(readFrame(kitchen.audio[0].data), { marker: MARKER.a, index: 0 });
+    // Into a queue that has tracks: they are queued, and what plays goes on. (Two pages that
+    // queue at the same moment both say `start`: the second must not cut the first one off.)
+    const cuts = kitchen.kinds().filter((kind) => kind === 'clear').length;
+    env.ask('queue.add', { group, items: [item('c')], start: true });
+    await settle();
+    assert.deepEqual([env.group(group).state, env.group(group).current.id, env.group(group).queue.size], ['playing', a, 3]);
+    assert.equal(kitchen.kinds().filter((kind) => kind === 'clear').length, cuts, 'nothing was cut off');
+    // Nor into one that is stopped with tracks in it: `start` is for an empty queue, `play` for any.
+    env.ask('stop', { group });
+    await settle();
+    env.ask('queue.add', { group, items: [item('c')], start: true });
+    await settle();
+    assert.deepEqual([env.group(group).state, env.group(group).queue.size], ['stopped', 4]);
+    // Emptied, it starts again. Only `true` is a yes; and with `play` as well it starts once, as `play` does.
+    env.ask('queue.clear', { group });
+    env.ask('queue.add', { group, items: [item('a')], start: 'yes' });
+    assert.equal(env.group(group).state, 'stopped');
+    env.ask('queue.clear', { group });
+    const [again] = env.ask('queue.add', { group, items: [item('b'), item('c')], start: true, play: true }).ids;
+    await settle();
+    assert.deepEqual([env.group(group).state, env.group(group).current.id], ['playing', again]);
+
+    // A group that cannot be started now is not refused its tracks, as it is with `play`: they
+    // are queued, and it stays silent. With no ffmpeg:
+    const quiet = setup();
+    quiet.ffmpeg = null;
+    const other = quiet.ask('group.default', { user: 'paul' }).group;
+    assert.equal(quiet.ask('queue.add', { group: other, items: [item('a')], start: true }).ids.length, 1);
+    assert.deepEqual([quiet.group(other).queue.size, quiet.group(other).state], [1, 'stopped']);
+    // And with as many groups playing as may play at once:
+    const busy = setup();
+    const made = [];
+    for (let i = 0; i < MAX_PLAYING + 1; i++) {
+      const created = busy.ask('group.create', { owner: 'paul', name: `Room ${i}` }).group;
+      if (i < MAX_PLAYING) { busy.ask('queue.add', { group: created, items: [item('long')], play: true }); }
+      made.push(created);
+    }
+    assert.equal(busy.ask('queue.add', { group: made.at(-1), items: [item('a')], start: true }).ids.length, 1);
+    assert.deepEqual([busy.group(made.at(-1)).queue.size, busy.group(made.at(-1)).state], [1, 'stopped']);
+    // One of them stops: the next empty queue that is added to starts.
+    busy.ask('stop', { group: made[0] });
+    busy.ask('queue.clear', { group: made.at(-1) });
+    busy.ask('queue.add', { group: made.at(-1), items: [item('a')], start: true });
+    assert.equal(busy.group(made.at(-1)).state, 'playing');
+
+    // Shuffled: the first of them as they were asked for is the one that plays, wherever the shuffle
+    // puts the others. And with a place: in an empty queue every place is the first.
+    const mixed = setup();
+    for (const [name, extra] of [['Shuffled', {}], ['Next', { at: 'next' }], ['Top', { at: 0 }]]) {
+      const made_ = mixed.ask('group.create', { owner: 'paul', name }).group;
+      if (name === 'Shuffled') { mixed.ask('shuffle', { group: made_, on: true }); }
+      const [first] = mixed.ask('queue.add', { group: made_, items: [item('a'), item('b'), item('c')], start: true, ...extra }).ids;
+      await settle();
+      assert.deepEqual([mixed.group(made_).state, mixed.group(made_).current.id, mixed.group(made_).queue.size], ['playing', first, 3], name);
+    }
+    env.groups.stopAll();
+    busy.groups.stopAll();
+    mixed.groups.stopAll();
   });
 
   test('an edit that does not touch what is about to play is not heard', async () => {

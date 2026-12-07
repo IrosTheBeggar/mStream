@@ -8025,7 +8025,11 @@ paths:
     post:
       tags: [Multiroom]
       summary: Seek in the current track
-      description: While it plays the speakers go on from there at once. At rest, it is where the group will start.
+      description: >-
+        While it plays the speakers go on from there at once. At rest, it is where the group will start.
+        A place is a place in a track: a client that says which track it means (`item`) is refused with a
+        409 when the group has gone on to another one by the time the request arrives, so that a seek which
+        was on its way while a track ended does not land in the next.
       parameters:
         - { $ref: "#/components/parameters/MultiroomGroupId" }
       requestBody:
@@ -8037,6 +8041,7 @@ paths:
               required: [positionMs]
               properties:
                 positionMs: { type: number, minimum: 0, maximum: 43200000, description: "Kept inside the track where its length is known." }
+                item: { type: string, description: "The id of the queue item the place is in (the state's `current.id`). Left out: whichever track is current when the request arrives." }
       responses:
         "200": { $ref: "#/components/responses/EmptySuccess" }
         "400": { $ref: "#/components/responses/MultiroomBadRequest" }
@@ -8171,7 +8176,11 @@ paths:
         With `play`, the request is done whole or not at all: when nothing
         can be played now (the server has no ffmpeg yet, 16 groups are
         playing already) nothing is queued either, so asking again does not
-        queue the tracks twice.
+        queue the tracks twice. With `start`, the first of them is played
+        only if the queue was empty, which is what a player does with a track
+        put into an empty list; the server decides it, so two clients that
+        queue at the same moment do not start over each other. A group that
+        cannot be started right now gets its tracks all the same.
       parameters:
         - { $ref: "#/components/parameters/MultiroomGroupId" }
       requestBody:
@@ -8194,6 +8203,7 @@ paths:
                     - { type: integer, minimum: 0 }
                     - { type: string, enum: [next] }
                 play: { type: boolean, default: false, description: "Play the first of them now." }
+                start: { type: boolean, default: false, description: "Play the first of them if the queue was empty. Never refused: a group that cannot be started now is queued to in silence. `play` goes before it." }
       responses:
         "200":
           description: What was queued, and what was not.

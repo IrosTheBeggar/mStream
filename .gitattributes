@@ -1,3 +1,12 @@
 # Shell scripts must stay LF-only: CRLF endings from Windows checkouts
 # break the shebang line when they're exec'd inside Linux containers.
 *.sh text eol=lf
+
+# The vendored Sendspin client and what describes it are held to a hash
+# (sendspin.manifest.json; test/unit/vendored-sendspin.test.mjs). They are
+# written by scripts/vendor-sendspin.mjs and are never converted on the way
+# in or out: a checkout that turns their line endings into CRLF would no
+# longer hold the bytes the manifest names.
+webapp/assets/js/lib/sendspin.js -text
+webapp/assets/js/lib/sendspin.manifest.json -text
+webapp/assets/js/lib/sendspin.LICENSE.txt -text

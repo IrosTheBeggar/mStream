@@ -562,6 +562,15 @@ export function createGroups({
         g.error = { item: item.id, message: publicReason(err) };
         changed({ save: false });
       },
+      streaming() {
+        // The state says of every speaker whether it is being sent audio
+        // (`playing`), and that begins a moment after the change that led to
+        // it: a speaker that joined a group which was playing was "connected,
+        // not playing" in the state that told of its coming, and stayed so
+        // for whoever follows the state until something else changed.
+        if (stale()) { return; }
+        changed({ save: false });
+      },
       ended({ error }) {
         if (stale()) { return; }
         if (g.grace !== null) {
@@ -635,10 +644,17 @@ export function createGroups({
     changed();
   }
 
+  /** Why this group cannot be started now, as [sentence, reason]; null when it can. */
+  function cannotBegin(g) {
+    if (typeof ffmpegPath() !== 'string') { return ['ffmpeg is not available on this server yet', 'unavailable']; }
+    if (g.state !== 'playing' && playingCount() >= MAX_PLAYING) { return [`${MAX_PLAYING} groups are playing already`, 'conflict']; }
+    return null;
+  }
+
   /** Can this group be started now? Asked before anything is changed for it: a request is done whole or not at all. */
   function mayBegin(g) {
-    if (typeof ffmpegPath() !== 'string') { fail('ffmpeg is not available on this server yet', 'unavailable'); }
-    if (g.state !== 'playing' && playingCount() >= MAX_PLAYING) { fail(`${MAX_PLAYING} groups are playing already`, 'conflict'); }
+    const why = cannotBegin(g);
+    if (why !== null) { fail(why[0], why[1]); }
   }
 
   /** From rest to playing, at this frame of this track. */
@@ -867,11 +883,18 @@ export function createGroups({
       // anything is queued. (It used to queue them and then refuse, and a
       // client that tried again had them twice.)
       if (params.play === true) { mayBegin(g); }
+      // `start`: play the first of them if nothing was queued, which is what
+      // a browser's own player does with a track put into an empty list. It
+      // is decided here, where the queue is, and not by the page that asks:
+      // two pages that queue at the same moment do not start over each
+      // other. A group that cannot begin right now is not refused its
+      // tracks: they are queued, and it stays silent.
+      const starts = params.play !== true && params.start === true && g.queue.size === 0 && cannotBegin(g) === null;
       // While it plays, a shuffled track lands after what the scheduler has
       // taken already: before it, the audio would have to be prepared again.
       const after = g.state === 'playing' ? g.scheduler.committed().at(-1) ?? null : null;
       const ids = asked(() => g.queue.add(params.items, { at: params.at ?? null, after }));
-      if (params.play === true) {
+      if (params.play === true || starts) {
         g.queueRev += 1;
         changed();
         begin(g, g.queue.get(ids[0]), 0);
@@ -946,6 +969,12 @@ export function createGroups({
     seek: (params) => {
       const g = groupOf(params);
       const item = currentItem(g) ?? fail('the queue is empty', 'conflict');
+      // A place is a place in a track. Whoever says which track they mean is
+      // refused when the group has gone on to another: a seek that was on its
+      // way while a track ended would land in the next one, at a place nobody
+      // asked for there. (A seek key that was held down ran through a queue
+      // that way, a track to a request.)
+      if (params.item !== undefined && params.item !== item.id) { fail('the group is on another track by now', 'conflict'); }
       const frame = frameIn(item, positionOf(params.positionMs));
       if (g.state === 'playing') {
         jump(g, item, frame, 'seek');

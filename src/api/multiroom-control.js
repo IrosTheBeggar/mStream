@@ -98,6 +98,22 @@ export const owns = (user, speaker) => speaker.user === user.username;
 export const mayPlace = (user, speaker) => user.admin === true || owns(user, speaker);
 
 /**
+ * The account behind a request, or a 403 for what is not one: a
+ * remote-control guest, a shared-playlist link, a federation credential, a
+ * request with no account at all. Every multiroom route starts here, and so
+ * does the page a group is played from (multiroom-page.js).
+ */
+export function accountOf(req) {
+  const user = req.user;
+  if (!user || typeof user.username !== 'string' || user.username === '' || user.federation === true) { throw new WebError('Forbidden', 403); }
+  if (user.jukebox === true) { throw new WebError('not available in a jukebox session', 403); }
+  // A shared-playlist link is for the tracks of one playlist. Which paths it may ask for is the
+  // wall's to decide; these routes are refused here as well, whatever the wall made of it.
+  if (req.sharedPlaylistId !== undefined) { throw new WebError('Forbidden', 403); }
+  return user;
+}
+
+/**
  * The state as this account may see it: its own groups, its own speakers and
  * the speakers in its groups. An admin sees all of it.
  */
@@ -124,7 +140,8 @@ const SCHEMAS = Object.freeze({
   name: Joi.object({ name: Joi.string().min(1).max(256).required() }),
   speakers: Joi.object({ add: ids.default([]), remove: ids.default([]) }),
   play: Joi.object({ positionMs: position }),
-  seek: Joi.object({ positionMs: position.required() }),
+  // `item`: the track the place is in. A seek that names one is refused when the group is on another by then.
+  seek: Joi.object({ positionMs: position.required(), item: id }),
   repeat: Joi.object({ mode: Joi.string().valid('off', 'one', 'all').required() }),
   shuffle: Joi.object({ on: Joi.boolean().strict().required() }),
   volume: Joi.object({ volume: number().min(0).max(100).required() }),
@@ -134,6 +151,7 @@ const SCHEMAS = Object.freeze({
     files: Joi.array().items(Joi.string().min(1).max(1024)).min(1).max(MAX_FILES).required(),
     at: Joi.alternatives().try(number().integer().min(0), Joi.string().valid('next')),
     play: Joi.boolean().strict().default(false),
+    start: Joi.boolean().strict().default(false),
   }),
   remove: Joi.object({ ids: ids.min(1).required() }),
   move: Joi.object({ id: id.required(), to: number().integer().min(0).required() }),
@@ -166,17 +184,7 @@ export function createControl(overrides = {}) {
   const deps = { ...defaultDeps, ...overrides };
   const downSaid = new Map();   // why the engine could not be asked → when that was last logged
   const holds = new Set();      // answers held back a moment: each a function that ends its hold now
-
-  /** The account behind a request, or a 403 for what is not one. */
-  function who(req) {
-    const user = req.user;
-    if (!user || typeof user.username !== 'string' || user.username === '' || user.federation === true) { throw new WebError('Forbidden', 403); }
-    if (user.jukebox === true) { throw new WebError('not available in a jukebox session', 403); }
-    // A shared-playlist link is for the tracks of one playlist. Which paths it may ask for is the
-    // wall's to decide; these routes are refused here as well, whatever the wall made of it.
-    if (req.sharedPlaylistId !== undefined) { throw new WebError('Forbidden', 403); }
-    return user;
-  }
+  const who = accountOf;
 
   /** The engine could not be asked: the reason for the log, one sentence for the client. */
   function unavailable(cmd, err) {
@@ -383,14 +391,14 @@ export function createControl(overrides = {}) {
       res.json(await ask('queue.get', { group: group.id, from, limit }));
     });
     app.post(`${PREFIX}/groups/:gid/queue/add`, async (req, res) => {
-      const { files, at, play } = read(SCHEMAS.add, bodyOf(req));
+      const { files, at, play, start } = read(SCHEMAS.add, bodyOf(req));
       const { user, group } = await groupFor(req);
       const { items, skipped } = await deps.resolve(files, user);
       // Nothing of it can be played: the queue is as it was, and the answer says why for each.
       if (items.length === 0) { return res.json({ ids: [], skipped }); }
       // Measured as it goes to the engine: more than its line takes would never be answered.
       if (Buffer.byteLength(JSON.stringify(items), 'utf8') > MAX_ADD_BYTES) { throw new WebError('that is more than one request can queue: send fewer tracks at a time', 400); }
-      const { ids: added } = await ask('queue.add', { group: group.id, items, at, play });
+      const { ids: added } = await ask('queue.add', { group: group.id, items, at, play, start });
       return res.json({ ids: added, skipped });
     });
     app.post(`${PREFIX}/groups/:gid/queue/remove`, groupCommand('queue.remove', SCHEMAS.remove));
