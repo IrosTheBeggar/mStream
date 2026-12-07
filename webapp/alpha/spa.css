@@ -3884,6 +3884,13 @@ body.on-federated-server .side-nav-note {
   font-size: 9.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap;
 }
 .spk-tag.is-here { background: rgba(79, 184, 168, .18); color: var(--src-2); }
+.spk-tag.is-invited { background: transparent; box-shadow: inset 0 0 0 1px var(--warn); color: var(--warn); }
+/* A group's invite: what it lets a guest do, the QR code of the link, the link. */
+.spk-invite { margin: 8px 0 0 16px; }
+.spk-panel .spk-invite .spk-help { margin: 0 0 8px; }
+.spk-qr { display: inline-block; padding: 8px; border-radius: 6px; background: #fff; line-height: 0; }
+.spk-qr svg { display: block; width: 176px; height: 176px; }
+.spk-invite-link, .spk-invite-link:visited { display: block; margin-top: 8px; font-size: 12.5px; line-height: 1.4; color: var(--src-2); overflow-wrap: anywhere; user-select: all; }
 .spk-row-sub { margin: 2px 0 0 16px; font-size: 12px; color: var(--t4); overflow-wrap: anywhere; }
 .spk-row-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 8px 0 0 16px; }
 .spk-card > .spk-row-controls { margin: 0; padding-bottom: 10px; }

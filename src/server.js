@@ -66,6 +66,7 @@ import * as multiroom from './state/multiroom.js';
 import * as multiroomApi from './api/multiroom.js';
 import * as multiroomControlApi from './api/multiroom-control.js';
 import * as multiroomPageApi from './api/multiroom-page.js';
+import * as multiroomGuestApi from './api/multiroom-guest.js';
 import * as albumArtApi from './api/album-art.js';
 import * as waveformApi from './api/waveform.js';
 import * as scanApi from './api/scan.js';
@@ -73,7 +74,7 @@ import * as lyricsApi from './api/lyrics.js';
 import * as lyricsLrclib from './api/lyrics-cache.js';
 import * as backupApi from './api/backup.js';
 import * as backupManager from './backup/manager.js';
-import { classifyError } from './util/web-error.js';
+import { classifyError, urlForLog } from './util/web-error.js';
 import { isAdminAllowed } from './util/admin-network.js';
 import { listenBridge, localSocketPath } from './util/bridge-listener.js';
 import { setBridgeTarget, setBridgeFallback } from './state/iroh-common.js';
@@ -624,6 +625,10 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   mstream.use('/', express.static(config.program.webAppDirectory));
 
   // Public APIs
+  // A guest of a multiroom group has no login: its page (/remote/<code>) and
+  // the trade of its code for a guest token. Before the jukebox's own
+  // /remote/<code>, which takes what is not an invite's code.
+  multiroomGuestApi.setupBeforeAuth(mstream);
   remoteApi.setupBeforeAuth(mstream, server);
   await sharedApi.setupBeforeSecurity(mstream);
   // DLNA routes must be before the auth wall — only needed in same-port mode
@@ -776,7 +781,11 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // rejections log as rejections at warn with ip + user-agent, so a
   // misbehaving client names itself in the log line (attributing the /ping
   // one took router logs; never again). Error level + a stack are reserved
-  // for what they imply: genuine server failures.
+  // for what they imply: genuine server failures. The address is logged
+  // without the value of a `token` in its query, and without the code of a
+  // remote's link in its path (urlForLog): a cover or a track is asked for
+  // with the token in its address, a guest's page is opened by its code,
+  // and a refusal of either would otherwise write a credential into the log.
   mstream.use((error, req, res, _next) => {
     const from = `${req.ip} ${String(req.headers['user-agent'] || '-').slice(0, 80)}`;
 
@@ -784,7 +793,7 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     // sent a body/params we can't accept. That's 400 Bad Request, not 403
     // Forbidden (which means "authenticated but not permitted").
     if (error instanceof Joi.ValidationError) {
-      winston.warn(`Rejected ${req.method} ${req.originalUrl} (${from}) — 400: ${error.message}`);
+      winston.warn(`Rejected ${req.method} ${urlForLog(req.originalUrl)} (${from}) — 400: ${error.message}`);
       return res.status(400).json({ error: error.message });
     }
 
@@ -795,16 +804,16 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       // the parser's own message quotes the request back.
       const message = c.message || error.message;
       if (c.level === 'error') {
-        winston.error(`Request failed: ${req.method} ${req.originalUrl} (${from}) — ${c.status}: ${message}`);
+        winston.error(`Request failed: ${req.method} ${urlForLog(req.originalUrl)} (${from}) — ${c.status}: ${message}`);
       } else {
-        winston.warn(`Rejected ${req.method} ${req.originalUrl} (${from}) — ${c.status}: ${message}`);
+        winston.warn(`Rejected ${req.method} ${urlForLog(req.originalUrl)} (${from}) — ${c.status}: ${message}`);
       }
       return res.status(c.status).json({ error: message });
     }
 
     // Unchanged wording + stack metadata on purpose: this line now MEANS
     // something again — anyone grepping for it finds only real crashes.
-    winston.error(`Server error on route ${req.originalUrl}`, { stack: error });
+    winston.error(`Server error on route ${urlForLog(req.originalUrl)}`, { stack: error });
     res.status(500).json({ error: 'Server Error' });
   });
 

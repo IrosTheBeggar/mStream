@@ -44,9 +44,11 @@ import path from 'node:path';
 import winston from 'winston';
 import WebError from '../../src/util/web-error.js';
 import {
-  createControl, visibleState, commands, owns, mayPlace, setup as serverSetup, stop as serverStop,
-  PREFIX, API_GENERATION, MAX_GROUPS_PER_ACCOUNT, MAX_ADD_BYTES, ERROR_HOLD_MS,
+  createControl, visibleState, commands, owns, mayPlace, isGuest, inviteOf, accountOf, callerOf, unsigned, setup as serverSetup, stop as serverStop,
+  PREFIX, API_GENERATION, MAX_GROUPS_PER_ACCOUNT, MAX_ADD_BYTES, MAX_GUEST_FILES, ERROR_HOLD_MS,
 } from '../../src/api/multiroom-control.js';
+import { createInvites, invites as serverInvites, INVITE_MS } from '../../src/state/multiroom-invites.js';
+import { ENDED } from '../../src/api/multiroom-guest.js';
 import * as controller from '../../src/state/multiroom.js';
 import { POLL_MS, CROWDED_POLL_MS } from '../../src/state/multiroom-feed.js';
 import { MAX_FILES } from '../../src/api/multiroom-items.js';
@@ -65,8 +67,33 @@ const ROOT = { id: 3, username: 'root', admin: true, vpaths: ['Music'] };
 // An account that holds the per-user permission the plan names for speakers that are
 // nobody's (today's "server audio" flag). There are no such speakers yet: it gives nothing.
 const DJ = { id: 4, username: 'dj', admin: false, allow_server_audio: 1, vpaths: ['Music'] };
-const GUEST = { ...PAUL, jukebox: true };
+// A jukebox session's guest, as the wall makes it (src/api/auth.js): paul's account with its writes
+// off, marked a guest, and with no invite to any group.
+const JUKEBOX_GUEST = { ...PAUL, guest: true };
 const PEER = { username: 'federation:someone', federation: true, vpaths: ['Music'] };
+/**
+ * A guest of the group `gid`, as the wall makes one of its token (src/api/multiroom-guest.js): the
+ * name and the libraries of the account that invited it, no row of its own, and the invite it came by.
+ */
+const guestOf = (env, gid, owner = PAUL) => ({
+  id: null, username: owner.username, guest: true, invite: { id: env.invites.of(gid).id, group: gid }, admin: false, vpaths: owner.vpaths, libraryIds: [1],
+  allow_upload: 0, allow_mkdir: 0, allow_file_modify: 0, allow_server_audio: 0, allow_discovery_jobs: 0,
+});
+// The routes a guest may call. Every other one answers a guest 403.
+const GUEST_ROUTES = [
+  'GET /api/v1/multiroom/state',
+  'POST /api/v1/multiroom/groups/:gid/play',
+  'POST /api/v1/multiroom/groups/:gid/pause',
+  'POST /api/v1/multiroom/groups/:gid/next',
+  'POST /api/v1/multiroom/groups/:gid/previous',
+  'POST /api/v1/multiroom/groups/:gid/seek',
+  'POST /api/v1/multiroom/groups/:gid/volume',
+  'GET /api/v1/multiroom/groups/:gid/queue',
+  'POST /api/v1/multiroom/groups/:gid/queue/add',
+  'POST /api/v1/multiroom/groups/:gid/queue/remove',
+  'POST /api/v1/multiroom/groups/:gid/queue/play',
+];
+const NOT_A_GUESTS = [403, 'not available to a guest'];
 const NOBODY = '0'.repeat(43);   // shaped like a group's id, and never one
 
 const MUSIC = path.resolve('/srv/music');
@@ -76,12 +103,16 @@ const UNAVAILABLE = [503, 'The multiroom engine is not available right now; try 
  * `feed`: what the feed is made with, on top of the usual. `request`: stands between the routes and the
  * engine, `(cmd, params, ask) => answer`, for a test that has to hold an answer back.
  */
-function setup({ feed = {}, request = null } = {}) {
+function setup({ feed = {}, request = null, invites = null } = {}) {
   const engine = inProcessEngine();
   const app = fakeApp();
   const feedTimers = fakeTimers();
-  const env = { engine, app, feedTimers, enabled: true, resolved: [] };
+  const inviteTimers = fakeTimers();
+  const env = { engine, app, feedTimers, inviteTimers, enabled: true, resolved: [] };
+  // Its own invites, on the engine's clock: the server's are one list for the whole process.
+  env.invites = invites === null ? createInvites({ now: () => engine.wall, timers: inviteTimers }) : invites(engine, inviteTimers);
   env.control = createControl({
+    invites: env.invites,
     enabled: () => env.enabled,
     request: request === null ? engine.request : (cmd, params) => request(cmd, params, engine.request),
     events: engine.events,
@@ -93,10 +124,11 @@ function setup({ feed = {}, request = null } = {}) {
     resolve: (files, user) => {
       env.resolved.push([files, user.username]);
       const ok = (file) => file.startsWith('Music/');
-      return Promise.resolve({
+      // (`resolveGate`: a promise a test sets, to hold the lookup back as a slow disk would.)
+      return Promise.resolve(env.resolveGate).then(() => ({
         items: files.filter(ok).map((file) => ({ file: path.join(MUSIC, file.slice(6)), path: file, title: path.basename(file, '.flac'), artist: null, album: null, durationMs: 60_000, art: null, by: user.username })),
         skipped: files.filter((file) => !ok(file)).map((file) => ({ file, reason: 'not-found' })),
-      });
+      }));
     },
     feed,
   });
@@ -134,6 +166,8 @@ describe('multiroom control: the routes there are', LIMIT, () => {
       'POST /api/v1/multiroom/groups/default',
       'DELETE /api/v1/multiroom/groups/:gid',
       'POST /api/v1/multiroom/groups/:gid/rename',
+      'POST /api/v1/multiroom/groups/:gid/invite',
+      'DELETE /api/v1/multiroom/groups/:gid/invite',
       'POST /api/v1/multiroom/groups/:gid/speakers',
       'POST /api/v1/multiroom/groups/:gid/play',
       'POST /api/v1/multiroom/groups/:gid/pause',
@@ -172,10 +206,18 @@ describe('multiroom control: who gets in at all', LIMIT, () => {
     assert.deepEqual(env.engine.sent, [], 'an engine that is off is not started by a request for it');
   });
 
-  test('a remote-control guest, a shared-playlist link, a federation peer and a request with no account are refused on every route', async () => {
+  test('a jukebox session\'s guest, a shared-playlist link, a federation peer and a request with no account are refused on every route', async () => {
     const env = setup();
     for (const [method, url] of everyRoute(env.app)) {
-      assert.deepEqual(await said(call(env.app, method, url, { user: GUEST, body: {} })), [403, 'not available in a jukebox session'], `${method} ${url}`);
+      assert.deepEqual(await said(call(env.app, method, url, { user: JUKEBOX_GUEST, body: {} })), [403, 'not available in a jukebox session'], `${method} ${url}`);
+      // A guest whose invite says nothing a group could be found by is no guest of any group: the same.
+      for (const invite of [null, undefined, {}, { id: 'x' }, { group: NOBODY }, { id: 7, group: NOBODY }, { id: 'x', group: 7 }, 'an invite', []]) {
+        assert.deepEqual(await said(call(env.app, method, url, { user: { ...PAUL, guest: true, invite }, body: {} })), [403, 'not available in a jukebox session'], `${method} ${url} ${JSON.stringify(invite)}`);
+      }
+      // A guest of a group, and anything else at once: not that either.
+      assert.deepEqual(await said(call(env.app, method, url, { user: { ...PAUL, guest: true, invite: { id: 'x', group: NOBODY }, federation: true }, body: {} })), [403, 'Forbidden'], `${method} ${url}`);
+      assert.deepEqual(await said(call(env.app, method, url, { user: { id: null, username: '', guest: true, invite: { id: 'x', group: NOBODY } }, body: {} })), [403, 'Forbidden'], `${method} ${url}`);
+      assert.deepEqual((await said(call(env.app, method, url, { user: { ...PAUL, guest: true, invite: { id: 'x', group: NOBODY } }, body: {}, wall: { sharedPlaylistId: 'p1' } })))[0], 403, `${method} ${url}`);
       assert.deepEqual(await said(call(env.app, method, url, { user: PEER, body: {} })), [403, 'Forbidden'], `${method} ${url}`);
       assert.deepEqual(await said(call(env.app, method, url, { user: undefined, body: {} })), [403, 'Forbidden'], `${method} ${url}`);
       assert.deepEqual(await said(call(env.app, method, url, { user: { id: 9, username: '' }, body: {} })), [403, 'Forbidden'], `${method} ${url}`);
@@ -892,6 +934,589 @@ describe('multiroom control: the state, as a long-poll', LIMIT, () => {
   });
 });
 
+/** paul's group "Party", with guests invited: { gid, code, guest }. */
+async function party(env, owner = PAUL, name = 'Party') {
+  const gid = (await env.as(owner).post('/groups', { name })).body.group;
+  const invite = (await env.as(owner).post(`/groups/${gid}/invite`, {})).body;
+  return { gid, code: invite.code, guest: guestOf(env, gid, owner) };
+}
+
+describe('multiroom control: an invite', LIMIT, () => {
+  test('a group\'s owner gets its invite; asked for again it is the same one; the state says which groups have guests', async () => {
+    const env = setup();
+    const kitchen = (await env.as(PAUL).post('/groups', { name: 'Kitchen' })).body.group;
+    const den = (await env.as(PAUL).post('/groups', { name: 'Den' })).body.group;
+    const first = await env.as(PAUL).post(`/groups/${kitchen}/invite`, {});
+    assert.equal(first.status, 200);
+    assert.deepEqual(Object.keys(first.body), ['code', 'expiresAt']);
+    assert.match(first.body.code, /^[abcdefghjkmnpqrstuvwxyz23456789]{12}$/);
+    assert.equal(first.body.expiresAt, env.engine.wall + INVITE_MS);
+    env.engine.wall += 60_000;
+    assert.deepEqual((await env.as(PAUL).post(`/groups/${kitchen}/invite`)).body, first.body, 'the same code, and no later an end: nobody is put out by a second look');
+    assert.equal(env.invites.size, 1);
+    // It is the account's by its row as well as by its name: a name can be given to another account one day.
+    assert.deepEqual([env.invites.of(kitchen).owner, env.invites.of(kitchen).ownerId, env.invites.of(kitchen).group], ['paul', PAUL.id, kitchen]);
+    assert.deepEqual((await env.state(PAUL)).groups.map((group) => [group.name, group.invited]), [['Kitchen', true], ['Den', false]]);
+    assert.deepEqual((await env.state(ROOT)).groups.map((group) => [group.name, group.invited]), [['Kitchen', true], ['Den', false]], 'an admin sees it of every group');
+    assert.deepEqual((await env.state(ANNA)).groups, [], 'and to another account there is still no such group');
+    // The code is in no state, for anyone.
+    for (const user of [PAUL, ROOT, ANNA]) { assert.equal(JSON.stringify(await env.state(user)).includes(first.body.code), false); }
+    assert.equal(JSON.stringify(await env.state(ROOT)).includes(env.invites.of(kitchen).id), false);
+    // The group every account has without making it can have guests as well, by its id or by the word.
+    const mine = (await env.as(PAUL).post('/groups/default', {})).body.group;
+    const byWord = (await env.as(PAUL).post('/groups/default/invite', {})).body;
+    assert.deepEqual((await env.as(PAUL).post(`/groups/${mine}/invite`, {})).body, byWord);
+    assert.notEqual(byWord.code, first.body.code);
+    assert.equal(den.length, 43);
+  });
+
+  test('an invite is its group\'s owner\'s to give: not an admin\'s, not another account\'s, not a guest\'s', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    const before = env.invites.of(gid);
+    assert.deepEqual(await said(env.as(ROOT).post(`/groups/${gid}/invite`, {})), [403, 'only the account a group belongs to can invite guests to it']);
+    assert.deepEqual(await said(env.as(ANNA).post(`/groups/${gid}/invite`, {})), NO_GROUP);
+    assert.deepEqual(await said(env.as(DJ).post(`/groups/${gid}/invite`, {})), NO_GROUP);
+    assert.deepEqual(await said(env.as(guest).post(`/groups/${gid}/invite`, {})), NOT_A_GUESTS);
+    assert.deepEqual(await said(env.as(PAUL).post(`/groups/${NOBODY}/invite`, {})), NO_GROUP);
+    assert.deepEqual((await said(env.as(PAUL).post(`/groups/${gid}/invite`, { hours: 100 })))[0], 400, 'how long it lives is not the request\'s to say');
+    assert.equal(env.invites.of(gid), before, 'and none of that touched the invite there is');
+    assert.equal(env.invites.size, 1);
+    // An admin's own group is the admin's to invite to.
+    const office = (await env.as(ROOT).post('/groups', { name: 'Office' })).body.group;
+    assert.equal((await env.as(ROOT).post(`/groups/${office}/invite`, {})).status, 200);
+    assert.equal(env.invites.of(office).owner, 'root');
+  });
+
+  test('ended by its owner or by an admin: nothing finds it, the state says so, and the next one is another', async () => {
+    const env = setup();
+    const { gid, code } = await party(env);
+    const id = env.invites.of(gid).id;
+    assert.deepEqual(await said(env.as(ANNA).delete(`/groups/${gid}/invite`, {})), NO_GROUP);
+    assert.equal(env.invites.byId(id) !== null, true);
+    assert.deepEqual(await said(env.as(PAUL).delete(`/groups/${gid}/invite`, {})), [200, {}]);
+    assert.deepEqual([env.invites.of(gid), env.invites.byCode(code), env.invites.byId(id)], [null, null, null]);
+    assert.equal((await env.group(PAUL, gid)).invited, false);
+    assert.deepEqual(await said(env.as(PAUL).delete(`/groups/${gid}/invite`, {})), [200, {}], 'with none to end, the same answer');
+    const anew = (await env.as(PAUL).post(`/groups/${gid}/invite`, {})).body;
+    assert.notEqual(anew.code, code);
+    assert.deepEqual(await said(env.as(ROOT).delete(`/groups/${gid}/invite`, {})), [200, {}], 'an admin ends anyone\'s');
+    assert.equal(env.invites.of(gid), null);
+    assert.deepEqual((await said(env.as(PAUL).delete(`/groups/${gid}/invite`, { why: 'x' })))[0], 400);
+  });
+
+  test('a group that is deleted takes its invite with it, whoever deletes it', async () => {
+    const env = setup();
+    const mine = await party(env);
+    const hers = await party(env, ANNA, 'Den');
+    assert.equal(env.invites.size, 2);
+    assert.deepEqual(await said(env.as(PAUL).delete(`/groups/${mine.gid}`)), [200, {}]);
+    assert.deepEqual([env.invites.of(mine.gid), env.invites.byCode(mine.code)], [null, null]);
+    assert.equal(env.invites.byCode(hers.code).group, hers.gid);
+    assert.deepEqual(await said(env.as(ROOT).delete(`/groups/${hers.gid}`)), [200, {}]);
+    assert.equal(env.invites.size, 0);
+    // A delete that is refused ends nothing.
+    const kept = await party(env, PAUL, 'Kept');
+    assert.deepEqual(await said(env.as(ANNA).delete(`/groups/${kept.gid}`)), NO_GROUP);
+    assert.equal(env.invites.byCode(kept.code).group, kept.gid);
+  });
+
+  test('a group that went any other way: when the engine says the groups there are, an invite to none of them ends', async () => {
+    const env = setup();
+    const gone = await party(env);
+    const stays = await party(env, ANNA, 'Den');
+    env.engine.tell();
+    await settle();
+    assert.equal(env.invites.size, 2, 'the engine has said both groups are there');
+    // Not by the route: the engine comes back without it (a state file that was lost).
+    await env.engine.request('group.delete', { group: gone.gid });
+    assert.equal(env.invites.byCode(gone.code) !== null, true, 'nothing has been said yet');
+    const lines = [];
+    const was = winston.info;
+    winston.info = (line) => { lines.push(String(line)); };
+    try {
+      assert.equal(env.engine.tell(), 1);
+    } finally {
+      winston.info = was;
+    }
+    assert.equal(env.invites.byCode(gone.code), null);
+    assert.equal(env.invites.byCode(stays.code).group, stays.gid);
+    assert.equal(lines.filter((line) => /invite\(s\) ended/.test(line)).length, 1);
+    assert.equal(lines.join(' ').includes(gone.code), false);
+    // What is not a state, or holds no list of groups, ends nothing.
+    for (const odd of [{ event: 'state', rev: 99 }, { event: 'state', rev: 99, state: null }, { event: 'state', rev: 99, state: { groups: 'none' } }, { event: 'log', state: { groups: [] } }, null, undefined]) {
+      env.engine.events.emit('engine-event', odd);
+    }
+    assert.equal(env.invites.byCode(stays.code).group, stays.gid);
+  });
+
+  test('an invite that is made or ends answers whoever waits on the state', async () => {
+    const env = setup();
+    const gid = (await env.as(PAUL).post('/groups', { name: 'Party' })).body.group;
+    env.engine.tell();
+    await settle();
+    const wait = async (user) => {
+      const { rev } = (await env.as(user).get('/state')).body;
+      let answer = null;
+      const waiting = env.as(user).get('/state', { since: String(rev) });
+      waiting.then((value) => { answer = value; });
+      await settle();
+      assert.equal(answer, null);
+      return () => answer;
+    };
+    let other = await wait(PAUL);   // his other tab
+    await env.as(PAUL).post(`/groups/${gid}/invite`, {});
+    await settle();
+    assert.deepEqual(other().body.state.groups.map((group) => group.invited), [true], 'it shows the group as one with guests, without being asked to look');
+    other = await wait(PAUL);
+    await env.as(PAUL).post(`/groups/${gid}/invite`, {});
+    await settle();
+    assert.equal(other(), null, 'asked for again, nothing has changed');
+    await env.as(PAUL).delete(`/groups/${gid}/invite`, {});
+    await settle();
+    assert.deepEqual(other().body.state.groups.map((group) => group.invited), [false]);
+    // Its time runs out: said then, by the invite's own timer.
+    await env.as(PAUL).post(`/groups/${gid}/invite`, {});
+    other = await wait(PAUL);
+    env.engine.wall += INVITE_MS;
+    assert.equal(env.inviteTimers.fire(INVITE_MS), 1);
+    await settle();
+    assert.deepEqual(other().body.state.groups.map((group) => group.invited), [false]);
+    assert.equal(env.control.feed.waiting, 0);
+  });
+
+  test('a control that is closed follows the invites no more', async () => {
+    // (The invites are the whole process's, and outlive every boot of the app: a control that stayed
+    // on them after it was closed would be one more follower with every soft reboot, each holding
+    // the control and the feed of a boot that is gone.)
+    let following = 0;
+    const env = setup({
+      invites: (engine, timers) => {
+        const real = createInvites({ now: () => engine.wall, timers });
+        const onChange = (fn) => {
+          following += 1;
+          const off = real.onChange(fn);
+          return () => { following -= 1; off(); };
+        };
+        return new Proxy(real, { get: (target, name) => (name === 'onChange' ? onChange : target[name]) });
+      },
+    });
+    assert.equal(following, 1, 'while it is up, it follows them');
+    const gid = (await env.as(PAUL).post('/groups', { name: 'Party' })).body.group;
+    await env.as(PAUL).post(`/groups/${gid}/invite`, {});
+    const rev = env.control.feed.rev;
+    env.control.close();
+    assert.equal(following, 0, 'closed, it has let go of them');
+    env.invites.end(gid);
+    env.invites.open(gid, 'paul');
+    assert.equal(env.control.feed.rev, rev, 'its feed is not touched');
+    await env.engine.request('group.delete', { group: gid });
+    env.engine.tell();
+    assert.equal(env.invites.of(gid) !== null, true, 'and it ends no invite: the next boot\'s control does that');
+  });
+
+  test('more invites than there is room for: a 409, in words', async () => {
+    const env = setup({ invites: (engine, timers) => createInvites({ now: () => engine.wall, timers, max: 1 }) });
+    await party(env);
+    const second = (await env.as(PAUL).post('/groups', { name: 'Second' })).body.group;
+    assert.deepEqual(await said(env.as(PAUL).post(`/groups/${second}/invite`, {})), [409, 'there are too many invites on this server']);
+    // Anything else that goes wrong there is a mistake, and is not answered as "too many".
+    const broken = setup({ invites: (engine, timers) => ({ ...createInvites({ now: () => engine.wall, timers }), open: () => { throw new TypeError('not what was expected'); } }) });
+    const gid = (await broken.as(PAUL).post('/groups', { name: 'Party' })).body.group;
+    const mistake = await broken.as(PAUL).post(`/groups/${gid}/invite`, {});
+    assert.deepEqual([mistake.status, mistake.body, mistake.thrown instanceof TypeError, mistake.thrown?.message], [500, { error: 'Server Error' }, true, 'not what was expected'], 'thrown on, for the server\'s error handler to answer and to log');
+  });
+});
+
+describe('multiroom control: a guest', LIMIT, () => {
+  test('which routes a guest may call is one list; every other route answers 403 before the engine is asked anything', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    const before = env.engine.sent.length;
+    const open = [];
+    for (const route of env.app.routes.filter((entry) => entry.path.startsWith(PREFIX))) {
+      const url = route.path.replace(':gid', gid).replace(':sid', 'some-speaker');
+      const asked = env.engine.sent.length;
+      const answer = await said(call(env.app, route.method, url, { user: guest, body: {} }));
+      if (answer[0] === 403) {
+        assert.deepEqual(answer, NOT_A_GUESTS, `${route.method} ${route.path}`);
+        assert.equal(env.engine.sent.length, asked, `${route.method} ${route.path}: refused before the engine heard of it`);
+      } else {
+        open.push(`${route.method} ${route.path}`);
+      }
+    }
+    assert.deepEqual(open, GUEST_ROUTES);
+    assert.ok(env.engine.sent.length > before, 'the open ones did reach the engine');
+    // And with a body that would do something, the closed ones still do nothing.
+    const state = JSON.stringify(await env.state(PAUL));
+    for (const [method, url, body] of [
+      ['POST', '/groups', { name: 'Mine now' }], ['POST', '/groups/default', {}], ['DELETE', `/groups/${gid}`, {}], ['POST', `/groups/${gid}/rename`, { name: 'Taken' }],
+      ['POST', `/groups/${gid}/invite`, {}], ['DELETE', `/groups/${gid}/invite`, {}], ['POST', `/groups/${gid}/speakers`, { add: ['x'] }], ['POST', `/groups/${gid}/stop`, {}],
+      ['POST', `/groups/${gid}/repeat`, { mode: 'one' }], ['POST', `/groups/${gid}/shuffle`, { on: true }], ['POST', `/groups/${gid}/queue/move`, { id: 'x', to: 0 }], ['POST', `/groups/${gid}/queue/clear`, {}],
+      ['POST', '/speakers/x/volume', { volume: 1 }], ['POST', '/speakers/x/mute', { muted: true }], ['POST', '/speakers/x/forget', {}],
+    ]) {
+      assert.deepEqual(await said(call(env.app, method, `${PREFIX}${url}`, { user: guest, body })), NOT_A_GUESTS, `${method} ${url}`);
+    }
+    assert.equal(JSON.stringify(await env.state(PAUL)), state);
+    assert.equal(env.invites.of(gid) !== null, true);
+  });
+
+  test('a guest does a guest\'s part in the group it was invited to, and what it queues is its host\'s', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    const as = env.as(guest);
+    const added = await as.post(`/groups/${gid}/queue/add`, { files: ['Music/one.flac', 'Music/two.flac', 'Other/three.flac'], start: true });
+    assert.equal(added.status, 200);
+    assert.equal(added.body.ids.length, 2);
+    assert.deepEqual(added.body.skipped, [{ file: 'Other/three.flac', reason: 'not-found' }]);
+    assert.deepEqual(env.resolved.at(-1), [['Music/one.flac', 'Music/two.flac', 'Other/three.flac'], 'paul'], 'looked up as the account that invited it');
+    // What a guest queued is its host's: his plays (plan, decision 12). The guest itself is shown what is
+    // queued and not which account queued it.
+    const hosts = (await env.as(PAUL).get(`/groups/${gid}/queue`)).body;
+    assert.deepEqual(hosts.items.map((item) => [item.path, item.by]), [['Music/one.flac', 'paul'], ['Music/two.flac', 'paul']]);
+    const queue = (await as.get(`/groups/${gid}/queue`)).body;
+    assert.deepEqual(queue.items.map((item) => [item.path, item.by]), [['Music/one.flac', null], ['Music/two.flac', null]]);
+    assert.deepEqual(queue.items.map(({ by: _by, ...rest }) => rest), hosts.items.map(({ by: _by, ...rest }) => rest), 'and nothing else of it is changed');
+    assert.deepEqual(Object.keys(queue), Object.keys(hosts));
+    assert.equal(JSON.stringify(queue).includes(MUSIC), false);
+    const [one, two] = added.body.ids;
+    const from = env.engine.sent.length;
+    // (Nothing plays here, there is no ffmpeg: what matters is that the engine was asked, and that
+    // what it said is passed on. A 403 or a 404 would be this module's refusal, not the engine's.)
+    assert.deepEqual(await said(as.post(`/groups/${gid}/queue/play`, { id: two })), [503, 'ffmpeg is not available on this server yet'], 'jumping is a guest\'s: the engine was asked, and says why not here');
+    for (const [url, body] of [['play', {}], ['pause', {}], ['next', {}], ['previous', {}], ['seek', { positionMs: 1000, item: one }], ['volume', { volume: 30 }]]) {
+      const answer = await said(as.post(`/groups/${gid}/${url}`, body));
+      assert.equal([403, 404, 500].includes(answer[0]), false, `${url}: ${JSON.stringify(answer)}`);
+    }
+    assert.deepEqual(await said(as.post(`/groups/${gid}/queue/remove`, { ids: [one] })), [200, { removed: 1 }]);
+    assert.deepEqual((await as.get(`/groups/${gid}/queue`)).body.items.map((item) => item.path), ['Music/two.flac']);
+    const asked = env.askedSince(from).filter((name) => name !== 'state.get');
+    assert.deepEqual(asked, ['queue.play', 'play', 'pause', 'next', 'previous', 'seek', 'group.volume', 'queue.remove', 'queue.get']);
+    for (const [name, params] of env.engine.sent.slice(from)) {
+      if (name !== 'state.get') { assert.equal(params.group, gid, `${name} was asked of the guest's group`); }
+    }
+  });
+
+  test('the same checks an account gets: what is not a request is refused before the engine is asked', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    const from = env.engine.sent.length;
+    for (const [url, body] of [[`/groups/${gid}/queue/add`, { files: [] }], [`/groups/${gid}/queue/add`, { files: ['Music/a.flac'], by: 'anna' }], [`/groups/${gid}/seek`, { positionMs: '5' }],
+      [`/groups/${gid}/volume`, { volume: 101 }], [`/groups/${gid}/queue/remove`, { ids: [] }], [`/groups/${gid}/queue/play`, {}], [`/groups/${gid}/play`, { positionMs: -1 }], [`/groups/${gid}/pause`, { x: 1 }]]) {
+      assert.equal((await said(env.as(guest).post(url, body)))[0], 400, `${url} ${JSON.stringify(body)}`);
+    }
+    assert.deepEqual(env.askedSince(from), []);
+  });
+
+  test('a guest queues an album at a time, not a library: more than that is refused before anything is looked up', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    const files = (n) => Array.from({ length: n }, (_unused, i) => `Music/${i}.flac`);
+    const from = env.engine.sent.length;
+    const looked = env.resolved.length;
+    assert.deepEqual(await said(env.as(guest).post(`/groups/${gid}/queue/add`, { files: files(MAX_GUEST_FILES + 1) })), [400, 'a guest queues at most 100 tracks at a time']);
+    assert.deepEqual([env.askedSince(from), env.resolved.length], [[], looked], 'neither the engine nor the library heard of it');
+    assert.equal((await env.as(guest).post(`/groups/${gid}/queue/add`, { files: files(MAX_GUEST_FILES) })).body.ids.length, 100);
+    // Its host queues as many as any account.
+    assert.equal((await env.as(PAUL).post(`/groups/${gid}/queue/add`, { files: files(MAX_GUEST_FILES + 1) })).body.ids.length, 101);
+    assert.equal(MAX_GUEST_FILES, 100);
+    assert.ok(MAX_GUEST_FILES < MAX_FILES);
+  });
+
+  test('a guest of one group is nobody in any other: not in its host\'s other groups, not through the word "default", not in a stranger\'s', async () => {
+    const env = setup();
+    // anna has made no group of her own but the one she invites to: the word "default" would make hers.
+    const { gid, guest } = await party(env, ANNA, 'Den');
+    const kitchen = (await env.as(ANNA).post('/groups', { name: 'Kitchen' })).body.group;
+    const stranger = (await env.as(PAUL).post('/groups', { name: 'Study' })).body.group;
+    await env.as(ANNA).post(`/groups/${kitchen}/queue/add`, { files: ['Music/hers.flac'] });
+    const before = JSON.stringify(await env.state(ROOT));
+    const from = env.engine.sent.length;
+    for (const other of [kitchen, stranger, 'default', NOBODY, gid.toUpperCase(), `${gid}x`, gid.slice(1), '']) {
+      for (const route of GUEST_ROUTES.filter((entry) => entry.includes(':gid'))) {
+        const [method, path] = route.split(' ');
+        if (other === '' && !path.endsWith(':gid')) { continue; }
+        const body = path.endsWith('/add') ? { files: ['Music/x.flac'], start: true } : path.endsWith('/seek') ? { positionMs: 1 } : path.endsWith('/volume') ? { volume: 5 }
+          : path.endsWith('/remove') ? { ids: ['x'] } : path.endsWith('/queue/play') ? { id: 'x' } : {};
+        assert.deepEqual(await said(call(env.app, method, path.replace(':gid', encodeURIComponent(other)), { user: guest, body })), NO_GROUP, `${route} for ${JSON.stringify(other)}`);
+      }
+    }
+    assert.deepEqual(env.askedSince(from), [], 'refused before the engine was asked anything: no group was looked for, and none was made');
+    assert.equal(JSON.stringify(await env.state(ROOT)), before);
+    assert.deepEqual(env.engine.asked('group.default'), [], '"default" made nobody a group');
+    // And the invite is to the group, not to whoever holds it: one whose invite names another group is nobody in this one.
+    const elsewhere = { ...guest, invite: { id: guest.invite.id, group: kitchen } };
+    assert.deepEqual(await said(env.as(elsewhere).post(`/groups/${gid}/pause`, {})), NO_GROUP);
+  });
+
+  test('what a guest is shown: the group it was invited to, no speaker, and nothing of who else is invited where', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    const kitchen = (await env.as(PAUL).post('/groups', { name: 'Kitchen' })).body.group;
+    await env.as(PAUL).post(`/groups/${kitchen}/invite`, {});
+    await env.as(ANNA).post('/groups', { name: 'Den' });
+    env.engine.connect('paul-phone', { user: 'paul', requested: gid });
+    env.engine.connect('anna-tablet', { user: 'anna' });
+    // An admin queued the track the group is on: whose track it is, is that account's name.
+    await env.as(ROOT).post(`/groups/${gid}/queue/add`, { files: ['Music/an admin queued this.flac'] });
+    assert.equal((await env.group(PAUL, gid)).current.by, 'root');
+    const answer = (await env.as(guest).get('/state')).body;
+    assert.deepEqual(Object.keys(answer), ['rev', 'now', 'state']);
+    assert.deepEqual(answer.state.groups.map((group) => [group.id, group.name, group.owner]), [[gid, 'Party', 'paul']]);
+    assert.deepEqual([answer.state.groups[0].current.title, answer.state.groups[0].current.by], ['an admin queued this', null], 'the track is shown, and not which account queued it');
+    assert.equal(JSON.stringify(answer).includes('root'), false);
+    assert.deepEqual(answer.state.speakers, [], 'whose phone is where is not a guest\'s to know');
+    assert.deepEqual(answer.state.groups[0].speakers, [], 'not by its id either');
+    assert.equal('invited' in answer.state.groups[0], false);
+    assert.equal(answer.state.groups[0].listening, 1, 'how many are listening is in the group');
+    for (const secret of ['Kitchen', 'Den', 'anna', 'paul-phone', 'anna-tablet', env.invites.of(gid).code, env.invites.of(kitchen).code, env.invites.of(gid).id]) {
+      assert.equal(JSON.stringify(answer).includes(secret), false, secret);
+    }
+    // The pure rules, which is where a guest that carries its host's name must not be taken for the host.
+    const state = (await env.as(ROOT).get('/state')).body.state;
+    const [partyGroup, kitchenGroup] = [state.groups.find((g) => g.id === gid), state.groups.find((g) => g.id === kitchen)];
+    const phone = state.speakers.find((speaker) => speaker.id === 'paul-phone');
+    assert.deepEqual([isGuest(guest), isGuest(PAUL), isGuest(JUKEBOX_GUEST), isGuest(undefined), isGuest(null)], [true, false, true, false, false]);
+    assert.deepEqual([inviteOf(guest), inviteOf(PAUL), inviteOf(JUKEBOX_GUEST), inviteOf(undefined)], [guest.invite, null, null, null]);
+    assert.deepEqual([commands(guest, partyGroup), commands(guest, kitchenGroup), commands(PAUL, kitchenGroup)], [true, false, true]);
+    assert.deepEqual([commands(JUKEBOX_GUEST, partyGroup), commands({ ...guest, admin: true }, kitchenGroup), commands({ ...guest, username: 'anna' }, partyGroup)], [false, false, false]);
+    assert.deepEqual([owns(guest, phone), owns(PAUL, phone), mayPlace(guest, phone), mayPlace({ ...guest, admin: true }, phone), mayPlace(PAUL, phone)], [false, true, false, false, true]);
+    assert.deepEqual(visibleState(state, { ...guest, admin: true }).groups.map((group) => group.id), [gid], 'a guest is a guest whatever else it says of itself');
+    assert.deepEqual(visibleState(state, JUKEBOX_GUEST), { ...state, groups: [], speakers: [] });
+    // Who may ask what, as the routes and the group's page ask it.
+    assert.equal(callerOf({ user: guest }), guest);
+    assert.equal(callerOf({ user: PAUL }), PAUL);
+    assert.throws(() => accountOf({ user: guest }), (err) => err instanceof WebError && err.status === 403 && err.message === 'not available to a guest');
+    assert.throws(() => accountOf({ user: JUKEBOX_GUEST }), (err) => err instanceof WebError && err.status === 403 && err.message === 'not available in a jukebox session');
+    assert.throws(() => callerOf({ user: JUKEBOX_GUEST }), (err) => err instanceof WebError && err.status === 403);
+    assert.throws(() => callerOf({ user: guest, sharedPlaylistId: 'p' }), (err) => err instanceof WebError && err.status === 403);
+  });
+
+  test('a group that is gone: its guest is told there is no such group, like anybody', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    await env.engine.request('group.delete', { group: gid });
+    assert.deepEqual(await said(env.as(guest).post(`/groups/${gid}/pause`, {})), NO_GROUP);
+    assert.deepEqual((await env.as(guest).get('/state')).body.state.groups, []);
+  });
+
+  test('a guest waits on the state like a page of its host\'s, counted for its invite and not for its host', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    env.engine.tell();
+    await settle();
+    const { rev } = (await env.as(guest).get('/state')).body;
+    const waits = [];
+    const wait = (user) => { const waiting = env.as(user).get('/state', { since: String(rev) }); waits.push(waiting); return waiting; };
+    // Each guest's request is a guest of its own, as the wall makes one for every request: its own user,
+    // with its own copy of which invite it came by. What they share is the invite itself.
+    const another = (of) => ({ ...of, invite: { ...of.invite } });
+    // Sixteen guests of the one invite wait the whole time, and the seventeenth the short one.
+    for (let i = 0; i < 17; i++) { wait(another(guest)); }
+    await settle();
+    const lengths = () => [...env.feedTimers.timeouts.values()].map((timer) => timer.ms);
+    assert.deepEqual(lengths(), [...new Array(16).fill(POLL_MS), CROWDED_POLL_MS]);
+    // Their host's own pages have all of theirs still: a room full of guests does not use them up.
+    for (let i = 0; i < 16; i++) { wait(PAUL); }
+    await settle();
+    assert.deepEqual(lengths().slice(17), new Array(16).fill(POLL_MS));
+    // And the guests of another invite, of the same host, have theirs.
+    const other = await party(env, PAUL, 'Other');
+    await settle();
+    for (const waiting of waits) { await waiting; }   // (making it answered them all: an invite is a change)
+    const now = (await env.as(other.guest).get('/state')).body.rev;
+    const more = [];
+    for (let i = 0; i < 16; i++) { more.push(env.as(another(other.guest)).get('/state', { since: String(now) })); }
+    more.push(env.as(another(guest)).get('/state', { since: String(now) }));
+    await settle();
+    assert.deepEqual(lengths(), new Array(17).fill(POLL_MS), 'sixteen of the one invite and one of the other, all on the long wait');
+    assert.equal(env.control.feed.waiting, 17);
+    for (const waiting of more) { waiting.res.hangUp(); await waiting; }
+    assert.equal(env.control.feed.waiting, 0);
+    assert.equal(gid.length, 43);
+  });
+
+  test('its invite ends while a guest waits: it is answered at once, with a 401 and not with the state', async () => {
+    const env = setup();
+    const { gid, guest } = await party(env);
+    env.engine.tell();
+    await settle();
+    const { rev } = (await env.as(guest).get('/state')).body;
+    let answer = null;
+    env.as(guest).get('/state', { since: String(rev) }).then((value) => { answer = value; });
+    let hosts = null;
+    env.as(PAUL).get('/state', { since: String(rev) }).then((value) => { hosts = value; });
+    await settle();
+    assert.deepEqual([answer, hosts], [null, null]);
+    await env.as(PAUL).delete(`/groups/${gid}/invite`, {});
+    await settle();
+    assert.deepEqual([answer.status, answer.body], [401, { error: ENDED }]);
+    assert.equal(hosts.status, 200, 'its host\'s page is shown the state, with the group as one without guests');
+    assert.deepEqual(hosts.body.state.groups.map((group) => group.invited), [false]);
+    // And from then on, asked plainly or to wait: the same, and nothing waits.
+    assert.deepEqual(await said(env.as(guest).get('/state')), [401, ENDED]);
+    assert.deepEqual(await said(env.as(guest).get('/state', { since: String(hosts.body.rev) })), [401, ENDED]);
+    assert.equal(env.control.feed.waiting, 0);
+  });
+
+  test('its invite runs out while a guest waits: the same, when the time is up', async () => {
+    const env = setup();
+    const { guest } = await party(env);
+    env.engine.tell();
+    await settle();
+    const { rev } = (await env.as(guest).get('/state')).body;
+    let answer = null;
+    env.as(guest).get('/state', { since: String(rev) }).then((value) => { answer = value; });
+    await settle();
+    env.engine.wall += INVITE_MS;
+    assert.equal(env.inviteTimers.fire(INVITE_MS), 1);
+    await settle();
+    assert.deepEqual([answer.status, answer.body], [401, { error: ENDED }]);
+  });
+
+  test('its invite ends while a command of a guest\'s is under way: the command goes no further', async () => {
+    // The wall let the request in. Between the wall and the engine there are two waits: the engine is
+    // asked what groups there are, and (for tracks to queue) the library is asked about each of them.
+    let hold = null;
+    const env = setup({ request: (cmd, params, ask) => (cmd === 'state.get' && hold !== null ? hold.then(() => ask(cmd, params)) : ask(cmd, params)) });
+    const { gid, guest } = await party(env);
+    const paused = (work) => {
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      return { gate, release, answer: null, start() { work().then((value) => { this.answer = value; }); return this; } };
+    };
+    // While the engine is asked for the groups.
+    const first = paused(() => env.as(guest).post(`/groups/${gid}/pause`, {}));
+    hold = first.gate;
+    first.start();
+    await settle();
+    assert.equal(first.answer, null);
+    env.invites.end(gid);
+    hold = null;
+    const from = env.engine.sent.length;
+    first.release();
+    await settle();
+    assert.deepEqual([first.answer.status, first.answer.body], [401, { error: ENDED }]);
+    assert.equal(env.askedSince(from).includes('pause'), false, 'the engine is not asked to pause');
+    // While the library is asked about the tracks.
+    await env.as(PAUL).post(`/groups/${gid}/invite`, {});
+    const again = guestOf(env, gid);
+    const second = paused(() => env.as(again).post(`/groups/${gid}/queue/add`, { files: ['Music/late.flac'], start: true }));
+    env.resolveGate = second.gate;
+    second.start();
+    await settle();
+    assert.equal(second.answer, null);
+    assert.deepEqual(env.resolved.at(-1), [['Music/late.flac'], 'paul'], 'the lookup is under way');
+    env.invites.end(gid);
+    env.resolveGate = undefined;
+    const before = env.engine.sent.length;
+    second.release();
+    await settle();
+    assert.deepEqual([second.answer.status, second.answer.body], [401, { error: ENDED }]);
+    assert.equal(env.askedSince(before).includes('queue.add'), false, 'nothing is queued');
+    assert.deepEqual((await env.as(PAUL).get(`/groups/${gid}/queue`)).body.items, []);
+    // An account's own request is not looked at this way: it has no invite to end.
+    assert.equal((await env.as(PAUL).post(`/groups/${gid}/queue/add`, { files: ['Music/his.flac'] })).status, 200);
+  });
+
+  test('its invite ends while the engine is being asked for the state: the answer is not shown', async () => {
+    let hold = null;
+    const env = setup({ request: (cmd, params, ask) => (cmd === 'state.get' && hold !== null ? hold.then(() => ask(cmd, params)) : ask(cmd, params)) });
+    const { gid, guest } = await party(env);
+    let release;
+    hold = new Promise((resolve) => { release = resolve; });
+    let answer = null;
+    env.as(guest).get('/state').then((value) => { answer = value; });
+    await settle();
+    assert.equal(answer, null);
+    env.invites.end(gid);
+    hold = null;
+    release();
+    await settle();
+    assert.deepEqual([answer.status, answer.body], [401, { error: ENDED }]);
+  });
+
+  test('its invite ends while a guest that waited is being shown the state: an engine that came back has to be asked, and the answer is not shown', async () => {
+    // What the feed holds it gives at once. After the engine has come back it holds nothing: whoever
+    // waited is woken, and the state is asked for, which takes a moment.
+    let hold = null;
+    const env = setup({ request: (cmd, params, ask) => (cmd === 'state.get' && hold !== null ? hold.then(() => ask(cmd, params)) : ask(cmd, params)) });
+    const { gid, guest } = await party(env);
+    env.engine.tell();
+    await settle();
+    const { rev } = (await env.as(guest).get('/state')).body;
+    let answer = null;
+    env.as(guest).get('/state', { since: String(rev) }).then((value) => { answer = value; });
+    let hosts = null;
+    env.as(PAUL).get('/state', { since: String(rev) }).then((value) => { hosts = value; });
+    await settle();
+    let release;
+    hold = new Promise((resolve) => { release = resolve; });
+    env.engine.events.emit('ready', { pid: 4243 });
+    await settle();
+    assert.deepEqual([answer, hosts], [null, null], 'woken, and waiting for the engine\'s answer');
+    env.invites.end(gid);
+    hold = null;
+    release();
+    await settle();
+    assert.deepEqual([answer.status, answer.body], [401, { error: ENDED }]);
+    assert.deepEqual([hosts.status, hosts.body.state.groups.map((group) => group.invited)], [200, [false]], 'its host\'s page is shown it');
+  });
+
+  test('its invite ended and the engine went, in one moment: a guest that waited is told the invite has ended, at once', async (t) => {
+    t.mock.method(winston, 'warn', () => {});
+    t.mock.method(winston, 'error', () => {});
+    const env = setup();
+    const { gid, guest } = await party(env);
+    env.engine.tell();
+    await settle();
+    const { rev } = (await env.as(guest).get('/state')).body;
+    let answer = null;
+    const waiting = env.as(guest).get('/state', { since: String(rev) });
+    waiting.then((value) => { answer = value; });
+    await settle();
+    const from = env.engine.sent.length;
+    env.invites.end(gid);
+    env.engine.fails = new WebError('The multiroom engine stopped unexpectedly and is being restarted; try again shortly', 503);
+    env.engine.events.emit('exit', { code: 1, signal: null, expected: false });
+    await settle();
+    // (Asked for the state first, it would have been held back a second, and then told that the engine is away.)
+    assert.deepEqual([answer?.status, answer?.body], [401, { error: ENDED }]);
+    assert.deepEqual([env.askedSince(from), env.feedTimers.timeouts.size, waiting.res.headers['retry-after']], [[], 0, undefined], 'and the engine is asked nothing for it');
+  });
+
+  test('its invite ends while the engine is being asked for the queue: the queue is not shown', async () => {
+    let hold = null;
+    const env = setup({ request: (cmd, params, ask) => (cmd === 'queue.get' && hold !== null ? hold.then(() => ask(cmd, params)) : ask(cmd, params)) });
+    const { gid, guest } = await party(env);
+    await env.as(PAUL).post(`/groups/${gid}/queue/add`, { files: ['Music/one.flac'] });
+    assert.deepEqual((await env.as(guest).get(`/groups/${gid}/queue`)).body.items.map((item) => item.title), ['one']);
+    let release;
+    hold = new Promise((resolve) => { release = resolve; });
+    let answer = null;
+    env.as(guest).get(`/groups/${gid}/queue`).then((value) => { answer = value; });
+    let hosts = null;
+    env.as(PAUL).get(`/groups/${gid}/queue`).then((value) => { hosts = value; });
+    await settle();
+    assert.deepEqual([answer, hosts], [null, null]);
+    env.invites.end(gid);
+    hold = null;
+    release();
+    await settle();
+    assert.deepEqual([answer.status, answer.body], [401, { error: ENDED }]);
+    assert.deepEqual([hosts.status, hosts.body.items.map((item) => item.title)], [200, ['one']]);
+  });
+
+  test('a group that plays nothing is shown to a guest as playing nothing', async () => {
+    // (Who queued a track is taken out of what a guest is shown. Of no track there is nothing to take out.)
+    const env = setup();
+    const { gid, guest } = await party(env);
+    assert.equal((await env.group(PAUL, gid)).current, null);
+    assert.equal((await env.as(guest).get('/state')).body.state.groups[0].current, null);
+    assert.deepEqual([unsigned(null), unsigned(undefined), unsigned('a track'), unsigned({ id: 'x', by: 'root' })], [null, undefined, 'a track', { id: 'x', by: null }]);
+  });
+});
+
 describe('multiroom control: for an admin', LIMIT, () => {
   test('the status route says how the engine and the relay are, and how many are waiting', async () => {
     const env = setup();
@@ -916,22 +1541,47 @@ describe('multiroom control: the server\'s own, over every boot of the app', LIM
     serverStop();   // safe before anything was set up
     const first = fakeApp();
     serverSetup(first);
-    assert.equal(first.list().length, 25);
-    // The feed hears all three; what counts plays hears the engine's events and its going.
-    assert.deepEqual(listening(), [events + 2, ready + 1, exit + 2]);
+    assert.equal(first.list().length, 27);
+    // The feed hears all three; what counts plays hears the engine's events and its going; and the
+    // control itself hears the engine's events, for the groups that are no more (their invites go with them).
+    assert.deepEqual(listening(), [events + 3, ready + 1, exit + 2]);
     // A soft reboot: the routes of the old boot go, and the engine is stopped after them. It ends
     // every open play as it goes down, and whoever counts them has to be there still.
     serverStop();
-    assert.deepEqual(listening(), [events + 1, ready, exit + 1], 'the feed is gone; what counts plays is not');
+    assert.deepEqual(listening(), [events + 1, ready, exit + 1], 'the feed and the control are gone; what counts plays is not');
     const second = fakeApp();
     serverSetup(second);
-    assert.equal(second.list().length, 25);
-    assert.deepEqual(listening(), [events + 2, ready + 1, exit + 2], 'and it is not started a second time');
+    assert.equal(second.list().length, 27);
+    assert.deepEqual(listening(), [events + 3, ready + 1, exit + 2], 'and it is not started a second time');
     // A boot that is set up over another takes the other down first.
     serverSetup(fakeApp());
-    assert.deepEqual(listening(), [events + 2, ready + 1, exit + 2]);
+    assert.deepEqual(listening(), [events + 3, ready + 1, exit + 2]);
     serverStop();
     serverStop();
     assert.deepEqual(listening(), [events + 1, ready, exit + 1]);
+  });
+
+  test('a boot that finds multiroom switched off ends every invite there is: switching it on again brings none back', () => {
+    // (No configuration is loaded in this process, which is multiroom switched off. The invites are
+    // the server's own, one list for the life of the process.)
+    const lines = [];
+    const was = winston.info;
+    winston.info = (line) => { lines.push(String(line)); };
+    try {
+      serverInvites.endAll();
+      const one = serverInvites.open('a'.repeat(43), 'paul', 1).invite;
+      serverInvites.open('b'.repeat(43), 'anna', 2);
+      serverSetup(fakeApp());
+      assert.equal(serverInvites.size, 0);
+      assert.deepEqual([serverInvites.byId(one.id), serverInvites.byCode(one.code)], [null, null]);
+      assert.deepEqual(lines.filter((line) => line.includes('invite')), ['[multiroom] 2 invite(s) ended: multiroom is switched off']);
+      // With none to end, nothing is said.
+      serverSetup(fakeApp());
+      assert.equal(lines.filter((line) => line.includes('invite')).length, 1);
+    } finally {
+      winston.info = was;
+      serverStop();
+      serverInvites.endAll();
+    }
   });
 });

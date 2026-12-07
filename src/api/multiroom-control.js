@@ -30,9 +30,16 @@
 //   - Nobody is kept in a group: an account can always take its own speaker
 //     out of one, whoever the group belongs to, and can turn it down.
 //   - An account makes a handful of groups, not all the server has room for.
-//   - A remote-control guest, a shared-playlist link and a federation peer
-//     reach none of this. (Guests get a group of their own to control in a
-//     later step of the plan.)
+//   - A guest (plan, section 5.2) came by an invite to ONE group, and does a
+//     guest's part there: sees it, adds to its queue, removes from it, jumps
+//     in it, plays, pauses, skips, seeks and sets the group's volume. Nothing
+//     else of that group (not who is in it, not its name, not clearing it),
+//     and nothing of any other. Which routes a guest may call is said where
+//     each is mounted, below; one that does not say so is closed to guests.
+//     An invite is its group's owner's to give, and the owner's or an
+//     admin's to end (src/state/multiroom-invites.js).
+//   - A jukebox session's guest, a shared-playlist link and a federation peer
+//     reach none of this.
 //
 // WHAT AN ANSWER MAY SAY. The engine marks a request it refuses as a refusal
 // (src/multiroom/ipc.js): that sentence was written to be shown, and it is
@@ -54,6 +61,8 @@ import WebError from '../util/web-error.js';
 import { joiValidate } from '../util/validation.js';
 import { createFeed } from '../state/multiroom-feed.js';
 import { createPlayCounter } from '../state/multiroom-plays.js';
+import { invites } from '../state/multiroom-invites.js';
+import { ENDED } from './multiroom-guest.js';
 import { resolveItems, MAX_FILES } from './multiroom-items.js';
 import { status as relayStatus } from './multiroom.js';
 import { MAX_DURATION_MS } from '../multiroom/queue.js';
@@ -72,6 +81,8 @@ export const MAX_GROUPS_PER_ACCOUNT = 8;
 // request is one line there, of 8 MiB at most (src/multiroom/ipc.js). A
 // thousand tracks whose paths are as long as paths get are more than that.
 export const MAX_ADD_BYTES = 6 * 1024 * 1024;
+// And what one request of a GUEST's may: an album, not a library.
+export const MAX_GUEST_FILES = 100;
 // A client that follows the state asks again as soon as it has an answer. An
 // error is an answer too, so one is held back for this long, whatever the
 // error: without it, a client that does not wait by itself would ask as fast
@@ -90,23 +101,47 @@ const DOWN_LOG_EVERY_MS = 60000;
 
 // ── who may do what ─────────────────────────────────────────────────────────
 
-/** May this account command this group: play it, edit its queue, say who is in it? */
-export const commands = (user, group) => user.admin === true || group.owner === user.username;
-/** Is this speaker one of this account's own: was it connected with its login? */
-export const owns = (user, speaker) => speaker.user === user.username;
-/** May this account put this speaker into a group? Its own; an admin, any. */
-export const mayPlace = (user, speaker) => user.admin === true || owns(user, speaker);
+/**
+ * Is this a guest: somebody with no account, here by a code? A guest carries
+ * the name of the account that let it in (src/api/auth.js,
+ * src/api/multiroom-guest.js), so nothing below may take that name for the
+ * account. Each of the three rules asks this first.
+ */
+export const isGuest = (user) => user?.guest === true;
+/** The invite a guest of a multiroom group came by ({ id, group }), or null: an account, or a jukebox session's guest. */
+export const inviteOf = (user) => (isGuest(user) && user.invite !== null && typeof user.invite === 'object'
+  && typeof user.invite.id === 'string' && typeof user.invite.group === 'string' ? user.invite : null);
 
 /**
- * The account behind a request, or a 403 for what is not one: a
- * remote-control guest, a shared-playlist link, a federation credential, a
- * request with no account at all. Every multiroom route starts here, and so
- * does the page a group is played from (multiroom-page.js).
+ * May this caller command this group: play it, edit its queue? An account,
+ * its own, and an admin any; a guest, the one group its invite is for. (What
+ * a guest may do there is less than what its owner may: the routes say.)
+ */
+export const commands = (user, group) => (isGuest(user)
+  ? inviteOf(user) !== null && inviteOf(user).group === group.id && group.owner === user.username
+  : user.admin === true || group.owner === user.username);
+/** Is this speaker one of this account's own: was it connected with its login? (A guest has none.) */
+export const owns = (user, speaker) => !isGuest(user) && speaker.user === user.username;
+/** May this account put this speaker into a group? Its own; an admin, any; a guest, none. */
+export const mayPlace = (user, speaker) => !isGuest(user) && (user.admin === true || owns(user, speaker));
+
+/**
+ * A queue item as a guest is shown it: what it is, and not who queued it
+ * (`by` is an account's name; a guest knows its host's and is told no
+ * other's, so it is told none).
+ */
+export const unsigned = (item) => (item !== null && typeof item === 'object' ? { ...item, by: null } : item);
+
+/**
+ * The account behind a request, or a 403 for what is not one: a guest, a
+ * shared-playlist link, a federation credential, a request with no account
+ * at all. The page a group is played from starts here (multiroom-page.js),
+ * and so does every multiroom route that is not also a guest's.
  */
 export function accountOf(req) {
   const user = req.user;
   if (!user || typeof user.username !== 'string' || user.username === '' || user.federation === true) { throw new WebError('Forbidden', 403); }
-  if (user.jukebox === true) { throw new WebError('not available in a jukebox session', 403); }
+  if (isGuest(user)) { throw new WebError(inviteOf(user) === null ? 'not available in a jukebox session' : 'not available to a guest', 403); }
   // A shared-playlist link is for the tracks of one playlist. Which paths it may ask for is the
   // wall's to decide; these routes are refused here as well, whatever the wall made of it.
   if (req.sharedPlaylistId !== undefined) { throw new WebError('Forbidden', 403); }
@@ -114,10 +149,30 @@ export function accountOf(req) {
 }
 
 /**
- * The state as this account may see it: its own groups, its own speakers and
- * the speakers in its groups. An admin sees all of it.
+ * Whoever may ask the multiroom API anything at all: an account, or a guest
+ * of a multiroom group. Every multiroom route starts here.
+ */
+export function callerOf(req) {
+  const user = req.user;
+  if (inviteOf(user) !== null && typeof user.username === 'string' && user.username !== '' && user.federation !== true && req.sharedPlaylistId === undefined) { return user; }
+  return accountOf(req);
+}
+
+/**
+ * The state as this caller may see it. An account: its own groups, its own
+ * speakers and the speakers in its groups; an admin, all of it. A guest: the
+ * group it was invited to, and no speaker, by name or by id (whose phone is
+ * in the kitchen is not a guest's to know; how many are listening is in the
+ * group), and of the track it is on, not which account queued it.
  */
 export function visibleState(state, user) {
+  if (isGuest(user)) {
+    return {
+      ...state,
+      groups: state.groups.filter((group) => commands(user, group)).map((group) => ({ ...group, speakers: [], current: unsigned(group.current) })),
+      speakers: [],
+    };
+  }
   if (user.admin === true) { return state; }
   const groups = state.groups.filter((group) => commands(user, group));
   const mine = new Set(groups.map((group) => group.id));
@@ -171,6 +226,7 @@ const defaultDeps = {
   engineStatus: () => multiroom.status(),
   relayStatus: () => relayStatus(),
   resolve: (files, user) => resolveItems(files, user),
+  invites,
   now: () => Date.now(),
   timers: { setTimeout, clearTimeout },
   feed: {},    // what createFeed takes besides the events, the request, the clock and the timers
@@ -184,7 +240,7 @@ export function createControl(overrides = {}) {
   const deps = { ...defaultDeps, ...overrides };
   const downSaid = new Map();   // why the engine could not be asked → when that was last logged
   const holds = new Set();      // answers held back a moment: each a function that ends its hold now
-  const who = accountOf;
+  const who = callerOf;
 
   /** The engine could not be asked: the reason for the log, one sentence for the client. */
   function unavailable(cmd, err) {
@@ -219,12 +275,42 @@ export function createControl(overrides = {}) {
     ...deps.feed,
   });
 
+  // An invite that is made or ends is a change to what the state shows (which
+  // groups have guests), and the end of what a waiting guest may be shown:
+  // everyone who waits is answered.
+  const offInvites = deps.invites.onChange(() => { feed.touch(); });
+  // A group that is no more takes its invite with it. Deleting one by its
+  // route ends it there and then (below); this is for a group that went any
+  // other way (an engine that came back without it). Only what the engine
+  // SAYS, of itself, is gone by: a state that was asked for is the feed's.
+  const onEngineEvent = (message) => {
+    if (message?.event !== 'state' || !Array.isArray(message.state?.groups)) { return; }
+    const ended = deps.invites.keep(new Set(message.state.groups.map((group) => group.id)));
+    if (ended > 0) { winston.info(`[multiroom] ${ended} invite(s) ended: the group is no more`); }
+  };
+  deps.events.on('engine-event', onEngineEvent);
+
   /** The state as the engine holds it now. Asked, not remembered: what was true a moment ago decides nothing. */
   const look = async () => (await ask('state.get')).state;
+
+  /**
+   * The state as an answer shows it to this caller: what it may see, and for
+   * an account, which of those groups have guests invited (`invited`). The
+   * code is not in it: that is asked for, by the one who may (the invite route).
+   */
+  function shownTo(state, user) {
+    const view = visibleState(state, user);
+    if (isGuest(user)) { return view; }
+    return { ...view, groups: view.groups.map((group) => ({ ...group, invited: deps.invites.of(group.id) !== null })) };
+  }
 
   /** The group a route names, by its id or as "default" (the account's own, made the first time). Undefined when there is none. */
   async function findGroup(req, user) {
     let gid = req.params.gid;
+    // A guest names the group it was invited to, by its id, and no other.
+    // Before the engine is asked anything: "default" would make the group
+    // of the account whose name the guest carries.
+    if (isGuest(user) && gid !== inviteOf(user)?.group) { return { state: null, group: undefined }; }
     if (gid === 'default') {
       gid = (await ask('group.default', { user: user.username })).group;
     } else if (typeof gid !== 'string' || !GROUP_ID.test(gid)) {
@@ -234,10 +320,22 @@ export function createControl(overrides = {}) {
     return { state, group: state.groups.find((group) => group.id === gid) };
   }
 
+  /**
+   * A guest whose invite ended while its request was under way is told so,
+   * and its request goes no further: the wall let it in a moment ago, and
+   * between the wall and here the engine was asked something, which takes a
+   * moment (and a guest that waits on the state, half a minute).
+   */
+  function stillInvited(user) {
+    const invite = inviteOf(user);
+    if (invite !== null && deps.invites.byId(invite.id) === null) { throw new WebError(ENDED, 401); }
+  }
+
   /** The group a route names, for an account that commands it. Anyone else's is "no such group". */
   async function groupFor(req) {
     const user = who(req);
     const { state, group } = await findGroup(req, user);
+    stillInvited(user);
     if (group === undefined || !commands(user, group)) { throw new WebError('no such group', 404); }
     return { user, state, group };
   }
@@ -285,9 +383,22 @@ export function createControl(overrides = {}) {
       next();
     });
 
+    // Every route below is mounted through this, and says here whether a
+    // guest may call it: `{ guest: true }`. One that says nothing is closed
+    // to guests, so a route that is added later is closed until somebody
+    // decides otherwise. (What a guest may do with the group it names is
+    // then the same check an account gets: commands(), in groupFor().)
+    const route = (method, path, handler, { guest = false } = {}) => {
+      app[method](`${PREFIX}${path}`, (req, res, next) => {
+        if (isGuest(req.user) && !guest) { throw new WebError('not available to a guest', 403); }
+        return handler(req, res, next);
+      });
+    };
+    const GUEST = { guest: true };
+
     // ── the state ─────────────────────────────────────────────────────────
 
-    app.get(`${PREFIX}/state`, async (req, res) => {
+    route('get', '/state', async (req, res) => {
       const user = who(req);
       const { since } = read(SCHEMAS.state, req.query || {});
       if (since === undefined) {
@@ -295,16 +406,25 @@ export function createControl(overrides = {}) {
         // client is shown trails a change by the moment the engine takes to
         // say it, which a request made right after a command would notice.)
         const { rev, state } = await feed.fresh();
-        return res.json({ rev, now: deps.now(), state: visibleState(state, user) });
+        stillInvited(user);
+        return res.json({ rev, now: deps.now(), state: shownTo(state, user) });
       }
       // A client that went away before this ran: its 'close' has been and gone, and nothing would let go of the wait.
       if (res.destroyed === true || res.writableEnded === true) { return undefined; }
-      const waiting = feed.wait(since, user.username);
+      // How many may wait is counted for each account, and for each invite by
+      // itself: a room full of guests does not use up what their host's own
+      // pages wait with. (The invite's own object: no account's name is that.)
+      const invite = inviteOf(user);
+      const held = invite === null ? null : deps.invites.byId(invite.id);
+      if (invite !== null && held === null) { throw new WebError(ENDED, 401); }
+      const waiting = feed.wait(since, invite === null ? user.username : held);
       let gone = false;
       // (Also emitted when the answer has been sent: letting go of nothing is harmless.)
       res.on('close', () => { gone = true; waiting.cancel(); });
       await waiting.done;
       if (gone) { return undefined; }
+      // This request passed the wall up to half a minute ago.
+      stillInvited(user);
       let shown;
       try {
         shown = await feed.current();
@@ -321,13 +441,16 @@ export function createControl(overrides = {}) {
         // away. Why it is away is in the log already (unavailable(), above, and the controller's own lines).
         return res.status(503).json({ error: err.message });
       }
+      // And once more. What the feed holds it gives at once, but after the engine has come back it
+      // holds nothing and has to ask: that takes a moment, and an invite can end in it.
+      stillInvited(user);
       // `now` beside the state's own `at`: a playing group's position has moved on by the difference.
-      return res.json({ rev: shown.rev, now: deps.now(), state: visibleState(shown.state, user) });
-    });
+      return res.json({ rev: shown.rev, now: deps.now(), state: shownTo(shown.state, user) });
+    }, GUEST);
 
     // ── groups ────────────────────────────────────────────────────────────
 
-    app.post(`${PREFIX}/groups`, async (req, res) => {
+    route('post', '/groups', async (req, res) => {
       const user = who(req);
       const { name } = read(SCHEMAS.name, bodyOf(req));
       const params = { owner: user.username, name };
@@ -336,15 +459,52 @@ export function createControl(overrides = {}) {
       if (user.admin !== true) { params.max = MAX_GROUPS_PER_ACCOUNT; }
       res.json(await ask('group.create', params));
     });
-    app.post(`${PREFIX}/groups/default`, async (req, res) => {
+    route('post', '/groups/default', async (req, res) => {
       const user = who(req);
       read(SCHEMAS.none, bodyOf(req));
       res.json(await ask('group.default', { user: user.username }));
     });
-    app.delete(`${PREFIX}/groups/:gid`, groupCommand('group.delete'));
-    app.post(`${PREFIX}/groups/:gid/rename`, groupCommand('group.rename', SCHEMAS.name));
+    route('delete', '/groups/:gid', async (req, res) => {
+      read(SCHEMAS.none, bodyOf(req));
+      const { group } = await groupFor(req);
+      const answer = await ask('group.delete', { group: group.id });
+      // Its invite goes with it: a guest of a group that is no more is a guest of nothing.
+      deps.invites.end(group.id);
+      res.json(answer);
+    });
+    route('post', '/groups/:gid/rename', groupCommand('group.rename', SCHEMAS.name));
 
-    app.post(`${PREFIX}/groups/:gid/speakers`, async (req, res) => {
+    // ── guests ────────────────────────────────────────────────────────────
+
+    // The group's invite, made if it has none: the code a guest's link holds
+    // (/remote/<code>), and when it ends. Asked for again, it is the same
+    // one: showing the code a second time does not put the guests of the
+    // first out. The owner's alone to ask for, not an admin's: an invite
+    // lends what the OWNER may read, and commanding a group is not that.
+    route('post', '/groups/:gid/invite', async (req, res) => {
+      read(SCHEMAS.none, bodyOf(req));
+      const { user, group } = await groupFor(req);
+      if (group.owner !== user.username) { throw new WebError('only the account a group belongs to can invite guests to it', 403); }
+      let opened;
+      try {
+        // With the account's own row, not only its name: a guest is let in for as long as THIS account is there.
+        opened = deps.invites.open(group.id, group.owner, Number.isInteger(user.id) ? user.id : null);
+      } catch (err) {
+        if (!(err instanceof RangeError)) { throw err; }
+        throw new WebError(err.message, 409);
+      }
+      if (opened.created) { winston.info(`[multiroom] ${JSON.stringify(user.username)} invited guests to a group`); }
+      res.json({ code: opened.invite.code, expiresAt: opened.invite.expiresAt });
+    });
+    // End it: every guest that came by it is out, at once. The owner's to do, and an admin's.
+    route('delete', '/groups/:gid/invite', async (req, res) => {
+      read(SCHEMAS.none, bodyOf(req));
+      const { user, group } = await groupFor(req);
+      if (deps.invites.end(group.id)) { winston.info(`[multiroom] ${JSON.stringify(user.username)} ended the invite to a group`); }
+      res.json({});
+    });
+
+    route('post', '/groups/:gid/speakers', async (req, res) => {
       const user = who(req);
       const { add, remove } = read(SCHEMAS.speakers, bodyOf(req));
       if (add.length === 0 && remove.length === 0) { throw new WebError('nothing to add or remove', 400); }
@@ -373,54 +533,68 @@ export function createControl(overrides = {}) {
 
     // ── transport, modes, volume ──────────────────────────────────────────
 
-    app.post(`${PREFIX}/groups/:gid/play`, groupCommand('play', SCHEMAS.play));
-    app.post(`${PREFIX}/groups/:gid/pause`, groupCommand('pause'));
-    app.post(`${PREFIX}/groups/:gid/stop`, groupCommand('stop'));
-    app.post(`${PREFIX}/groups/:gid/next`, groupCommand('next'));
-    app.post(`${PREFIX}/groups/:gid/previous`, groupCommand('previous'));
-    app.post(`${PREFIX}/groups/:gid/seek`, groupCommand('seek', SCHEMAS.seek));
-    app.post(`${PREFIX}/groups/:gid/repeat`, groupCommand('repeat', SCHEMAS.repeat));
-    app.post(`${PREFIX}/groups/:gid/shuffle`, groupCommand('shuffle', SCHEMAS.shuffle));
-    app.post(`${PREFIX}/groups/:gid/volume`, groupCommand('group.volume', SCHEMAS.volume));
+    // A guest plays, pauses, skips, seeks and sets the volume, as a jukebox's
+    // guest could. Stopping, and how the queue repeats and shuffles, are the
+    // host's.
+    route('post', '/groups/:gid/play', groupCommand('play', SCHEMAS.play), GUEST);
+    route('post', '/groups/:gid/pause', groupCommand('pause'), GUEST);
+    route('post', '/groups/:gid/stop', groupCommand('stop'));
+    route('post', '/groups/:gid/next', groupCommand('next'), GUEST);
+    route('post', '/groups/:gid/previous', groupCommand('previous'), GUEST);
+    route('post', '/groups/:gid/seek', groupCommand('seek', SCHEMAS.seek), GUEST);
+    route('post', '/groups/:gid/repeat', groupCommand('repeat', SCHEMAS.repeat));
+    route('post', '/groups/:gid/shuffle', groupCommand('shuffle', SCHEMAS.shuffle));
+    route('post', '/groups/:gid/volume', groupCommand('group.volume', SCHEMAS.volume), GUEST);
 
     // ── the queue ─────────────────────────────────────────────────────────
 
-    app.get(`${PREFIX}/groups/:gid/queue`, async (req, res) => {
+    // A guest reads the queue, adds to it, removes from it and jumps in it.
+    // Moving a track and clearing the queue are the host's.
+    route('get', '/groups/:gid/queue', async (req, res) => {
       const { from, limit } = read(SCHEMAS.page, req.query || {});
-      const { group } = await groupFor(req);
-      res.json(await ask('queue.get', { group: group.id, from, limit }));
-    });
-    app.post(`${PREFIX}/groups/:gid/queue/add`, async (req, res) => {
+      const { user, group } = await groupFor(req);
+      const page = await ask('queue.get', { group: group.id, from, limit });
+      // (The engine took a moment to answer: a guest whose invite ended in it is not shown the queue.)
+      stillInvited(user);
+      // A guest is shown what is queued, and not which account queued it.
+      res.json(isGuest(user) && Array.isArray(page?.items) ? { ...page, items: page.items.map(unsigned) } : page);
+    }, GUEST);
+    route('post', '/groups/:gid/queue/add', async (req, res) => {
       const { files, at, play, start } = read(SCHEMAS.add, bodyOf(req));
+      // A guest's page queues a track at a press. A thousand to a request is an account's album
+      // collection, and from somebody who came by a link it is a thousand lookups for one request.
+      if (isGuest(who(req)) && files.length > MAX_GUEST_FILES) { throw new WebError(`a guest queues at most ${MAX_GUEST_FILES} tracks at a time`, 400); }
       const { user, group } = await groupFor(req);
       const { items, skipped } = await deps.resolve(files, user);
       // Nothing of it can be played: the queue is as it was, and the answer says why for each.
       if (items.length === 0) { return res.json({ ids: [], skipped }); }
       // Measured as it goes to the engine: more than its line takes would never be answered.
       if (Buffer.byteLength(JSON.stringify(items), 'utf8') > MAX_ADD_BYTES) { throw new WebError('that is more than one request can queue: send fewer tracks at a time', 400); }
+      // (Looking the tracks up took a moment as well.)
+      stillInvited(user);
       const { ids: added } = await ask('queue.add', { group: group.id, items, at, play, start });
       return res.json({ ids: added, skipped });
-    });
-    app.post(`${PREFIX}/groups/:gid/queue/remove`, groupCommand('queue.remove', SCHEMAS.remove));
-    app.post(`${PREFIX}/groups/:gid/queue/move`, groupCommand('queue.move', SCHEMAS.move));
-    app.post(`${PREFIX}/groups/:gid/queue/play`, groupCommand('queue.play', SCHEMAS.one));
-    app.post(`${PREFIX}/groups/:gid/queue/clear`, groupCommand('queue.clear'));
+    }, GUEST);
+    route('post', '/groups/:gid/queue/remove', groupCommand('queue.remove', SCHEMAS.remove), GUEST);
+    route('post', '/groups/:gid/queue/move', groupCommand('queue.move', SCHEMAS.move));
+    route('post', '/groups/:gid/queue/play', groupCommand('queue.play', SCHEMAS.one), GUEST);
+    route('post', '/groups/:gid/queue/clear', groupCommand('queue.clear'));
 
     // ── one speaker ───────────────────────────────────────────────────────
 
-    app.post(`${PREFIX}/speakers/:sid/volume`, async (req, res) => {
+    route('post', '/speakers/:sid/volume', async (req, res) => {
       const { volume } = read(SCHEMAS.volume, bodyOf(req));
       const { speaker } = await speakerFor(req);
       res.json(await ask('speaker.volume', { speaker: speaker.id, volume }));
     });
-    app.post(`${PREFIX}/speakers/:sid/mute`, async (req, res) => {
+    route('post', '/speakers/:sid/mute', async (req, res) => {
       const { muted } = read(SCHEMAS.mute, bodyOf(req));
       const { speaker } = await speakerFor(req);
       res.json(await ask('speaker.mute', { speaker: speaker.id, muted }));
     });
     // Stop remembering one that is not connected. Its own account's to say, not its group's:
     // whoever commands the group can take it out of the group, which is all the group has of it.
-    app.post(`${PREFIX}/speakers/:sid/forget`, async (req, res) => {
+    route('post', '/speakers/:sid/forget', async (req, res) => {
       read(SCHEMAS.none, bodyOf(req));
       const { speaker } = await speakerFor(req, { own: true });
       res.json(await ask('speaker.forget', { speaker: speaker.id }));
@@ -435,6 +609,8 @@ export function createControl(overrides = {}) {
 
   /** The server is stopping or rebooting: answer whoever is waiting, and stop listening to the engine. */
   function close() {
+    offInvites();
+    deps.events.off('engine-event', onEngineEvent);
     feed.close();
     for (const end of [...holds]) { end(); }
   }
@@ -456,6 +632,14 @@ let plays = null;
 export function setup(mstream) {
   stop();
   if (plays === null) { plays = createPlayCounter({ events: multiroom.events }); }
+  // The invites outlive a boot of the app (src/state/multiroom-invites.js).
+  // A boot that finds multiroom switched off ends them all: whoever switched
+  // it off has put the guests out, and switching it on again an hour later
+  // must not let them back in.
+  if (!defaultDeps.enabled()) {
+    const ended = invites.endAll();
+    if (ended > 0) { winston.info(`[multiroom] ${ended} invite(s) ended: multiroom is switched off`); }
+  }
   control = createControl();
   control.mount(mstream);
 }

@@ -35,7 +35,7 @@ import { buildPeerView } from '../state/discovery-peer-view.js';
 import { peerAdder } from '../state/discovery-peer-add.js';
 import { localIdentitySets, isNovel } from '../db/discovery-novelty.js';
 import { resolveSeedTrack } from './discovery.js';
-import { refuseJukebox } from './discovery-plugin-jobs.js';
+import { refuseGuest } from './discovery-plugin-jobs.js';
 import { joiValidate } from '../util/validation.js';
 import { requireAccount } from '../util/require-account.js';
 import { isAdminAllowed } from '../util/admin-network.js';
@@ -313,7 +313,7 @@ export function setup(mstream) {
   // Blocked and incompatible-model peers are nobody's to see. In memory
   // only, so no requireIndex: it answers during a scan. no-store, because
   // clients poll it (every 15 s, every 3 s while an Add runs).
-  mstream.use('/api/v1/discovery/p2p/peers', refuseJukebox);
+  mstream.use('/api/v1/discovery/p2p/peers', refuseGuest);
   mstream.get('/api/v1/discovery/p2p/peers', (req, res) => {
     requireP2p();
     requireAccount(req);

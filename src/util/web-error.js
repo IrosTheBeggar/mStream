@@ -67,6 +67,34 @@ export function classifyError(error) {
   return { kind: 'unhandled', status: 500, level: 'error', stack: true };
 }
 
+// A request's address as a log line may hold it. A token rides in the query
+// of many addresses (`?token=…`: a picture or an audio element cannot send a
+// header), and the terminal handler writes the address of every request it
+// refuses or fails at. A token is a credential, and a log is read by more
+// people, and kept for longer, than may hold one. That there was a token is
+// kept; what it was is not. (The name is matched as the server reads it:
+// `%74oken` is `token` to the query parser, and so is `token[]`.)
+//
+// The code of a remote's link is the same kind of thing, and it is in the
+// path: `/remote/<code>` lets in whoever has the code (a group's guest, a
+// jukebox's remote). One that is nearly right is nearly a secret, so what
+// follows `/remote/` is hidden whatever it is.
+const REMOTE_CODE = /^(\/+remote\/+)[^/?#]+/i;
+export function urlForLog(url) {
+  const text = String(url).replace(REMOTE_CODE, '$1(hidden)');
+  const at = text.indexOf('?');
+  if (at === -1) { return text; }
+  const hash = text.indexOf('#', at);
+  const query = text.slice(at + 1, hash === -1 ? undefined : hash);
+  const hidden = query.split('&').map((pair) => {
+    const eq = pair.indexOf('=');
+    if (eq === -1) { return pair; }
+    const name = pair.slice(0, eq).replace(/\+/g, ' ').replace(/%([0-9a-fA-F]{2})/g, (_all, hex) => String.fromCharCode(parseInt(hex, 16)));
+    return /^\s*token\s*(\[|$)/i.test(name) ? `${pair.slice(0, eq)}=(hidden)` : pair;
+  }).join('&');
+  return `${text.slice(0, at + 1)}${hidden}${hash === -1 ? '' : text.slice(hash)}`;
+}
+
 // What body-parser / raw-body call their 4xx errors (`error.type`), and what
 // the client is told instead of the parser's own wording. Their two 5xx types
 // (stream.encoding.set, stream.not.readable) mean OUR middleware order is

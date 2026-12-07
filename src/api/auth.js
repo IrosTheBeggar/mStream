@@ -8,6 +8,7 @@ import * as shared from '../api/shared.js';
 import { isActiveJukeboxToken } from '../api/remote.js';
 import * as federationAuth from './federation-auth.js';
 import * as federationGuest from '../state/federation-guest.js';
+import * as multiroomGuest from './multiroom-guest.js';
 import WebError from '../util/web-error.js';
 
 export function setup(mstream) {
@@ -89,9 +90,18 @@ export function setup(mstream) {
 
     const decoded = verifyToken(token, req);
 
+    // A guest of a multiroom group (api/multiroom-guest.js). Its token names
+    // an invite and no account, and is judged as a guest's or not at all:
+    // asked BEFORE anything below could take it for a login, and whatever
+    // else it carries. What a guest may ask for is decided in there too.
+    if (multiroomGuest.claimsInvite(decoded)) {
+      req.user = multiroomGuest.authenticate(decoded, req);
+      return next();
+    }
+
     // Handle jukebox tokens
     if (decoded.jukebox === true && decoded.username) {
-      req.user = buildJukeboxUser(decoded, token);
+      req.user = buildGuestUser(decoded, token);
       return next();
     }
 
@@ -173,6 +183,15 @@ function verifyToken(token, req) {
   try {
     return jwt.verify(token, config.program.secret);
   } catch (err) {
+    // A guest's token whose own time is up is an invite that has ended, and
+    // that is no news: a guest's page left open overnight asks once more and
+    // is told, in the words it is told every other way an invite ends. (The
+    // library says "expired" only of a token whose signature it has checked,
+    // so what the token claims to be can be read.)
+    if (err?.name === 'TokenExpiredError' && multiroomGuest.claimsInvite(jwt.decode(token))) {
+      winston.debug(`Rejected a guest's token whose time is up, from ${req.ip} on ${req.path}`);
+      throw new WebError(multiroomGuest.ENDED, 401);
+    }
     winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${err.message}`);
     throw new WebError('Authentication Error', 401);
   }
@@ -180,11 +199,13 @@ function verifyToken(token, req) {
 
 // A jukebox session's restricted user: real user's libraries, no writes,
 // never admin. Verifies the token belongs to an ACTIVE jukebox session.
-// `jukebox: true` marks it for the routes that act on the account itself
+// `guest: true` marks it for the routes that act on the account itself
 // (the Discover plug-ins, whose jobs write files and whose removals delete
 // them) — those refuse a remote-control guest outright, whatever the
-// owner's own rights are.
-function buildJukeboxUser(decoded, token) {
+// owner's own rights are. (A guest of a multiroom group carries the same
+// mark, with the invite it came by: api/multiroom-guest.js. This one has no
+// invite, and the multiroom routes take it for no guest of theirs.)
+function buildGuestUser(decoded, token) {
   if (!isActiveJukeboxToken(token)) {
     throw new WebError('Jukebox session expired', 401);
   }
@@ -196,7 +217,7 @@ function buildJukeboxUser(decoded, token) {
     ...user,
     vpaths: libraries.map(l => l.name),
     admin: false,
-    jukebox: true,
+    guest: true,
     allow_upload: 0,
     allow_mkdir: 0,
     allow_file_modify: 0,

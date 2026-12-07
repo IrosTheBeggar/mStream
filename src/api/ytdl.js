@@ -30,7 +30,7 @@ import * as ytdlp from '../util/yt-dlp.js';
 import * as ytDlpBootstrap from '../util/yt-dlp-bootstrap.js';
 import * as staging from '../discovery-plugins/staging.js';
 import * as jobs from './ytdl-jobs.js';
-import { refuseJukebox } from './discovery-plugin-jobs.js';
+import { refuseGuest } from './discovery-plugin-jobs.js';
 import fs from 'fs/promises';
 import path from 'node:path';
 
@@ -101,11 +101,11 @@ const exists = (p) => fs.stat(p).then(() => true, () => false);
 
 export function setup(mstream) {
   // A jukebox session holds the owner's account id (auth.js
-  // buildJukeboxUser): the job list would show a remote-control guest the
+  // buildGuestUser): the job list would show a remote-control guest the
   // owner's links and folders. The POST is refused for it anyway (no
   // upload right); the guest is refused at the door, as on the discovery
   // plug-in routes.
-  mstream.use('/api/v1/ytdl', refuseJukebox);
+  mstream.use('/api/v1/ytdl', refuseGuest);
 
   mstream.post("/api/v1/ytdl/", async (req, res) => {
     if (config.program.noUpload === true) { throw new WebError('Uploading Disabled', 403); }

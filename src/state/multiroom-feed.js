@@ -60,8 +60,11 @@ export const CROWDED_POLL_MS = 2000;
  *                        for a client that asks plainly
  *   wait(since, who)   → { done, cancel }: `done` resolves when a client that
  *                        holds revision `since` should be answered. `who` is
- *                        the account, for the limit. cancel() lets go of it
- *                        (its client went away)
+ *                        whom the limit is counted for: an account's name,
+ *                        or the invite a guest came by (compared with ===).
+ *                        cancel() lets go of it (its client went away)
+ *   touch()            something an answer shows has changed that is not the
+ *                      engine's: a new revision, and everyone is answered
  *   rev                the current revision
  *   waiting            how many requests are waiting, the short waits too
  *   close()            answer everyone and stop listening: the server is
@@ -189,10 +192,21 @@ export function createFeed({
     wake();
   }
 
+  /**
+   * Something has changed that the engine knows nothing of, and that an
+   * answer shows all the same (a group's guests: src/api/multiroom-control.js).
+   * A new revision, and everyone waiting is answered.
+   */
+  function touch() {
+    if (closed) { return; }
+    bump();
+  }
+
   return {
     current,
     fresh,
     wait,
+    touch,
     close,
     get rev() { return rev; },
     get waiting() { return waiters.size; },
