@@ -13,6 +13,11 @@
  * was writing held open. That upload is now given up on, which shows as the
  * same line in the log.
  *
+ * Giving up on a part ends the file it was being written to. Ends, not
+ * destroys: Node reports a write stream destroyed with a write in flight as
+ * a failed write, and the handler logged every upload a client abandoned as
+ * "Upload write failed", as if the disk were at fault.
+ *
  * FormData cannot build a broken body, so every request here is written by
  * hand. The server has no users: that is the configuration where anybody who
  * can reach it may upload.
@@ -97,13 +102,15 @@ describe('upload: a body that cannot be read', { timeout: 120_000 }, () => {
     assert.equal(server.proc.exitCode, null, 'the server process is still running');
   };
 
-  // The handler's own lines about bodies it could not read.
-  async function unreadableLines() {
+  // The server's recent log lines that contain `needle`.
+  async function logLines(needle) {
     const r = await fetch(`${server.baseUrl}/api/v1/admin/logs/recent`);
     assert.equal(r.status, 200);
     const { entries } = await r.json();
-    return entries.map((e) => String(e.message ?? '')).filter((m) => m.includes('could not be read'));
+    return entries.map((e) => String(e.message ?? '')).filter((m) => m.includes(needle));
   }
+  // The handler's own line about a body it could not read.
+  const UNREADABLE = 'could not be read';
 
   test('a body cut off in the middle of a file is refused', async () => {
     refused(await post({ chunks: [part('cut.bin', BIG)] }));
@@ -127,7 +134,7 @@ describe('upload: a body that cannot be read', { timeout: 120_000 }, () => {
   });
 
   test('a connection that drops mid-file: the upload is given up on, not left waiting', async () => {
-    const before = (await unreadableLines()).length;
+    const before = (await logLines(UNREADABLE)).length;
     const target = path.join(uploadRoot, 'dropped.bin');
     const res = await post({
       chunks: [part('dropped.bin', BIG)],
@@ -138,7 +145,7 @@ describe('upload: a body that cannot be read', { timeout: 120_000 }, () => {
     assert.deepEqual(res, { dropped: true });
 
     // Without the handler nothing ever ends busboy here, and nothing is logged.
-    await waitFor(async () => (await unreadableLines()).length > before, 'the abandoned upload to be given up on');
+    await waitFor(async () => (await logLines(UNREADABLE)).length > before, 'the abandoned upload to be given up on');
     assert.equal(server.proc.exitCode, null, 'the server process is still running');
   });
 
@@ -147,5 +154,10 @@ describe('upload: a body that cannot be read', { timeout: 120_000 }, () => {
     assert.equal(res.status, 200, `answered ${res.status} ${res.body}`);
     assert.deepEqual(JSON.parse(res.body), {});
     assert.equal(await fs.readFile(path.join(uploadRoot, 'fine.txt'), 'utf8'), 'fine');
+  });
+
+  // Last, so that a line about any of the uploads above has had time to land.
+  test('and none of them was logged as a failed write', async () => {
+    assert.deepEqual(await logLines('Upload write failed'), []);
   });
 });

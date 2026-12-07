@@ -158,9 +158,12 @@ export function setup(mstream) {
       // malformed or cut short (it says the same on `bb`, below). Every part
       // needs a listener, the ones skipped here included: with none, that
       // 'error' is an uncaught exception. And pipe() leaves its destination
-      // open when the source dies, so the write is closed here.
+      // open when the source dies, so the write is ended here: what arrived
+      // is written out and the file closed. Ended, not destroyed: Node
+      // reports a write stream destroyed with a write in flight as a failed
+      // write, and the log would blame the disk for a client that hung up.
       let out = null;
-      file.on('error', () => { if (out) { out.destroy(); } });
+      file.on('error', () => { if (out) { out.end(); } });
 
       // Sanitize filename — strip path separators and traversal sequences
       const rawName = info.filename || 'upload';
