@@ -65,6 +65,8 @@ const CHROME = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH
  *   globals   more of the page for the script to find
  *   readyState  the document's, as the script runs: 'loading' (as it is when a page is read), or later
  * hooks.connect is what the fake Sendspin client's connect() answers (a function that returns a promise).
+ * hooks.offered is the list of controller commands it takes (null: any), hooks.progress what its
+ * trackProgress gives; `commands` is every controller command it was handed.
  */
 function bootPage({ server = fakeServer(), gid = 'default', token = 'tok', cookie = '', username = 'paul', sendspin = true, storage = {}, globals = {}, readyState = 'loading' } = {}) {
   const timers = fakeTimers();
@@ -75,7 +77,8 @@ function bootPage({ server = fakeServer(), gid = 'default', token = 'tok', cooki
   const badge = { textContent: '' };
   const lookups = [];
   const players = [];
-  const hooks = { connect: () => Promise.resolve() };
+  const commands = [];
+  const hooks = { connect: () => Promise.resolve(), offered: null, progress: null };
   const store = new Map(Object.entries(storage));
   /**
    * The Sendspin client, as far as the page uses it, and as the real one
@@ -119,6 +122,16 @@ function bootPage({ server = fakeServer(), gid = 'default', token = 'tok', cooki
       const ended = this.pending;
       this.pending = null;
       if (ended) { ended({ type: 'error' }); }
+    }
+    // A controller command: the real client throws for one the server's last state does not offer (hooks.offered).
+    sendCommand(command, params) {
+      if (hooks.offered !== null && !hooks.offered.includes(command)) { throw new Error(`Command '${command}' is not supported by the server.`); }
+      commands.push(params === undefined ? [command] : [command, params]);
+    }
+    // Where in the track playback is, by the client's own count (hooks.progress), or null.
+    get trackProgress() {
+      if (hooks.progress instanceof Error) { throw hooks.progress; }
+      return hooks.progress;
     }
   }
   const sandbox = {
@@ -164,7 +177,7 @@ function bootPage({ server = fakeServer(), gid = 'default', token = 'tok', cooki
   if (readyState === 'loading') { assert.equal(typeof listeners.document.DOMContentLoaded, 'function', 'the group player no longer starts on DOMContentLoaded: this test needs to know'); }
   const player = vm.runInContext('MSTREAMPLAYER', sandbox);
   return {
-    player, server, timers, toasts, intervals, styles, badge, lookups, players, hooks, sandbox, store,
+    player, server, timers, toasts, intervals, styles, badge, lookups, players, commands, hooks, sandbox, store,
     ready: async () => {
       listeners.document.DOMContentLoaded();
       await settle();
@@ -1219,6 +1232,279 @@ describe('group player: this page as one of the group\'s speakers', LIMIT, () =>
     assert.deepEqual(calls, [['changeView', speakersPanel, nav], ['toggleThing', tab, true]]);
     // A page that has neither (yet): nothing thrown.
     bootPage().sandbox.groupBadgePressed();
+  });
+});
+
+describe('group player: this device\'s own controls, while it is a speaker', LIMIT, () => {
+  /** A browser's Media Session, as far as the page uses one: what is on it, and every call that was made. */
+  function fakeMediaSession() {
+    const session = {
+      metadata: undefined,
+      playbackState: 'none',
+      handlers: {},
+      set: [],          // every setActionHandler: [action, was a handler given?]
+      positions: [],    // every setPositionState: what it was given, null for nothing
+      setActionHandler(action, handler) {
+        session.set.push([action, handler !== null]);
+        if (handler === null) { delete session.handlers[action]; } else { session.handlers[action] = handler; }
+      },
+      setPositionState(state) { session.positions.push(state === undefined ? null : { ...state }); },
+    };
+    return session;
+  }
+  class FakeMediaMetadata {
+    constructor(init) { Object.assign(this, init); }
+  }
+  /** A page of paul's group on a device with a Media Session. `part` is what of it the browser has. */
+  async function onDevice({ session = fakeMediaSession(), part = {} } = {}) {
+    const page = await open(['a'], { globals: { navigator: { userAgent: CHROME, mediaSession: session }, MediaMetadata: FakeMediaMetadata, ...part } });
+    return { ...page, session, shown: () => (session.metadata ? JSON.parse(JSON.stringify(session.metadata)) : session.metadata) };
+  }
+  const metadata = (title = 'One', extra = {}) => ({ timestamp: 5_000_000, title, artist: 'Someone', album: 'Something', progress: { track_progress: 0, track_duration: 200000, playback_speed: 1000 }, ...extra });
+  const resting = (title = 'One', at = 30000) => metadata(title, { progress: { track_progress: at, track_duration: 200000, playback_speed: 0 } });
+  const controller = (commands = ['play', 'pause', 'next', 'previous', 'volume', 'mute', 'seek', 'seek_relative']) => ({ supported_commands: commands, volume: 40, muted: false, repeat: 'off', shuffle: false, seek_max_ms: 200000 });
+  const KEYS = ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto'];
+  /** The Sendspin client says what the server's state is, as it does whenever something of it changes. */
+  const says = (page, serverState) => { page.players[0].config.onStateChange({ isPlaying: true, volume: 100, muted: false, serverState, groupState: {} }); };
+  /** What the device shows and takes, in a few words. */
+  const device = (page) => [page.session.metadata ? page.session.metadata.title : page.session.metadata, page.session.playbackState, Object.keys(page.session.handlers).sort()];
+
+  test('a page that is no speaker leaves the device alone', async () => {
+    const page = await onDevice();
+    page.player.playPause();
+    await settle();
+    assert.equal(page.session.metadata, undefined);
+    assert.deepEqual([page.session.set, page.session.positions, page.session.playbackState], [[], [], 'none']);
+  });
+
+  test('one that was a speaker for a moment and showed nothing leaves it alone too', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    page.player.speaker.stop();
+    page.pagehide();
+    assert.equal(page.session.metadata, undefined, 'nothing was put there, so nothing is taken off');
+    assert.deepEqual([page.session.set, page.session.playbackState], [[], 'none']);
+  });
+
+  test('a speaker shows what the group says it plays, takes the keys the group offers, and says where in the track it is', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    assert.equal(page.session.metadata, undefined, 'nothing before the group has said anything');
+    page.hooks.progress = { positionMs: 61500, durationMs: 200000, playbackSpeed: 1 };
+    says(page, { metadata: metadata(), controller: controller() });
+    assert.deepEqual(page.shown(), { title: 'One', artist: 'Someone', album: 'Something', artwork: [] });
+    assert.ok(page.session.metadata instanceof FakeMediaMetadata, 'as the browser\'s own kind of thing');
+    assert.deepEqual(Object.keys(page.session.handlers).sort(), [...KEYS].sort());
+    assert.equal(page.session.playbackState, 'playing');
+    assert.deepEqual(page.session.positions, [{ duration: 200, position: 61.5, playbackRate: 1 }]);
+  });
+
+  test('it says the track rests when the group says so: a group at rest when the device joins, a pause, a seek that is being prepared', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    // The group rests, and this device has only just joined: there is no stream whose end would say so.
+    says(page, { metadata: resting(), controller: controller() });
+    assert.equal(page.session.playbackState, 'paused');
+    says(page, { metadata: metadata(), controller: controller() });
+    assert.equal(page.session.playbackState, 'playing');
+    // A seek: the group stands at the place it is going to while the audio is prepared, though the stream goes on.
+    says(page, { metadata: resting('One', 120000), controller: controller() });
+    assert.equal(page.session.playbackState, 'paused');
+    says(page, { metadata: metadata('One', { progress: { track_progress: 120000, track_duration: 200000, playback_speed: 1000 } }), controller: controller() });
+    assert.equal(page.session.playbackState, 'playing');
+  });
+
+  test('the keys that seek by a step are not taken: they are the browser\'s', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    assert.deepEqual(page.session.set.map(([action]) => action).filter((action) => action === 'seekbackward' || action === 'seekforward'), []);
+  });
+
+  test('a key is taken only when the group offers its command: the rest are given back to the browser', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller(['play', 'pause']) });
+    assert.deepEqual(Object.keys(page.session.handlers).sort(), ['pause', 'play']);
+    assert.deepEqual(page.session.set.filter(([, given]) => !given).map(([action]) => action).sort(), ['nexttrack', 'previoustrack', 'seekto']);
+    // A speaker of another account in the group: the track, and no key at all.
+    says(page, { metadata: metadata(), controller: controller([]) });
+    assert.deepEqual(page.session.handlers, {});
+    assert.equal(page.shown().title, 'One');
+  });
+
+  test('a key sends its command over the speaker\'s own connection, not as a request of the page\'s', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    page.server.calls.length = 0;
+    page.session.handlers.nexttrack({ action: 'nexttrack' });
+    page.session.handlers.previoustrack({ action: 'previoustrack' });
+    page.session.handlers.pause({ action: 'pause' });
+    page.session.handlers.play({ action: 'play' });
+    page.session.handlers.seekto({ action: 'seekto', seekTime: 61.5 });
+    assert.deepEqual(JSON.parse(JSON.stringify(page.commands)), [['next'], ['previous'], ['pause'], ['play'], ['seek', { position_ms: 61500 }]]);
+    await settle();
+    assert.deepEqual(page.server.calls.filter((call) => call.method === 'POST'), [], 'nothing was asked of the HTTP API');
+  });
+
+  test('a key the group has just stopped offering does nothing, and nothing is thrown at the browser', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    page.hooks.offered = ['play'];   // the client's own state is a step ahead of what the device was given
+    assert.doesNotThrow(() => page.session.handlers.nexttrack({ action: 'nexttrack' }));
+    assert.doesNotThrow(() => page.session.handlers.seekto({ action: 'seekto' }), 'a seek to no place');
+    assert.deepEqual(page.commands, []);
+  });
+
+  test('nothing is put on the device twice: the same word again sets only the place and whether it plays', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    const first = page.session.metadata;
+    const handlers = { ...page.session.handlers };
+    const set = page.session.set.length;
+    says(page, { metadata: metadata(), controller: controller() });
+    says(page, { metadata: resting('One'), controller: controller() });
+    assert.equal(page.session.metadata, first, 'the same texts are not set again');
+    assert.equal(page.session.set.length, set, 'nor are the same keys');
+    assert.deepEqual(Object.keys(page.session.handlers).map((action) => page.session.handlers[action] === handlers[action]), KEYS.map(() => true));
+    assert.equal(page.session.playbackState, 'paused');
+    // Another track: its texts; the keys are as they were.
+    says(page, { metadata: metadata('Two'), controller: controller() });
+    assert.notEqual(page.session.metadata, first);
+    assert.equal(page.shown().title, 'Two');
+    assert.equal(page.session.set.length, set);
+  });
+
+  test('a track whose length is not known: the place is taken off, not left where the last track was', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    page.hooks.progress = { positionMs: 5000, durationMs: 200000, playbackSpeed: 1 };
+    says(page, { metadata: metadata(), controller: controller() });
+    page.hooks.progress = { positionMs: 5000, durationMs: 0, playbackSpeed: 1 };
+    says(page, { metadata: metadata('Radio', { progress: { track_progress: 5000, track_duration: 0, playback_speed: 1000 } }), controller: controller(['play', 'pause', 'seek_relative']) });
+    assert.deepEqual(page.session.positions, [{ duration: 200, position: 5, playbackRate: 1 }, null]);
+    assert.deepEqual(Object.keys(page.session.handlers).sort(), ['pause', 'play']);
+  });
+
+  test('a state that arrives while the speaker is still connecting is shown: the group says it once', async () => {
+    const page = await onDevice();
+    let connected;
+    page.hooks.connect = () => new Promise((resolve) => { connected = resolve; });
+    const starting = page.player.speaker.start();
+    await settle();
+    assert.equal(page.player.speaker.state, 'starting');
+    says(page, { metadata: metadata(), controller: controller() });
+    assert.equal(page.shown().title, 'One');
+    connected();
+    assert.equal(await starting, true);
+    assert.equal(page.shown().title, 'One');
+  });
+
+  test('the group says nothing is on: the device is cleared, and shows the next track when there is one', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    says(page, { metadata: { timestamp: 6_000_000 }, controller: controller(['volume', 'mute']) });
+    assert.deepEqual(device(page), [null, 'none', []]);
+    says(page, { metadata: metadata('Two'), controller: controller() });
+    assert.deepEqual(device(page), ['Two', 'playing', [...KEYS].sort()]);
+  });
+
+  test('the connection drops: what is shown stays while the audio it holds plays on, and the group\'s next word is taken when it is back', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    const set = page.session.set.length;
+    // The client lets go of everything it was told (its connection is gone), and says so.
+    says(page, {});
+    page.players[0].config.reconnect.onReconnecting(1);
+    assert.deepEqual(device(page), ['One', 'playing', [...KEYS].sort()]);
+    assert.equal(page.session.set.length, set, 'nothing was touched');
+    // A key in that moment has nowhere to go, and nothing is thrown at the browser.
+    page.hooks.offered = [];
+    assert.doesNotThrow(() => page.session.handlers.nexttrack({ action: 'nexttrack' }));
+    // Back: the controller's state comes first (the track's waits for the clock), then the track's.
+    page.hooks.offered = null;
+    page.players[0].config.reconnect.onReconnected();
+    says(page, { controller: controller(['play', 'pause']) });
+    assert.deepEqual(device(page), ['One', 'playing', [...KEYS].sort()], 'still as it was: the group has not said what plays');
+    says(page, { metadata: resting('Two'), controller: controller(['play', 'pause']) });
+    assert.deepEqual(device(page), ['Two', 'paused', ['pause', 'play']]);
+  });
+
+  test('stopped, or the page gone: the device no longer shows a track it does not play, and its keys are the browser\'s again', async () => {
+    for (const leave of [(page) => page.player.speaker.stop(), (page) => page.pagehide()]) {
+      const page = await onDevice();
+      await page.player.speaker.start();
+      says(page, { metadata: metadata(), controller: controller() });
+      const pressed = page.session.handlers.nexttrack;
+      leave(page);
+      assert.deepEqual(device(page), [null, 'none', []]);
+      // A key that was pressed in the very moment it was taken away sends nothing.
+      assert.doesNotThrow(() => pressed({ action: 'nexttrack' }));
+      assert.deepEqual(page.commands, []);
+    }
+  });
+
+  test('a word of the group\'s that arrives after this device stopped being a speaker is not shown', async () => {
+    const page = await onDevice();
+    await page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    page.player.speaker.stop();
+    const set = page.session.set.length;
+    // The client that is letting go still had this to say.
+    says(page, { metadata: metadata('Two'), controller: controller() });
+    assert.deepEqual(device(page), [null, 'none', []]);
+    assert.equal(page.session.set.length, set);
+    // Started again, it shows what the group says then.
+    await page.player.speaker.start();
+    says(page, { metadata: metadata('Three'), controller: controller() });
+    assert.deepEqual(device(page), ['Three', 'playing', [...KEYS].sort()]);
+  });
+
+  test('a connect that failed leaves nothing on the device', async () => {
+    const page = await onDevice();
+    page.hooks.connect = () => Promise.reject(new Error('no'));
+    const starting = page.player.speaker.start();
+    says(page, { metadata: metadata(), controller: controller() });
+    assert.equal(await starting, false);
+    assert.deepEqual(device(page), [null, 'none', []]);
+  });
+
+  test('a browser with no Media Session, or with less of one, is a speaker all the same', async () => {
+    // None at all.
+    const none = await open(['a']);
+    await none.player.speaker.start();
+    assert.doesNotThrow(() => says(none, { metadata: metadata(), controller: controller() }));
+    none.player.speaker.stop();
+
+    // No MediaMetadata, no place to set, and a key it does not know: what it has is used, and nothing is thrown.
+    const session = fakeMediaSession();
+    delete session.setPositionState;
+    session.setActionHandler = (action, handler) => {
+      if (action === 'seekto') { throw new TypeError(`${action} is not a key here`); }
+      if (handler === null) { delete session.handlers[action]; } else { session.handlers[action] = handler; }
+    };
+    const less = await onDevice({ session, part: { MediaMetadata: undefined } });
+    await less.player.speaker.start();
+    assert.doesNotThrow(() => says(less, { metadata: metadata(), controller: controller() }));
+    assert.deepEqual(Object.keys(session.handlers).sort(), ['nexttrack', 'pause', 'play', 'previoustrack']);
+    assert.equal(session.metadata, undefined);
+    assert.equal(session.playbackState, 'playing');
+    assert.doesNotThrow(() => less.player.speaker.stop());
+
+    // A client that cannot say where the track is yet, and one that says nothing at all with its change.
+    const early = await onDevice();
+    await early.player.speaker.start();
+    early.hooks.progress = new Error('not synced yet');
+    assert.doesNotThrow(() => says(early, { metadata: metadata(), controller: controller() }));
+    assert.deepEqual(early.session.positions, [null]);
+    assert.doesNotThrow(() => early.players[0].config.onStateChange());
+    assert.doesNotThrow(() => early.players[0].config.onStateChange({}));
+    assert.equal(early.shown().title, 'One', 'and what was shown stays');
   });
 });
 

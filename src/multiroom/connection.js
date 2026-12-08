@@ -16,6 +16,11 @@
 //                                     stream/start, audio chunks, stream/clear,
 //                                     stream/end, server/command: as its group
 //                                     plays, seeks, pauses and is turned up
+//                                  ←  server/state: what its group plays and
+//                                     what may be commanded there, for a client
+//                                     with the metadata or the controller role
+//           client/command         →  a command for its group, from one with
+//                                     the controller role
 //
 // The cryptography is noise.js and the bytes are wire.js. What is here is the
 // ORDER: which message may arrive when, what each one must look like, and what
@@ -41,6 +46,8 @@ import { createHandshake, NoiseError } from './noise.js';
 import * as wire from './wire.js';
 import * as field from './fields.js';
 import * as player from './roles/player.js';
+import * as controller from './roles/controller.js';
+import * as metadata from './roles/metadata.js';
 
 const { WireError, quoted } = wire;
 
@@ -78,9 +85,17 @@ const SERVER_TO_CLIENT = new Set([
   'stream/start', 'stream/clear', 'stream/end', 'group/update',
 ]);
 
-// The role versions this server implements, by identifier. The controller and
-// metadata roles join when the web client does.
-const IMPLEMENTED = new Map([[player.ROLE, player]]);
+// The role versions this server implements, by identifier. Each is a module
+// that says which objects the role has: SUPPORT_KEY, its support object in
+// client/hello, and STATE_KEY, its object in client/state, each null for a
+// role that has none.
+const IMPLEMENTED = new Map([[player.ROLE, player], [controller.ROLE, controller], [metadata.ROLE, metadata]]);
+
+// What a client with the controller or the metadata role is told of a group
+// that nobody has said anything about: nothing may be commanded there, and
+// nothing is on.
+const IDLE_CONTROLLER = Object.freeze({ commands: Object.freeze([]), volume: null, muted: null, repeat: 'off', shuffle: false, seekMaxMs: null });
+const IDLE_METADATA = Object.freeze({ now: Object.freeze({ track: null }), later: null });
 
 // A role-version identifier is at most 64 bytes of ASCII 0x21 to 0x7E, other
 // than the double quote and the backslash.
@@ -122,6 +137,10 @@ let nextId = 1;
  *   onActive, onState, onLeave, onClosed   told when it has been activated,
  *               when a client/state has been applied, when it has sent
  *               client/leave, and when it is gone
+ *   onCommand   (connection, command): a controller command has arrived that
+ *               this connection was offered. `command` is what
+ *               roles/controller.js parseCommand returns. Whether it is still
+ *               allowed at this moment is the groups' to say
  *
  * Returns { id, user, receive(data, isBinary), closed(), close(why, code),
  * snapshot() } and, for the groups and the scheduler, what is listed at the
@@ -132,7 +151,7 @@ export function createConnection({
   transport, identity, serverName, clock, log = () => {},
   user = null, approved = false, psk = null, joinGroup,
   handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
-  onActive = () => {}, onState = () => {}, onLeave = () => {}, onClosed = () => {},
+  onActive = () => {}, onState = () => {}, onLeave = () => {}, onClosed = () => {}, onCommand = () => {},
 }) {
   if (typeof serverName !== 'string' || field.utf8Bytes(serverName) > MAX_NAME_BYTES) { throw new TypeError('connection: serverName is text of at most 64 bytes'); }
   if (typeof joinGroup !== 'function') { throw new TypeError('connection: joinGroup is a function'); }
@@ -174,7 +193,11 @@ export function createConnection({
   let playbackCapable = false;   // 'playback' may be declared on this connection at all
   let playback = false;     // it is declared now
   let streaming = false;    // a player stream is active: between stream/start and stream/end
-  const stats = { jsonIn: 0, jsonOut: 0, audioOut: 0, ignored: 0, bytesIn: 0, bytesOut: 0, states: 0, timeRequests: 0, slowestTimeReplyUs: 0, lastTimeUs: null };
+  let activated = false;    // the first server/activate has gone out: only then may anything else
+  let controllerSent = null;    // the controller state it was last sent, as JSON; null while it has been sent none
+  let offered = new Set();      // the commands that state offers: what a client/command may hold
+  const follower = metadata.createFollower();   // what it holds of the metadata it was sent
+  const stats = { jsonIn: 0, jsonOut: 0, audioOut: 0, ignored: 0, bytesIn: 0, bytesOut: 0, states: 0, commands: 0, timeRequests: 0, slowestTimeReplyUs: 0, lastTimeUs: null };
 
   // ── sending ───────────────────────────────────────────────────────────────
 
@@ -316,15 +339,18 @@ export function createConnection({
       }
       const family = familyOf(roleId);
       if (families.has(family)) { continue; }
-      // A version that needs a support object is not activated without one.
-      if (hello[impl.SUPPORT_KEY] === undefined) {
-        log('debug', `${tag}: lists ${roleId} without its ${impl.SUPPORT_KEY}; not activating it`);
-        continue;
-      }
-      const support = impl.parseSupport(hello[impl.SUPPORT_KEY]);
-      if (!impl.usable(support)) {
-        log('info', `${tag}: ${roleId} is not activated, because it lists no format this server can send`);
-        continue;
+      let support = null;
+      if (impl.SUPPORT_KEY !== null) {
+        // A version that needs a support object is not activated without one.
+        if (hello[impl.SUPPORT_KEY] === undefined) {
+          log('debug', `${tag}: lists ${roleId} without its ${impl.SUPPORT_KEY}; not activating it`);
+          continue;
+        }
+        support = impl.parseSupport(hello[impl.SUPPORT_KEY]);
+        if (!impl.usable(support)) {
+          log('info', `${tag}: ${roleId} is not activated, because it lists no format this server can send`);
+          continue;
+        }
       }
       families.add(family);
       chosen.set(roleId, { impl, support, state: null });
@@ -370,6 +396,7 @@ export function createConnection({
     group = { id: joined.id, name: joined.name, playbackState: joined.playbackState };
     playback = playbackCapable && group.playbackState === 'playing';
     sendJson('server/activate', { activities: playback ? ['playback'] : [], active_roles: [...roles.keys()] });
+    activated = true;
     sendJson('group/update', { playback_state: group.playbackState, group_id: group.id, group_name: group.name });
 
     const why = mayPlay ? '' : (fellBack
@@ -381,6 +408,19 @@ export function createConnection({
       log('info', `${tag}: asks for roles this server does not have: ${unknown.slice(0, MAX_LOGGED_ROLES).map(quoted).join(', ')}${more}`);
     }
     onActive(connection);
+    // A role with an object in server/state is owed that object promptly.
+    // Whoever knows its group says it (setServerState, below), and does so
+    // as soon as the work that is going on now is done. Should nobody have
+    // by then, it is told what holds of a group nobody knows anything about.
+    if (roles.has(controller.ROLE) || roles.has(metadata.ROLE)) {
+      queueMicrotask(() => {
+        try {
+          setServerState({ controller: controllerSent === null ? IDLE_CONTROLLER : null, metadata: follower.told ? null : IDLE_METADATA });
+        } catch (err) {
+          log('error', `${tag}: could not be told its group's state: ${err?.stack || err}`);
+        }
+      });
+    }
   }
 
   // ── messages of an active connection ──────────────────────────────────────
@@ -414,6 +454,7 @@ export function createConnection({
     // out to be bad halfway through changes nothing.
     const parsed = [];
     for (const role of roles.values()) {
+      if (role.impl.STATE_KEY === null) { continue; }   // a role that has nothing to say here
       const raw = payload[role.impl.STATE_KEY];
       if (raw !== undefined) { parsed.push([role, role.impl.parseState(raw, role.support)]); }
     }
@@ -429,6 +470,28 @@ export function createConnection({
     }
     stats.states += 1;
     onState(connection);
+  }
+
+  /**
+   * client/command. It holds an object for each role that has commands, and
+   * the controller's is the only one there is. A command is passed on when
+   * the controller state this client was last sent offers it. The spec has
+   * the server ignore every other: one it does not know, and one that was
+   * taken back while the command was on its way. What the object holds is
+   * checked first all the same: a volume of 300 is a protocol error whether
+   * or not the volume may be set right now.
+   */
+  function onClientCommand(payload) {
+    // An object for a role that is not active is ignored unread: the client
+    // may not have seen the role's removal yet.
+    if (!roles.has(controller.ROLE) || payload[controller.KEY] === undefined) { return; }
+    const command = controller.parseCommand(payload[controller.KEY]);
+    if (command === null || !offered.has(command.command)) {
+      log('debug', `${tag}: a controller command it was not offered${command === null ? '' : ` (${command.command})`}; ignored`);
+      return;
+    }
+    stats.commands += 1;
+    onCommand(connection, command);
   }
 
   function onGoodbye(payload) {
@@ -455,9 +518,7 @@ export function createConnection({
       case 'client/leave':
         onLeave(connection);
         return undefined;
-      // Commands belong to the controller role, which no connection has yet;
-      // an object for an inactive role is ignored, not an error.
-      case 'client/command': return undefined;
+      case 'client/command': return onClientCommand(payload);
       case 'client/hello': throw new WireError('a second client/hello');
       case 'client/init': throw new WireError('client/init after the handshake');
       // Only the server starts a re-handshake, and this one has not.
@@ -563,7 +624,9 @@ export function createConnection({
       playback,
       streaming,
       roles: [...roles.keys()],
-      // Ready for a role's data: the client has sent that role's state.
+      // Ready for a role's data: the client has sent that role's state. (A
+      // role that has no state of the client's is not listed: it is sent
+      // what it is sent from the moment it is active.)
       ready: [...roles.entries()].filter(([, role]) => role.state !== null).map(([roleId]) => roleId),
       available,
       commands,
@@ -585,7 +648,7 @@ export function createConnection({
         slowestReplyUs: stats.slowestTimeReplyUs,
         sinceLastMs: stats.lastTimeUs === null ? null : Math.round((clock.now() - stats.lastTimeUs) / 1000),
       },
-      messages: { in: stats.jsonIn, out: stats.jsonOut, audioOut: stats.audioOut, ignored: stats.ignored, bytesIn: stats.bytesIn, bytesOut: stats.bytesOut, states: stats.states },
+      messages: { in: stats.jsonIn, out: stats.jsonOut, audioOut: stats.audioOut, ignored: stats.ignored, bytesIn: stats.bytesIn, bytesOut: stats.bytesOut, states: stats.states, commands: stats.commands },
     };
   }
 
@@ -685,6 +748,48 @@ export function createConnection({
     return true;
   }
 
+  /**
+   * Bring what it has been told of its group up to date: server/state.
+   *   controller   what roles/controller.js stateObject takes: the commands
+   *                it may send, and the group's volume, mute, repeat and
+   *                shuffle
+   *   metadata     { now, later }: what its group plays now and what it will
+   *                play from a moment still to come (roles/metadata.js)
+   *   at           the moment "now" and "later" were told apart at, on the
+   *                engine's clock; this moment when it is left out
+   * Each is for the role of that name, and is dropped when this connection
+   * does not have that role; null leaves a role as it was. Only what differs
+   * from what the client already holds is sent, so this may be called as
+   * often as anything may have changed. Nothing is sent before the first
+   * server/activate has gone out.
+   */
+  function setServerState({ controller: controls = null, metadata: shown = null, at = null } = {}) {
+    if (!live() || !activated) { return false; }
+    // Both roles' objects are worked out before anything is counted as sent.
+    // A state that cannot be made into an object is a mistake of whoever
+    // made it: it is thrown back, and this client's count of what it holds
+    // and of what it has been offered is as it was.
+    let object = null;
+    let spelled = null;
+    if (controls !== null && roles.has(controller.ROLE)) {
+      object = controller.stateObject(controls);
+      spelled = JSON.stringify(object);
+      if (spelled === controllerSent) { object = null; }
+    }
+    const shows = shown !== null && roles.has(metadata.ROLE) ? follower.update(shown, at ?? clock.now()) : [];
+    const payload = {};
+    if (object !== null) {
+      payload[controller.KEY] = object;
+      controllerSent = spelled;
+      offered = new Set(object.supported_commands);
+    }
+    if (shows.length > 0) { payload[metadata.KEY] = shows[0]; }
+    if (Object.keys(payload).length > 0) { sendJson('server/state', payload); }
+    // A state that holds from now and the one that is to follow it are two messages: an object holds one of them.
+    for (const later of shows.slice(1)) { sendJson('server/state', { [metadata.KEY]: later }); }
+    return true;
+  }
+
   const connection = {
     id, user, receive, closed, close, snapshot,
     // For the groups (groups.js) and, as a group's speaker, the scheduler (scheduler.js).
@@ -695,6 +800,10 @@ export function createConnection({
     get available() { return available === true; },
     /** It has a player role: it is a speaker. (Only a connection that may play has roles at all.) */
     get isPlayer() { return roles.has(player.ROLE); },
+    /** It has the controller role: it may be offered commands for its group. */
+    get isController() { return roles.has(controller.ROLE); },
+    /** It has the metadata role: it is told what its group plays. */
+    get showsMetadata() { return roles.has(metadata.ROLE); },
     get playbackCapable() { return playbackCapable; },
     get streaming() { return streaming; },
     player: playerNow,
@@ -708,6 +817,7 @@ export function createConnection({
     buffered,
     setVolume: (volume) => playerCommand('volume', { volume }),
     setMute: (muted) => playerCommand('mute', { mute: muted }),
+    setServerState,
   };
   waitFor('client/init');
   return connection;

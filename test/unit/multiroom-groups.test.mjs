@@ -39,9 +39,10 @@ import {
   MAX_GROUPS, MAX_DEFAULT_GROUPS, MAX_PLAYING, MAX_NAME_BYTES, STATE_EVENT_DELAY_MS, CHECKPOINT_MS, EMPTY_GRACE_MS, PREVIOUS_RESTARTS_AFTER_MS, MAX_QUEUE_PAGE,
   MAX_SPEAKERS_PER_ACCOUNT, MAX_KNOWN_SPEAKERS,
 } from '../../src/multiroom/groups.js';
-import { MAX_ITEMS } from '../../src/multiroom/queue.js';
+import { MAX_ITEMS, MAX_DURATION_MS } from '../../src/multiroom/queue.js';
 import { createScheduler, TICK_MS, MIN_LEAD_MS, COMMIT_MS, SOCKET_HIGH_WATER_BYTES } from '../../src/multiroom/scheduler.js';
 import { fakeClock, fakeTimers, fakeLibrary, fakeEncoders, fakeConnection, fakeStore, settle, readFrame, violations, FLAC } from '../helpers/multiroom-fakes.mjs';
+import { SETTLE_US } from '../../src/multiroom/roles/metadata.js';
 
 /**
  * Every test ends with the same check: nothing was asked of a connection that
@@ -2400,5 +2401,1020 @@ describe('multiroom groups: what is saved', { timeout: 60_000 }, () => {
     assert.deepEqual(written.speakers[7], { id: 'speaker 7', user: 'paul', name: 'Speaker 7', group: id(1), lastSeen: 1007 });
     assert.equal(written.speakers[0].lastSeen, 0, 'a time that is not a number is no time');
     assert.deepEqual([kinds(written.groups), written.speakers.length], [[MAX_DEFAULT_GROUPS, MAX_GROUPS], MAX_KNOWN_SPEAKERS]);
+  });
+});
+
+// ── the controller and metadata roles ────────────────────────────────────────
+
+const SETTLE_MS = SETTLE_US / 1000;
+const ALL_COMMANDS = ['play', 'pause', 'stop', 'next', 'previous', 'volume', 'mute', 'repeat_off', 'repeat_one', 'repeat_all', 'shuffle', 'unshuffle', 'seek', 'seek_relative'];
+const NO_TRANSPORT = ['volume', 'mute', 'repeat_off', 'repeat_one', 'repeat_all', 'shuffle', 'unshuffle'];
+const usOfFrames = (frames) => Math.round(frames * 1e6 / SECOND);
+/** A client with both roles: a speaker unless it is said not to be one. */
+const remote = (env, id, options = {}) => connect(env, id, { controller: true, metadata: true, ...options });
+/** What a connection has been told of its group since it was last asked, once what is going on is done. */
+async function told(connection) {
+  await settle(2);
+  return connection.states();
+}
+/** The last word on one role among those. */
+const lastOf = (states, role) => states.filter((state) => state[role] !== undefined).at(-1)?.[role];
+/** Send a controller's command, as the listener hands it over. */
+const command = (env, connection, asked) => env.groups.speakers.command(connection, asked);
+/** The server time at which a speaker is to play this frame of this track: the stamp of the chunk it is in, and how far into the chunk. */
+function heardAt(connection, marker, index) {
+  for (const chunk of connection.audio) {
+    for (let frame = 0; frame < chunk.data.length / 4; frame++) {
+      const at = readFrame(chunk.data, frame);
+      if (at.marker === marker && at.index === index) { return chunk.ts + usOfFrames(frame); }
+    }
+  }
+  return null;
+}
+const TEXTS = (name) => ({ title: name, artist: 'Someone', album: 'Something' });
+
+describe('multiroom groups: what a controller is told', { timeout: 60_000 }, () => {
+  test('in its own account\'s group with something queued: every command but switch, and where the group stands', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group, state: { volume: 30 } });
+    connect(env, 'hall', { requested: group, state: { volume: 51 } });
+    env.ask('queue.add', { group, items: [item('a'), item('b')] });
+    const states = await told(kitchen);
+    assert.deepEqual(lastOf(states, 'controller'), {
+      supported_commands: ALL_COMMANDS, volume: 41, muted: false, repeat: 'off', shuffle: false, seek_max_ms: 10000,
+    });
+    assert.equal(lastOf(states, 'controller').volume, env.group(group).volume, 'the volume the state shows, to the same rounding');
+    assert.deepEqual(kitchen.offered, ALL_COMMANDS);
+  });
+
+  test('with nothing queued there is nothing to play with: the volume and the modes are left', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    assert.deepEqual(lastOf(await told(kitchen), 'controller'), { supported_commands: NO_TRANSPORT, volume: 100, muted: false, repeat: 'off', shuffle: false });
+    env.ask('queue.add', { group, items: [item('a')] });
+    assert.deepEqual(lastOf(await told(kitchen), 'controller').supported_commands, ALL_COMMANDS, 'and they come with the first track');
+    env.ask('queue.clear', { group });
+    assert.deepEqual(lastOf(await told(kitchen), 'controller').supported_commands, NO_TRANSPORT, 'and go with the last');
+  });
+
+  test('a track whose length is not known can be moved about in, but not to a place: no seek', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a', { durationMs: null }), item('b')] });
+    const controller = lastOf(await told(kitchen), 'controller');
+    assert.equal(controller.supported_commands.includes('seek'), false);
+    assert.equal(controller.supported_commands.includes('seek_relative'), true);
+    assert.equal('seek_max_ms' in controller, false);
+    env.ask('next', { group });
+    assert.equal(lastOf(await told(kitchen), 'controller').seek_max_ms, 6000, 'the next track has a length');
+  });
+
+  test('how far a seek may go follows the track that plays', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const phone = remote(env, 'phone', { requested: group });
+    assert.equal(lastOf(await told(phone), 'controller').seek_max_ms, 10000);
+    await run(env, 11000);
+    assert.equal(env.group(group).current.title, 'b');
+    assert.equal(lastOf(await told(phone), 'controller').seek_max_ms, 6000);
+  });
+
+  test('a speaker of another account in the group is told how the group stands and is offered nothing', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    remote(env, 'kitchen', { requested: group, state: { volume: 20 } });
+    const annas = remote(env, 'annas', { user: 'anna', state: { volume: 60 } });
+    env.ask('queue.add', { group, items: [item('a')] });
+    env.ask('repeat', { group, mode: 'all' });
+    env.ask('group.speakers', { group, add: ['annas'] });   // an admin's doing, on the main server
+    assert.deepEqual(lastOf(await told(annas), 'controller'), { supported_commands: [], volume: 40, muted: false, repeat: 'all', shuffle: false });
+  });
+
+  test('a group of the same name as the account is not the account\'s: the owner is what counts', async () => {
+    const env = setup();
+    const { group } = env.ask('group.create', { owner: 'anna', name: 'paul' });
+    const pauls = remote(env, 'pauls');
+    env.ask('queue.add', { group, items: [item('a')] });
+    env.ask('group.speakers', { group, add: ['pauls'] });
+    assert.deepEqual(lastOf(await told(pauls), 'controller').supported_commands, []);
+  });
+
+  test('alone in the group it was told it is in, it commands itself: its own volume and mute', async () => {
+    const env = setup();
+    const alone = remote(env, 'alone', { state: { volume: 35, muted: true } });
+    assert.deepEqual(lastOf(await told(alone), 'controller'), { supported_commands: ['volume', 'mute'], volume: 35, muted: true, repeat: 'off', shuffle: false });
+  });
+
+  test('a remote that is no speaker sits alone and has nothing to command', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const pad = remote(env, 'pad', { player: false, requested: group });
+    assert.deepEqual(lastOf(await told(pad), 'controller'), { supported_commands: [], volume: 100, muted: false, repeat: 'off', shuffle: false });
+    // And one that comes when nothing else is going on is told just the same: its coming is reason enough.
+    await settle();
+    const later = remote(env, 'another pad', { player: false });
+    const states = await told(later);
+    assert.deepEqual(lastOf(states, 'controller'), { supported_commands: [], volume: 100, muted: false, repeat: 'off', shuffle: false });
+    assert.deepEqual(Object.keys(lastOf(states, 'metadata')), ['timestamp']);
+  });
+
+  test('the volume is the mean of the speakers that can be set; one that only reports is not counted, and with none it is 100 and cannot be set', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group, state: { volume: 20 } });
+    connect(env, 'amp', { requested: group, state: { volume: 90, commands: ['mute'] } });   // a knob: it says where it is
+    const hall = connect(env, 'hall', { requested: group, state: { volume: 41 } });
+    assert.equal(lastOf(await told(kitchen), 'controller').volume, 31, '30.5, to the nearest whole number');
+
+    env.gone(hall);
+    assert.equal(lastOf(await told(kitchen), 'controller').volume, 20);
+
+    kitchen.playerState.commands = ['mute'];
+    env.groups.speakers.changed(kitchen);
+    const none = lastOf(await told(kitchen), 'controller');
+    assert.equal(none.volume, 100);
+    assert.equal(none.supported_commands.includes('volume'), false, 'a speaker may change what it takes in mid-session');
+    assert.equal(none.supported_commands.includes('mute'), true);
+  });
+
+  test('the group is muted when every speaker that can be muted is; with none that can, it is not, and cannot be', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group, state: { muted: true } });
+    const hall = connect(env, 'hall', { requested: group, state: { muted: false } });
+    connect(env, 'amp', { requested: group, state: { muted: false, commands: ['volume'] } });   // cannot be muted from here
+    assert.equal(lastOf(await told(kitchen), 'controller').muted, false, 'one of the two is not');
+
+    hall.playerState.muted = true;
+    env.groups.speakers.changed(hall);
+    assert.equal(lastOf(await told(kitchen), 'controller').muted, true, 'the amplifier is not asked');
+
+    for (const connection of [kitchen, hall]) {
+      connection.playerState.commands = ['volume'];
+      env.groups.speakers.changed(connection);
+    }
+    const none = lastOf(await told(kitchen), 'controller');
+    assert.equal(none.muted, false);
+    assert.equal(none.supported_commands.includes('mute'), false);
+  });
+
+  test('it is told when something changes, once, and not when nothing does', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('b')] });
+    await told(kitchen);
+
+    env.ask('shuffle', { group, on: true });
+    assert.deepEqual((await told(kitchen)).map((state) => state.controller?.shuffle), [true]);
+    env.ask('repeat', { group, mode: 'one' });
+    assert.deepEqual((await told(kitchen)).map((state) => state.controller?.repeat), ['one']);
+
+    env.ask('repeat', { group, mode: 'one' });
+    env.ask('group.rename', { group, name: 'Downstairs' });
+    env.ask('pause', { group });
+    assert.deepEqual((await told(kitchen)).filter((state) => state.controller !== undefined), [], 'the same again, a name, a pause of what does not play');
+  });
+
+  test('several changes in one command are one word to each client', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    await told(kitchen);
+    // Queued and started in one request: the queue changes, then the group plays.
+    env.ask('queue.add', { group, items: [item('a')], play: true });
+    assert.deepEqual(kitchen.states(), [], 'nothing is said in the middle of a command');
+    assert.equal((await told(kitchen)).filter((state) => state.controller !== undefined).length, 1);
+  });
+
+  test('each group\'s controllers are told of their own group', async () => {
+    const env = setup();
+    const { group: pauls } = env.ask('group.default', { user: 'paul' });
+    const { group: upstairs } = env.ask('group.create', { owner: 'paul', name: 'Upstairs' });
+    const kitchen = remote(env, 'kitchen', { requested: pauls });
+    const attic = remote(env, 'attic', { requested: upstairs });
+    await told(kitchen);
+    await told(attic);
+    env.ask('shuffle', { group: upstairs, on: true });
+    assert.deepEqual(lastOf(await told(attic), 'controller').shuffle, true);
+    assert.deepEqual(await told(kitchen), [], 'nothing of the other group');
+  });
+
+  test('a speaker that is moved to another group is told how that one stands', async () => {
+    const env = setup();
+    const { group: pauls } = env.ask('group.default', { user: 'paul' });
+    const { group: upstairs } = env.ask('group.create', { owner: 'paul', name: 'Upstairs' });
+    env.ask('shuffle', { group: upstairs, on: true });
+    env.ask('queue.add', { group: upstairs, items: [item('b')] });
+    const kitchen = remote(env, 'kitchen', { requested: pauls });
+    assert.deepEqual(lastOf(await told(kitchen), 'controller').supported_commands, NO_TRANSPORT);
+    env.ask('group.speakers', { group: upstairs, add: ['kitchen'] });
+    assert.deepEqual(lastOf(await told(kitchen), 'controller'), { supported_commands: ALL_COMMANDS, volume: 100, muted: false, repeat: 'off', shuffle: true, seek_max_ms: 6000 });
+    env.ask('group.speakers', { group: upstairs, remove: ['kitchen'] });
+    assert.deepEqual(lastOf(await told(kitchen), 'controller'), { supported_commands: ['volume', 'mute'], volume: 100, muted: false, repeat: 'off', shuffle: false }, 'and alone again, itself');
+  });
+
+  test('a client with neither role is told nothing, and one that has gone is told nothing more', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const plain = connect(env, 'plain', { requested: group });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    await told(kitchen);
+    env.gone(kitchen);
+    env.ask('shuffle', { group, on: true });
+    await settle(2);
+    assert.deepEqual(kitchen.log.filter(([kind]) => kind === 'state'), []);
+    assert.deepEqual(plain.log.filter(([kind]) => kind === 'state'), []);
+  });
+
+  test('a mistake in telling one client does not keep the others from hearing it', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const broken = remote(env, 'broken', { requested: group });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    await told(kitchen);
+    broken.setServerState = () => { throw new TypeError('this one is broken'); };
+    env.ask('shuffle', { group, on: true });
+    assert.equal(lastOf(await told(kitchen), 'controller').shuffle, true);
+    assert.equal(env.logs.filter(([level, message]) => level === 'error' && /a client of paul could not be told of its group/.test(message)).length, 1);
+  });
+
+  test('once the engine is stopping nobody is told anything', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const phone = remote(env, 'phone', { requested: group });
+    await told(phone);
+    env.ask('shuffle', { group, on: true });
+    env.groups.stopAll();
+    assert.deepEqual(await told(phone), [], 'what was about to be said is not said');
+  });
+});
+
+describe('multiroom groups: what a controller may ask', { timeout: 60_000 }, () => {
+  /** paul's group with a remote speaker of his in it and three tracks queued, at rest. */
+  function ready(env, options = {}) {
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group, ...options });
+    const { ids } = env.ask('queue.add', { group, items: [item('a'), item('b'), item('c')] });
+    return { group, kitchen, ids };
+  }
+
+  test('play, pause, play again, stop: what the same request of the main server\'s does', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    assert.equal(env.group(group).state, 'playing');
+    assert.deepEqual(kitchen.kinds().filter((kind) => kind !== 'state').slice(-3), ['playback', 'group', 'start'], 'declared, said to play, and sent a stream, as for any start');
+    await run(env, 2000);
+
+    command(env, kitchen, { command: 'pause' });
+    assert.equal(env.group(group).state, 'paused');
+    const rested = env.group(group).positionMs;
+    assert.ok(rested > 1500 && rested < 2000, `it rests where it was: ${rested} ms`);
+
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    assert.equal(env.group(group).state, 'playing');
+    assert.ok(Math.abs(env.library.opened.at(-1).startFrame - rested * SECOND / 1000) <= SECOND / 1000, 'it goes on from there');
+
+    command(env, kitchen, { command: 'stop' });
+    assert.deepEqual([env.group(group).state, env.group(group).positionMs], ['stopped', 0]);
+    assert.deepEqual(plays(env).map(([kind, title]) => [kind, title]), [['started', 'a'], ['finished', 'a']], 'one play: its pause was no end of it');
+  });
+
+  test('next and previous', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'next' });
+    assert.equal(env.group(group).current.title, 'b');
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    await run(env, 4000);
+    command(env, kitchen, { command: 'previous' });
+    await settle();
+    assert.equal(env.group(group).current.title, 'b', 'further in than three seconds: back to its start');
+    assert.ok(env.group(group).positionMs < 500);
+    command(env, kitchen, { command: 'previous' });
+    await settle();
+    assert.equal(env.group(group).current.title, 'a');
+    command(env, kitchen, { command: 'next' });
+    command(env, kitchen, { command: 'next' });
+    await settle();
+    assert.equal(env.group(group).current.title, 'c');
+  });
+
+  test('repeat and shuffle, each way', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    for (const [asked, mode] of [['repeat_one', 'one'], ['repeat_all', 'all'], ['repeat_off', 'off']]) {
+      command(env, kitchen, { command: asked });
+      assert.equal(env.group(group).repeat, mode);
+    }
+    command(env, kitchen, { command: 'shuffle' });
+    assert.equal(env.group(group).shuffle, true);
+    command(env, kitchen, { command: 'unshuffle' });
+    assert.equal(env.group(group).shuffle, false);
+  });
+
+  test('volume: the group volume rule, to every speaker that can be set, each told once', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env, { state: { volume: 20 } });
+    const hall = connect(env, 'hall', { requested: group, state: { volume: 80 } });
+    const amp = connect(env, 'amp', { requested: group, state: { volume: 50, commands: ['mute'] } });
+    // And one that has connected and has not said yet what state it is in: it is left out, like the amplifier.
+    const silent = connectSilent(env, 'silent', { requested: group });
+    command(env, kitchen, { command: 'volume', volume: 60 });
+    assert.deepEqual([kitchen.commands, hall.commands, amp.commands, silent.commands], [[['volume', 30]], [['volume', 90]], [], []]);
+    env.obeyed(kitchen, hall);
+    assert.equal(env.group(group).volume, 60);
+    command(env, kitchen, { command: 'volume', volume: 60 });
+    assert.deepEqual([kitchen.commands.length, hall.commands.length], [1, 1], 'already there: nobody is told again');
+  });
+
+  test('mute: every speaker that can be muted and is not there yet; the volume is not touched', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env, { state: { muted: false } });
+    const hall = connect(env, 'hall', { requested: group, state: { muted: true } });
+    const amp = connect(env, 'amp', { requested: group, state: { muted: false, commands: ['volume'] } });
+    const silent = connectSilent(env, 'silent', { requested: group });   // it has not said what state it is in
+    command(env, kitchen, { command: 'mute', mute: true });
+    assert.deepEqual([kitchen.commands, hall.commands, amp.commands, silent.commands], [[['mute', true]], [], [], []]);
+    env.obeyed(kitchen);
+    command(env, kitchen, { command: 'mute', mute: false });
+    assert.deepEqual([kitchen.commands.at(-1), hall.commands], [['mute', false], [['mute', false]]]);
+    assert.equal(env.group(group).volume, 100);
+  });
+
+  test('seek: to a place in the track, while it rests and while it plays', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'seek', positionMs: 4000 });
+    assert.deepEqual([env.group(group).state, env.group(group).positionMs], ['paused', 4000]);
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    // (What follows the track is opened right behind it when little of it is left: the last decoder of the track itself is meant.)
+    const lastOfA = () => env.library.opened.filter((decoder) => decoder.file === file('a')).at(-1).startFrame;
+    command(env, kitchen, { command: 'seek', positionMs: 7000 });
+    await settle();
+    assert.equal(lastOfA(), 7 * SECOND);
+    assert.deepEqual(firstAudioAfter(kitchen, 'clear'), { marker: 1, index: 7 * SECOND });
+    command(env, kitchen, { command: 'seek', positionMs: 10000 });
+    await settle();
+    assert.equal(lastOfA(), 10 * SECOND, 'the very end of the track is inside it');
+  });
+
+  test('seek: a place outside the track is ignored, as the spec has it', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    await run(env, 1000);
+    const opened = env.library.opened.length;
+    command(env, kitchen, { command: 'seek', positionMs: 10001 });
+    command(env, kitchen, { command: 'seek', positionMs: -1 });
+    command(env, kitchen, { command: 'seek', positionMs: 2 ** 40 });
+    await settle();
+    assert.equal(env.library.opened.length, opened, 'nothing was started again');
+    assert.equal(env.group(group).current.title, 'a');
+    assert.ok(env.group(group).positionMs < 1500);
+  });
+
+  test('seek_relative: forward and back from where it is, and no further than the track goes', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'seek', positionMs: 4000 });
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 2500 });
+    assert.equal(env.group(group).positionMs, 6500);
+    command(env, kitchen, { command: 'seek_relative', offsetMs: -6000 });
+    assert.equal(env.group(group).positionMs, 500);
+    command(env, kitchen, { command: 'seek_relative', offsetMs: -6000 });
+    assert.equal(env.group(group).positionMs, 0, 'not before its start');
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 3_600_000 });
+    assert.equal(env.group(group).positionMs, 10000, 'not past its end');
+    command(env, kitchen, { command: 'seek_relative', offsetMs: -(2 ** 50) });
+    assert.equal(env.group(group).positionMs, 0);
+    // However far it is asked to go: that is the track's end, and not a place the group refuses for being no place at all.
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 2 ** 50 });
+    assert.equal(env.group(group).positionMs, 10000);
+    assert.equal(env.group(group).current.title, 'a', 'it stays in the track');
+  });
+
+  test('seek_relative while it plays is from the place that is heard now', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    await run(env, 3000);
+    const before = env.group(group).positionMs;
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 2000 });
+    await settle();
+    const frame = env.library.opened.at(-1).startFrame;
+    assert.ok(Math.abs(frame - Math.round((before + 2000) * SECOND / 1000)) <= SECOND / 50, `it went on from frame ${frame}, two seconds after ${before} ms`);
+  });
+
+  test('a track whose length is not known: seek_relative goes as far as it is asked, and a seek to a place is dropped', () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('long', { durationMs: null })] });
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 120000 });
+    assert.equal(env.group(group).positionMs, 120000);
+    command(env, kitchen, { command: 'seek', positionMs: 5 });
+    assert.equal(env.group(group).positionMs, 120000, 'a seek to a place is not offered there');
+    // Asked to go further than any track is long, it goes as far as a track can be.
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 2 ** 50 });
+    assert.equal(env.group(group).positionMs, MAX_DURATION_MS);
+  });
+
+  test('alone, a volume and a mute are its own, and nothing else is taken', () => {
+    const env = setup();
+    const alone = remote(env, 'alone', { state: { volume: 35 } });
+    command(env, alone, { command: 'volume', volume: 70 });
+    command(env, alone, { command: 'mute', mute: true });
+    assert.deepEqual(alone.commands, [['volume', 70], ['mute', true]]);
+    for (const asked of ['play', 'pause', 'stop', 'next', 'previous', 'shuffle', 'repeat_all', 'seek_relative']) {
+      assert.doesNotThrow(() => command(env, alone, { command: asked, offsetMs: 1000 }));
+    }
+    assert.equal(env.groups.snapshot().groups.length, 0, 'nothing was made or started for it');
+  });
+
+  test('a speaker of another account commands nothing in the group it was put in, whatever it sends', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env, { state: { volume: 20 } });
+    const annas = remote(env, 'annas', { user: 'anna', state: { volume: 60 } });
+    env.ask('group.speakers', { group, add: ['annas'] });
+    await told(annas);
+    for (const asked of [
+      { command: 'play' }, { command: 'next' }, { command: 'stop' }, { command: 'shuffle' }, { command: 'repeat_all' },
+      { command: 'volume', volume: 0 }, { command: 'mute', mute: true }, { command: 'seek', positionMs: 1000 }, { command: 'seek_relative', offsetMs: 1000 },
+    ]) { command(env, annas, asked); }
+    await settle();
+    const now = env.group(group);
+    assert.deepEqual([now.state, now.current.title, now.positionMs, now.shuffle, now.repeat], ['stopped', 'a', 0, false, 'off']);
+    assert.deepEqual([kitchen.commands, annas.commands], [[], []], 'nobody was turned down or muted');
+    assert.equal(env.logs.filter(([level, message]) => level === 'debug' && /from a client of anna is not offered to it any more; dropped/.test(message)).length, 9);
+  });
+
+  test('what it was offered a moment ago and is not offered now is dropped', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    await told(kitchen);
+    // The queue is emptied, and its command was on its way.
+    env.ask('queue.clear', { group });
+    command(env, kitchen, { command: 'play' });
+    command(env, kitchen, { command: 'next' });
+    assert.equal(env.group(group).state, 'stopped');
+    // It is taken out of the group, and its command was on its way.
+    env.ask('queue.add', { group, items: [item('a')] });
+    env.ask('group.speakers', { group, remove: ['kitchen'] });
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    assert.equal(env.group(group).state, 'stopped');
+    assert.equal(env.schedulers.length, 0, 'nothing was ever started');
+  });
+
+  test('switch is offered to nobody, and does nothing', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'switch' });
+    assert.deepEqual(env.speaker('kitchen').group, group);
+  });
+
+  test('a command the group refuses is dropped, and said in the log for whoever looks', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    env.ffmpeg = null;
+    assert.doesNotThrow(() => command(env, kitchen, { command: 'play' }));
+    assert.equal(env.group(group).state, 'stopped');
+    assert.equal(env.logs.filter(([level, message]) => level === 'debug' && /a play from a client of paul was refused: ffmpeg is not available on this server yet/.test(message)).length, 1);
+  });
+
+  test('a mistake in carrying a command out is not swallowed as a refusal: it is thrown to whoever handed it over', () => {
+    const env = setup();
+    const { kitchen } = ready(env);
+    env.brokenStart = true;
+    assert.throws(() => command(env, kitchen, { command: 'play' }), /the scheduler could not start/);
+  });
+
+  test('a command from a connection that has gone does nothing', () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    env.gone(kitchen);
+    assert.doesNotThrow(() => command(env, kitchen, { command: 'play' }));
+    assert.equal(env.group(group).state, 'stopped');
+  });
+
+  test('a command acts on the track that plays now, also when no tick has said yet that it began', async () => {
+    const env = setup();
+    const { group, kitchen } = ready(env);
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    await run(env, 9900);
+    // The first track ends and the second begins, and no tick runs in between.
+    env.clock.advanceMs(600);
+    command(env, kitchen, { command: 'next' });
+    await settle();
+    assert.equal(env.group(group).current.title, 'c', 'the one after the track that had just begun');
+  });
+
+  test('the play of a track a controller started is counted like any other', async () => {
+    const env = setup();
+    const { kitchen } = ready(env);
+    command(env, kitchen, { command: 'play' });
+    await settle();
+    await run(env, 1000);
+    command(env, kitchen, { command: 'next' });
+    await settle();
+    await run(env, 500);
+    assert.deepEqual(plays(env).map(([kind, title]) => [kind, title]), [['started', 'a'], ['finished', 'a'], ['started', 'b']]);
+    assert.equal(env.happened('track-finished')[0].outcome, 'skipped');
+  });
+});
+
+describe('multiroom groups: what a client that shows the track is told', { timeout: 60_000 }, () => {
+  const resting = (name, positionMs = 0) => ({ ...TEXTS(name), progress: { track_progress: positionMs, track_duration: SECONDS[name] * 1000, playback_speed: 0 } });
+  const moving = (name, positionMs = 0) => ({ ...TEXTS(name), progress: { track_progress: positionMs, track_duration: SECONDS[name] * 1000, playback_speed: 1000 } });
+  const without = ({ timestamp: _timestamp, ...rest }) => rest;
+  const metadataOf = (states) => states.filter((state) => state.metadata !== undefined).map((state) => state.metadata);
+
+  test('nothing queued, or alone: nothing is on', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    const alone = remote(env, 'alone');
+    for (const connection of [kitchen, alone]) {
+      const [only, ...more] = metadataOf(await told(connection));
+      assert.deepEqual(Object.keys(only), ['timestamp']);
+      assert.ok(only.timestamp <= env.clock.us);
+      assert.deepEqual(more, []);
+    }
+  });
+
+  test('at rest: the track it would play, where it rests in it, standing still', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('b')] });
+    assert.deepEqual(without(metadataOf(await told(kitchen)).at(-1)), resting('a'));
+    env.ask('seek', { group, positionMs: 4200 });
+    const [paused] = metadataOf(await told(kitchen));
+    assert.deepEqual(without(paused), resting('a', 4200));
+    assert.equal(paused.timestamp, env.clock.us - SETTLE_US, 'stamped a moment before the moment it is said: a track that rests rests whenever');
+    env.ask('next', { group });
+    assert.deepEqual(without(metadataOf(await told(kitchen)).at(-1)), resting('b'));
+    env.ask('queue.clear', { group });
+    assert.deepEqual(Object.keys(metadataOf(await told(kitchen)).at(-1)), ['timestamp']);
+  });
+
+  test('a start: nothing new while it is prepared, then one word for the moment the first frame is heard', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('b')] });
+    await told(kitchen);
+    env.ask('play', { group });
+    assert.deepEqual(kitchen.states(), []);
+    const [begins, ...more] = metadataOf(await told(kitchen));
+    assert.deepEqual(more, []);
+    assert.deepEqual(without(begins), moving('a'));
+    const origin = env.schedulers[0].scheduler.originUs;
+    assert.equal(begins.timestamp, origin);
+    assert.ok(begins.timestamp > env.clock.us, 'a moment still to come: the client holds it until then');
+    assert.equal(begins.timestamp, heardAt(kitchen, MARKER.a, 0), 'the moment its speaker is to play the first frame at');
+
+    await run(env, 3000);
+    assert.deepEqual(metadataOf(await told(kitchen)), [], 'while it plays nothing has to be said: the client counts by its own clock');
+  });
+
+  test('a pause says where it rests, and going on says when from there', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const phone = remote(env, 'phone', { requested: group });
+    await told(phone);
+    await run(env, 2000);
+    env.ask('pause', { group });
+    const rested = env.group(group).positionMs;
+    const [paused, ...more] = metadataOf(await told(phone));
+    assert.deepEqual(more, []);
+    assert.deepEqual(without(paused), resting('a', rested));
+    assert.ok(paused.timestamp <= env.clock.us);
+
+    env.ask('play', { group });
+    const [goesOn, ...rest] = metadataOf(await told(phone));
+    assert.deepEqual(rest, []);
+    assert.deepEqual(without(goesOn), moving('a', rested));
+    assert.equal(goesOn.timestamp, env.schedulers.at(-1).scheduler.originUs);
+    assert.equal(goesOn.timestamp, phone.audio.find((chunk) => chunk.ts >= goesOn.timestamp).ts, 'the moment of the first chunk it is sent after the pause');
+  });
+
+  test('a seek while it plays: at once the place it is going to, standing still; then when it is heard from there', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('long'), item('b')], play: true });
+    await told(kitchen);
+    await run(env, 2000);
+    await told(kitchen);
+
+    env.ask('seek', { group, positionMs: 120000 });
+    const [target, begins, ...more] = metadataOf(await told(kitchen));
+    assert.deepEqual(more, []);
+    assert.deepEqual(without(target), resting('long', 120000));
+    assert.ok(target.timestamp <= env.clock.us, 'this one holds from now');
+    assert.deepEqual(without(begins), moving('long', 120000));
+    assert.equal(begins.timestamp, env.schedulers[0].scheduler.originUs);
+    assert.equal(begins.timestamp, heardAt(kitchen, MARKER.long, 120 * SECOND));
+    assert.ok(begins.timestamp > env.clock.us);
+  });
+
+  test('a skip: the next track at once, standing still at its start, then when it is heard', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const phone = remote(env, 'phone', { requested: group });
+    await told(phone);
+    await run(env, 1000);
+    env.ask('next', { group });
+    const [target, begins] = metadataOf(await told(phone));
+    assert.deepEqual(without(target), resting('b'));
+    assert.deepEqual(without(begins), moving('b'));
+    await run(env, 1000);
+    assert.equal(begins.timestamp, heardAt(phone, MARKER.b, 0));
+  });
+
+  test('from one track to the next: it is said when the next one is taken from the queue, for the moment it is heard, and not again', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('b')], play: true });
+    await told(kitchen);
+    const origin = env.schedulers[0].scheduler.originUs;
+    await run(env, 4000);
+    assert.deepEqual(metadataOf(await told(kitchen)), [], 'six seconds before the end the queue can still change');
+    await run(env, 1500);
+    const [next, ...more] = metadataOf(await told(kitchen));
+    assert.deepEqual(more, []);
+    assert.deepEqual(without(next), moving('b'));
+    assert.equal(next.timestamp, origin + usOfFrames(10 * SECOND), 'where the first track ends on the timeline');
+    const ahead = (next.timestamp - env.clock.us) / 1000;
+    assert.ok(ahead > 0 && ahead <= COMMIT_MS, `said ${ahead} ms before it is heard`);
+
+    await run(env, 6000);
+    assert.equal(env.group(group).current.title, 'b');
+    assert.equal(next.timestamp, heardAt(kitchen, MARKER.b, 0), 'the moment its speaker plays the first frame of the second track');
+    assert.deepEqual(metadataOf(await told(kitchen)), [], 'the change itself is not said: the client had it');
+    assert.deepEqual(kitchen.kinds().filter((kind) => kind === 'clear' || kind === 'end'), [], 'and the audio went on without a break');
+  });
+
+  test('one at a time: a short track\'s successor is said a moment after the short track has begun', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    // "c" is four seconds long: what follows it is taken from the queue while "a" still plays.
+    env.ask('queue.add', { group, items: [item('a'), item('c'), item('b')], play: true });
+    await told(kitchen);
+    const origin = env.schedulers[0].scheduler.originUs;
+    const toC = origin + usOfFrames(10 * SECOND);
+    const toB = origin + usOfFrames(14 * SECOND);
+    await run(env, 9700);
+    assert.equal(env.schedulers[0].scheduler.committed().length, 3, 'all three are on the timeline');
+    const before = metadataOf(await told(kitchen));
+    assert.deepEqual(before.map((state) => [state.title, state.timestamp]), [['c', toC]], 'and only the next one has been said: a client holds one state for later');
+    assert.equal(env.timers.fire(SETTLE_MS), 0, 'nothing is waiting to be said');
+
+    // "c" begins. A client whose clock runs a little behind is still holding it: "b" is not said in that moment.
+    while (env.clock.us < toC + 20_000) { await run(env, 20); }
+    assert.deepEqual(metadataOf(await told(kitchen)), []);
+    // It is said when "c" has had the time to be taken everywhere: the groups come back to it by themselves.
+    env.clock.advanceMs(SETTLE_MS);
+    assert.equal(env.timers.fire(SETTLE_MS), 1);
+    const after = metadataOf(await told(kitchen));
+    assert.deepEqual(after.map((state) => [state.title, state.timestamp]), [['b', toB]]);
+    assert.ok(env.clock.us >= toC + SETTLE_US && env.clock.us < toB);
+    assert.equal(env.timers.fire(SETTLE_MS), 0, 'and they come back once');
+
+    // Had they not come back in time, it would be said when it begins, as what holds from then.
+    await run(env, 4200);
+    assert.equal(env.group(group).current.title, 'b');
+    assert.deepEqual(metadataOf(await told(kitchen)), [], 'it was said already: the client had it');
+  });
+
+  test('a telling that comes back too early waits again, and one that never comes is made up for when the track begins', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('c'), item('b')], play: true });
+    await told(kitchen);
+    const origin = env.schedulers[0].scheduler.originUs;
+    const toC = origin + usOfFrames(10 * SECOND);
+    const toB = origin + usOfFrames(14 * SECOND);
+    while (env.clock.us < toC + 20_000) { await run(env, 20); }
+    await told(kitchen);
+    // The timer fires though the moment has not passed on the engine's clock (two clocks): not yet, and it is set again.
+    assert.equal(env.timers.fire(SETTLE_MS), 1);
+    assert.deepEqual(metadataOf(await told(kitchen)), []);
+    assert.equal([...env.timers.timeouts.values()].filter((timer) => timer.ms === SETTLE_MS).length, 1);
+    // It never fires again: "b" is said in the tick that sees it begin, stamped with the moment it began.
+    while (env.clock.us < toB + 20_000) { await run(env, 20); }
+    const said = metadataOf(await told(kitchen));
+    assert.deepEqual(said.map((state) => [state.title, state.timestamp, state.progress.playback_speed]), [['b', toB, 1000]]);
+    assert.ok(said[0].timestamp <= env.clock.us, 'as a state that holds from a moment that has passed');
+  });
+
+  test('while a telling waits its moment the clients are told of other things as often as it takes: one timer waits, and it goes when the engine stops', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('c'), item('b')], play: true });
+    await told(kitchen);
+    const toC = env.schedulers[0].scheduler.originUs + usOfFrames(10 * SECOND);
+    while (env.clock.us < toC + 20_000) { await run(env, 20); }
+    await told(kitchen);
+    const waiting = () => [...env.timers.timeouts.values()].filter((timer) => timer.ms === SETTLE_MS).length;
+    assert.equal(waiting(), 1, '"b" waits for "c" to have had its moment');
+    // Two speakers come in that moment, one after the other, and one reports something: each is a telling of its own.
+    for (const name of ['hall', 'porch']) {
+      connect(env, name, { requested: group });
+      await told(kitchen);
+      assert.equal(waiting(), 1, `one timer, with ${name} there as well`);
+    }
+    env.groups.speakers.changed(kitchen);
+    await told(kitchen);
+    assert.equal(waiting(), 1);
+
+    env.groups.stopAll();
+    assert.equal(waiting(), 0, 'nothing is left waiting');
+    assert.equal(env.timers.timeouts.size + env.timers.intervals.size, 0, 'and no other timer either');
+  });
+
+  test('a client that comes while a track plays is told the track as it stands, and then what follows', async () => {
+    const env = setup();
+    const { group, connections: [kitchen] } = await playing(env, { speakers: ['kitchen'] });
+    const origin = env.schedulers[0].scheduler.originUs;
+    await run(env, 6000);
+    const phone = remote(env, 'phone', { requested: group });
+    const [now, later, ...more] = metadataOf(await told(phone));
+    assert.deepEqual(more, []);
+    assert.deepEqual(without(now), moving('a'));
+    assert.equal(now.timestamp, origin, 'the moment its first frame was heard, which has passed: the client counts on from there');
+    assert.ok(now.timestamp < env.clock.us);
+    assert.deepEqual(without(later), moving('b'));
+    assert.equal(later.timestamp, origin + usOfFrames(10 * SECOND));
+    assert.equal(kitchen.states().length, 0);
+  });
+
+  test('a speaker of another account is told what the group plays: it is playing it', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const annas = remote(env, 'annas', { user: 'anna' });
+    env.ask('group.speakers', { group, add: ['annas'] });
+    const states = await told(annas);
+    assert.deepEqual(without(metadataOf(states).at(-1)), moving('a'));
+    assert.deepEqual(lastOf(states, 'controller').supported_commands, []);
+  });
+
+  test('a speaker that is taken out of a group that plays is told that nothing is on', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const phone = remote(env, 'phone', { requested: group });
+    await told(phone);
+    env.ask('group.speakers', { group, remove: ['phone'] });
+    const last = metadataOf(await told(phone)).at(-1);
+    assert.deepEqual(Object.keys(last), ['timestamp']);
+    assert.ok(last.timestamp <= env.clock.us);
+  });
+
+  test('stop: the track it rests on, at its start; the end of the queue: the first track', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'], tracks: ['c', 'b'] });
+    const phone = remote(env, 'phone', { requested: group });
+    await told(phone);
+    await run(env, 1000);
+    env.ask('next', { group });
+    await run(env, 1000);
+    await told(phone);
+    env.ask('stop', { group });
+    assert.deepEqual(without(metadataOf(await told(phone)).at(-1)), resting('b'));
+
+    env.ask('play', { group });
+    await settle();
+    await run(env, 6500);
+    assert.equal(env.group(group).state, 'stopped');
+    assert.deepEqual(without(metadataOf(await told(phone)).at(-1)), resting('c'), 'played out: it rests on its first track');
+  });
+
+  test('what was announced and no longer follows is taken back: the track is taken out of the queue', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    const { ids } = env.ask('queue.add', { group, items: [item('a'), item('b'), item('c')], play: true });
+    await told(kitchen);
+    await run(env, 6000);
+    assert.deepEqual(metadataOf(await told(kitchen)).map((state) => state.title), ['b'], '"b" is on the timeline, and has been announced');
+
+    env.ask('queue.remove', { group, ids: [ids[1]] });
+    // The audio is prepared again from where it is: first where that is, standing still, which takes the announcement back with it.
+    const [here, begins, ...more] = metadataOf(await told(kitchen));
+    assert.equal(here.title, 'a');
+    assert.equal(here.progress.playback_speed, 0);
+    assert.ok(here.timestamp <= env.clock.us);
+    assert.equal(begins.title, 'a');
+    assert.equal(begins.progress.playback_speed, 1000);
+    assert.deepEqual(more, []);
+    // What follows now is announced in its place, a moment after the audio that was prepared again has begun.
+    await run(env, 1000);
+    env.timers.fire(SETTLE_MS);
+    assert.deepEqual(metadataOf(await told(kitchen)).map((state) => state.title), ['c']);
+  });
+
+  test('a track that cannot be played is never announced: the one after it is', async () => {
+    const env = setup({ broken: ['b'] });
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('b'), item('c')], play: true });
+    await told(kitchen);
+    await run(env, 6000);
+    const said = metadataOf(await told(kitchen));
+    assert.deepEqual(said.map((state) => state.title), ['c']);
+    assert.equal(said[0].timestamp, env.schedulers[0].scheduler.originUs + usOfFrames(10 * SECOND));
+  });
+
+  test('the texts are the queue item\'s, and nothing else of it is: not where the file is, not who queued it', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a', { title: 'A title\nover two lines', artist: null, album: 'x'.repeat(400) })] });
+    const state = metadataOf(await told(kitchen)).at(-1);
+    assert.deepEqual(Object.keys(state), ['timestamp', 'title', 'album', 'progress']);
+    assert.equal(state.title, 'A title over two lines');
+    assert.equal(state.album, 'x'.repeat(255));
+    assert.doesNotMatch(JSON.stringify(state), /music|flac|paul|jpg/);
+  });
+
+  test('two groups, each client its own; and many changes are one word', async () => {
+    const env = setup();
+    const { group: pauls } = env.ask('group.default', { user: 'paul' });
+    const { group: upstairs } = env.ask('group.create', { owner: 'paul', name: 'Upstairs' });
+    const kitchen = remote(env, 'kitchen', { requested: pauls });
+    const attic = remote(env, 'attic', { requested: upstairs });
+    await told(kitchen);
+    await told(attic);
+    env.ask('queue.add', { group: upstairs, items: [item('b')] });
+    env.ask('seek', { group: upstairs, positionMs: 1000 });
+    env.ask('seek', { group: upstairs, positionMs: 2000 });
+    assert.deepEqual(metadataOf(await told(attic)).map(without), [resting('b', 2000)]);
+    assert.deepEqual(await told(kitchen), []);
+  });
+});
+
+describe('multiroom groups: the two roles at the edges', { timeout: 60_000 }, () => {
+  const resting = (name, positionMs = 0) => ({ ...TEXTS(name), progress: { track_progress: positionMs, track_duration: SECONDS[name] * 1000, playback_speed: 0 } });
+  const moving = (name, positionMs = 0) => ({ ...TEXTS(name), progress: { track_progress: positionMs, track_duration: SECONDS[name] * 1000, playback_speed: 1000 } });
+  const without = ({ timestamp: _timestamp, ...rest }) => rest;
+  const metadataOf = (states) => states.filter((state) => state.metadata !== undefined).map((state) => state.metadata);
+  const errors = (env) => env.logs.filter(([level]) => level === 'error');
+
+  test('between the last frame of a track and the tick that notices, the next track is what plays: so a client is told, and so far may it seek', async () => {
+    const env = setup();
+    const { group } = await playing(env, { speakers: ['kitchen'] });
+    const origin = env.schedulers[0].scheduler.originUs;
+    const toB = origin + usOfFrames(10 * SECOND);
+    while (env.clock.us + 20_000 < toB) { await run(env, 20); }
+    // No tick from here on. The clock comes to the very microsecond "b" begins at, and a client comes.
+    env.clock.us = toB;
+    const first = remote(env, 'first', { requested: group });
+    const said = await told(first);
+    assert.deepEqual(metadataOf(said).map((state) => [state.title, state.timestamp, state.progress.playback_speed]), [['b', toB, 1000]]);
+    assert.equal(lastOf(said, 'controller').seek_max_ms, 6000, 'the length of the track that plays, not of the one the last tick knew of');
+    // A moment later, still with no tick, the same for another.
+    env.clock.us = toB + 7000;
+    const second = remote(env, 'second', { requested: group });
+    assert.deepEqual(metadataOf(await told(second)).map((state) => [state.title, state.timestamp]), [['b', toB]]);
+    assert.deepEqual(errors(env), []);
+  });
+
+  test('when the last frame has played and no tick has said so yet, it rests where the track ended', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('c')], play: true });
+    await told(kitchen);
+    const end = env.schedulers[0].scheduler.originUs + usOfFrames(4 * SECOND);
+    while (env.clock.us + 20_000 < end) { await run(env, 20); }
+    await told(kitchen);
+    // The clock passes the end with no tick, and something is asked of the group: what it has to say of the last moments is said first.
+    env.clock.us = end + 3000;
+    env.ask('shuffle', { group, on: true });
+    const said = await told(kitchen);
+    assert.deepEqual(metadataOf(said).map(without), [resting('c', 4000)]);
+    assert.equal(lastOf(said, 'controller').shuffle, true);
+    assert.deepEqual(errors(env), []);
+    // The tick that follows ends it: stopped, on its first track.
+    await run(env, 20);
+    assert.equal(env.group(group).state, 'stopped');
+    assert.deepEqual(metadataOf(await told(kitchen)).map(without), [resting('c', 0)]);
+  });
+
+  test('a start whose first track cannot be played: while the next is prepared in its place that is the track that is shown, and a seek is not taken for the broken one', async () => {
+    const env = setup({ broken: ['b'] });
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('b'), item('a')] });
+    assert.deepEqual(without(metadataOf(await told(kitchen)).at(-1)), resting('b'));
+    env.library.held = true;        // every decoder answers only when it is told to
+    env.ask('play', { group });
+    await settle();
+    env.library.release();          // "b" answers: it cannot be decoded
+    env.library.held = true;        // and the track that is opened in its place is slow to answer
+    await settle();
+    assert.equal(env.schedulers[0].scheduler.phase, 'preparing');
+    assert.equal(env.group(group).current.title, 'a');
+    const said = await told(kitchen);
+    assert.deepEqual(without(metadataOf(said).at(-1)), resting('a'), 'the track the group is going to, as its state says');
+    assert.equal(lastOf(said, 'controller').seek_max_ms, 10000);
+
+    // A place in "a", sent now. The group has not come to "a" yet, and the place is not taken for one in "b".
+    const opened = env.library.opened.length;
+    command(env, kitchen, { command: 'seek', positionMs: 2000 });
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 2000 });
+    await settle();
+    assert.equal(env.library.opened.length, opened, 'nothing was prepared again');
+    assert.equal(env.logs.filter(([level, message]) => level === 'debug' && /was refused: the group is on another track by now/.test(message)).length, 2);
+
+    // The track answers, and plays.
+    env.library.release();
+    await settle();
+    const begins = metadataOf(await told(kitchen)).at(-1);
+    assert.deepEqual(without(begins), moving('a'));
+    assert.equal(begins.timestamp, env.schedulers[0].scheduler.originUs);
+    assert.deepEqual(errors(env), []);
+  });
+
+  test('a track of no length is a track whose length is not known: no seek to a place in it', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a', { durationMs: 0 })] });
+    const states = await told(kitchen);
+    const controller = lastOf(states, 'controller');
+    assert.equal(controller.supported_commands.includes('seek'), false);
+    assert.equal(controller.supported_commands.includes('seek_relative'), true);
+    assert.equal('seek_max_ms' in controller, false);
+    assert.equal(metadataOf(states).at(-1).progress.track_duration, 0, 'the same word in what is shown: 0 is "not known"');
+    command(env, kitchen, { command: 'seek', positionMs: 0 });
+    assert.equal(env.group(group).state, 'stopped', 'and a seek that is sent all the same is dropped');
+    // It can be moved about in like any track whose length is not known: that 0 is not where a place ends.
+    command(env, kitchen, { command: 'seek_relative', offsetMs: 3000 });
+    assert.equal(env.group(group).positionMs, 3000);
+    env.ask('seek', { group, positionMs: 5000 });
+    assert.equal(env.group(group).positionMs, 5000, 'by a page as well');
+  });
+
+  test('a seek to the very end of a track: while the next is prepared that is the track its clients are shown, and how far a seek may go in it', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const kitchen = remote(env, 'kitchen', { requested: group });
+    env.ask('queue.add', { group, items: [item('a'), item('b')], play: true });
+    await told(kitchen);
+    await run(env, 1000);
+    await told(kitchen);
+    env.library.held = true;        // every decoder answers only when it is told to
+    command(env, kitchen, { command: 'seek', positionMs: 10000 });
+    assert.deepEqual(without(metadataOf(await told(kitchen)).at(-1)), resting('a', 10000), 'at once: the place it was sent to, standing still');
+    env.library.release();          // "a" answers: there is nothing of it from there on, which is no failure
+    env.library.held = true;        // and "b" is slow to answer
+    await settle();
+    assert.equal(env.schedulers[0].scheduler.phase, 'preparing');
+    const said = await told(kitchen);
+    assert.deepEqual(without(metadataOf(said).at(-1)), resting('b'), 'the track it goes on with, as soon as that is known');
+    assert.equal(lastOf(said, 'controller').seek_max_ms, 6000, 'and a seek is offered as far as that track goes');
+    // "b" answers, and plays.
+    env.library.release();
+    await settle();
+    const begins = metadataOf(await told(kitchen)).at(-1);
+    assert.deepEqual(without(begins), moving('b'));
+    assert.equal(begins.timestamp, env.schedulers[0].scheduler.originUs);
+    assert.deepEqual(errors(env), []);
+  });
+
+  test('many clients in one group: each is told once, the same, and the group is counted once for all of them', async () => {
+    const env = setup();
+    const { group } = env.ask('group.default', { user: 'paul' });
+    const all = Array.from({ length: 40 }, (_, i) => remote(env, `speaker ${i}`, { requested: group, state: { volume: i } }));
+    env.ask('queue.add', { group, items: [item('a')] });
+    const said = [];
+    for (const connection of all) { said.push(await told(connection)); }
+    const controllers = said.map((states) => lastOf(states, 'controller'));
+    assert.deepEqual(new Set(controllers.map((controller) => JSON.stringify(controller))).size, 1);
+    assert.equal(controllers[0].volume, 20, 'the mean of 0 to 39, to the nearest whole number');
+    // One of them reports another volume: every one is told the new mean, once.
+    all[0].playerState.volume = 80;
+    env.groups.speakers.changed(all[0]);
+    for (const connection of all) {
+      assert.deepEqual((await told(connection)).map((state) => state.controller?.volume), [22]);
+    }
   });
 });

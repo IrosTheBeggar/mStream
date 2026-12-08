@@ -282,7 +282,10 @@ function scenario(execPath) {
     }
 
     // The queue plays out: the streams end when the last frame has played, not before.
-    await until(() => indexOfLast(pcm, 'stream/end') > 0 && indexOfLast(flac, 'stream/end') > 0, 'the end of the queue', SLOW);
+    // (What follows stream/end leaves the engine in the same moment and may
+    // arrive a moment apart: the end is waited for as far as its last message.)
+    const playedOut = (client) => indexOfLast(client, 'stream/end') > 0 && indexOfLast(client, 'group/update') > indexOfLast(client, 'stream/end');
+    await until(() => playedOut(pcm) && playedOut(flac), 'the end of the queue', SLOW);
     const totalUs = usOf(total);
     for (const [client, start] of [[pcm, from.pcm], [flac, from.flac]]) {
       assert.deepEqual(typesSince(client, start), ['server/activate', 'group/update', 'stream/start', 'stream/end', 'server/activate', 'group/update'], 'a track change told it nothing');
