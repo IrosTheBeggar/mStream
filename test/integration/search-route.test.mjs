@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { lrcToSearchText } from '../../src/util/lrc-parser.js';
 import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
+import { BUN_BIN, noBun } from '../helpers/bun.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -47,7 +48,7 @@ async function waitForReady(baseUrl, timeoutMs = 90_000) {
   throw new Error(`server not ready: ${lastErr?.message || 'unknown'}`, { cause: lastErr });
 }
 
-async function bootMstream(tmpDir, musicDir, extraLibraries = {}) {
+async function bootMstream(tmpDir, musicDir, extraLibraries = {}, execPath = process.execPath) {
   const port = await findFreePort();
   const config = {
     port,
@@ -70,7 +71,7 @@ async function bootMstream(tmpDir, musicDir, extraLibraries = {}) {
   await fs.writeFile(configPath, JSON.stringify(config, null, 2));
 
   const proc = spawn(
-    process.execPath,
+    execPath,
     ['cli-boot-wrapper.js', '-j', configPath],
     { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV } },
   );
@@ -769,3 +770,170 @@ describe('/api/v1/db/search album hits are /db/albums cards', () => {
     }
   });
 });
+
+// ── Non-Latin scripts ────────────────────────────────────────────────
+//
+// Its own boot + seed, so the Latin suite above keeps its exact row set.
+// Pins the three pieces that make search work beyond ASCII: FTS for any
+// spaced script (unicode61 folds case everywhere, LIKE folds ASCII only),
+// the ё/е + Greek-accent term variants, and the case-folding GLOB the
+// substring path uses — which also carries the unspaced scripts (CJK),
+// where FTS could only ever match the start of a run.
+//
+// Run on both runtimes: all three lean on what the SQLite build accepts (a
+// column filter over an OR group, GLOB classes of multi-byte letters), and
+// Bun brings its own SQLite.
+
+function seedNonLatinDB(dbPath) {
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec('PRAGMA recursive_triggers = ON');
+  const lib = db.prepare("SELECT id FROM libraries WHERE name = 'testlib'").get().id;
+  const artist = (name) => Number(db.prepare('INSERT INTO artists (name) VALUES (?)').run(name).lastInsertRowid);
+  const album = (name, a) => Number(db.prepare('INSERT INTO albums (name, artist_id) VALUES (?, ?)').run(name, a).lastInsertRowid);
+  const insT = db.prepare(`
+    INSERT INTO tracks (filepath, library_id, title, artist_id, album_id, format,
+                        file_hash, audio_hash, modified, scan_id)
+    VALUES (?, ?, ?, ?, ?, 'flac', ?, ?, ?, 'seed')
+  `);
+  let n = 0;
+  const track = (fp, title, a, al) => { n++; insT.run(fp, lib, title, a, al, `h${n}`, `a${n}`, 1700000000000 + n); };
+
+  const kino = artist('Кино');
+  track('kino/01.flac', 'Звезда по имени Солнце', kino, album('Группа крови', kino));
+  const ddt = artist('ДДТ');
+  const ddtAlbum = album('Это всё', ddt);
+  track('ddt/01.flac', 'Звезда', ddt, ddtAlbum);
+  // GLOB's and LIKE's metacharacters, all in one title.
+  track('ddt/02.flac', 'Вопрос? [демо] 100% *', ddt, ddtAlbum);
+  const tsoi = artist('Виктор Цой');
+  track('tsoi/01.flac', 'Ёлка', tsoi, album('Последний герой', tsoi));
+  const pinkCyr = artist('Pink Флойд');
+  track('pinkcyr/01.flac', 'Стена', pinkCyr, album('Кавер', pinkCyr));
+  const pink = artist('Pink Floyd');
+  track('pink/01.flac', 'Comfortably Numb', pink, album('The Wall', pink));
+  // Seven vowels in the surname; the album in capitals, which Greek
+  // writes without accents.
+  const greek = artist('Βασίλης Παπακωνσταντίνου');
+  track('greek/01.flac', 'Ωραία μέρα', greek, album('ΤΗΣ ΝΥΧΤΑΣ', greek));
+  const sakamoto = artist('坂本龍一');
+  track('sakamoto/01.flac', '戦場のメリークリスマス', sakamoto, album('音楽図鑑', sakamoto));
+
+  const setLyrics = db.prepare('UPDATE tracks SET lyrics_embedded = ? WHERE filepath = ?');
+  setLyrics.run('Тихий Вечер над рекой', 'ddt/01.flac');
+  setLyrics.run('夜の街を歩く', 'sakamoto/01.flac');
+  db.close();
+}
+
+function nonLatinScenario(execPath) {
+  let tmpDir;
+  let server;
+
+  before(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-search-intl-'));
+    const musicDir = path.join(tmpDir, 'music');
+    await fs.mkdir(musicDir, { recursive: true });
+    server = await bootMstream(tmpDir, musicDir, {}, execPath);
+    await killProc(server.proc);
+    await sleep(200);
+    seedNonLatinDB(path.join(tmpDir, 'db', 'mstream.db'));
+    server = await bootMstream(tmpDir, musicDir, {}, execPath);
+  });
+
+  after(async () => {
+    if (server?.proc) await killProc(server.proc);
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const artistsOf = r => r.body.artists.map(a => a.name);
+  const albumsOf = r => r.body.albums.map(a => a.name);
+  const titlesOf = r => r.body.title.map(t => t.metadata?.title);
+
+  test('Cyrillic matches in any case, in every algorithm', async () => {
+    for (const algorithm of ['combo', 'fts5', 'basic']) {
+      for (const search of ['кино', 'Кино', 'КИНО']) {
+        const r = await searchReq(server.baseUrl, { search, algorithm });
+        assert.equal(r.status, 200);
+        assert.deepEqual(artistsOf(r), ['Кино'], `${algorithm} / ${search}`);
+      }
+    }
+  });
+
+  test('a Cyrillic word anywhere in a title, and a Cyrillic exclusion', async () => {
+    const both = await searchReq(server.baseUrl, { search: 'звезда' });
+    assert.deepEqual(titlesOf(both).sort(), ['Звезда', 'Звезда по имени Солнце']);
+    const excl = await searchReq(server.baseUrl, { search: 'звезда -солнце' });
+    assert.deepEqual(titlesOf(excl), ['Звезда']);
+    const pinks = await searchReq(server.baseUrl, { search: 'pink -флойд' });
+    assert.deepEqual(artistsOf(pinks), ['Pink Floyd'], 'the -флойд exclusion is honoured');
+  });
+
+  test('е finds ё and ё finds е', async () => {
+    for (const algorithm of ['combo', 'fts5', 'basic']) {
+      for (const search of ['елка', 'ёлка', 'ЕЛКА']) {
+        const r = await searchReq(server.baseUrl, { search, algorithm });
+        assert.deepEqual(titlesOf(r), ['Ёлка'], `${algorithm} / ${search}`);
+      }
+    }
+  });
+
+  test('Greek matches with or without the accent, in any case', async () => {
+    for (const algorithm of ['combo', 'fts5', 'basic']) {
+      for (const search of ['ωραία', 'ωραια', 'ΩΡΑΙΑ', 'ΩΡΑΊΑ']) {
+        const r = await searchReq(server.baseUrl, { search, algorithm });
+        assert.deepEqual(titlesOf(r), ['Ωραία μέρα'], `${algorithm} / ${search}`);
+      }
+    }
+  });
+
+  test('Greek: a long surname typed bare, and an accented word against capitals', async () => {
+    for (const algorithm of ['combo', 'fts5', 'basic']) {
+      const surname = await searchReq(server.baseUrl, { search: 'παπακωνσταντινου', algorithm });
+      assert.deepEqual(artistsOf(surname), ['Βασίλης Παπακωνσταντίνου'], algorithm);
+      // Capitals carry no accents, so the typed accent has to fold away;
+      // the final ς has to meet the capital Σ.
+      const caps = await searchReq(server.baseUrl, { search: 'νύχτας', algorithm });
+      assert.deepEqual(albumsOf(caps), ['ΤΗΣ ΝΥΧΤΑΣ'], algorithm);
+    }
+  });
+
+  test('CJK matches mid-run under combo (substring path), as master did', async () => {
+    for (const [search, want] of [['坂本', '坂本龍一'], ['龍一', '坂本龍一']]) {
+      const r = await searchReq(server.baseUrl, { search });
+      assert.deepEqual(artistsOf(r), [want], search);
+    }
+    const mid = await searchReq(server.baseUrl, { search: 'メリー' });
+    assert.deepEqual(titlesOf(mid), ['戦場のメリークリスマス']);
+  });
+
+  test('a single Cyrillic letter matches in either case (substring path)', async () => {
+    const r = await searchReq(server.baseUrl, { search: 'к' });
+    assert.ok(artistsOf(r).includes('Кино'), 'к finds Кино');
+  });
+
+  test("the folding GLOB takes the query's * ? [ ] literally", async () => {
+    const basic = async (search) => titlesOf(await searchReq(server.baseUrl, { search, algorithm: 'basic' }));
+    const TITLE = 'Вопрос? [демо] 100% *';
+    for (const search of ['вопрос?', '[демо]', 'демо] 100% *', 'ВОПРОС? [ДЕМО]']) {
+      assert.deepEqual(await basic(search), [TITLE], search);
+    }
+    // As wildcards these would all match that title.
+    for (const search of ['воп*с', 'вопро?', 'д[еёо]мо', '*демо']) {
+      assert.deepEqual(await basic(search), [], search);
+    }
+  });
+
+  test('lyrics: a cased script is found by word, an unspaced one mid-run', async () => {
+    const lyricsOf = async (search, algorithm) =>
+      (await searchReq(server.baseUrl, { search, algorithm })).body.lyrics.map(t => t.metadata?.title);
+    assert.deepEqual(await lyricsOf('вечер', 'combo'), ['Звезда'], 'FTS folds the case');
+    assert.deepEqual(await lyricsOf('街を', 'combo'), ['戦場のメリークリスマス'], 'substring path');
+    // The lyrics substring search stays a plain LIKE (a folding GLOB over
+    // every lyrics blob is too slow), so there the case has to match.
+    assert.deepEqual(await lyricsOf('Вечер', 'basic'), ['Звезда']);
+    assert.deepEqual(await lyricsOf('вечер', 'basic'), []);
+  });
+}
+
+describe('/api/v1/db/search — non-Latin scripts (node)', () => nonLatinScenario(process.execPath));
+describe('/api/v1/db/search — non-Latin scripts (bun)', { skip: noBun }, () => nonLatinScenario(BUN_BIN));

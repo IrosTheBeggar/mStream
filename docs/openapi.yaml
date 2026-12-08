@@ -5522,9 +5522,29 @@ paths:
         Per-category fallback in `combo` mode fires on SQLITE_ERROR
         (a malformed FTS5 MATCH expression that survived the JS
         parser) or when the parser refuses to build an expression
-        (no alphanumeric tokens, single sub-2-char positive). Zero
-        rows from a clean MATCH does NOT trigger fallback — that
-        is a real "no match" result, not an error.
+        (no token with a letter or digit, single sub-2-char positive,
+        or only words in a script written without spaces — see
+        below). Zero rows from a clean MATCH does NOT trigger
+        fallback — that is a real "no match" result, not an error.
+
+        Scripts other than Latin:
+
+        - Case is ignored in every script, on both paths: `кино`,
+          `Кино` and `КИНО` find the same rows. (The substring path
+          runs as a case-folding GLOB when the query has non-ASCII
+          cased letters, since SQLite's LIKE folds ASCII only; `%`
+          and `_` are then literal. The lyrics category is the
+          exception: its substring search stays a plain LIKE, for
+          speed, so outside FTS5 a non-ASCII lyrics query matches
+          in the case it was typed.)
+        - Russian `ё`/`е` and the Greek accent are interchangeable:
+          `елка` finds `Ёлка`, `ωραια` finds `Ωραία`.
+        - Words in scripts written without spaces (Chinese, Japanese,
+          Thai, Lao, Khmer, Burmese) are matched as substrings, not
+          through FTS5, so text in the middle of a run is found
+          (`龍一` finds `坂本龍一`). A query of only such words takes
+          the fallback path in `combo` and returns nothing in `fts5`;
+          in a mixed query the FTS5 match uses the other words alone.
       requestBody:
         required: true
         content:

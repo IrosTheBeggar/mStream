@@ -14,7 +14,7 @@ import path from 'path';
 import winston from 'winston';
 import * as db from '../db/manager.js';
 import { joiValidate } from '../util/validation.js';
-import { parseSearchQuery, buildFtsExpression } from '../util/search-query.js';
+import { parseSearchQuery, buildFtsExpression, buildFoldedGlob } from '../util/search-query.js';
 import {
   libraryFilter, renderMetadataByIds, toLiteMetadata, ALBUM_CREDIT_COLUMNS, ALBUM_ITEM_GROUP, albumCredit,
 } from './db.js';
@@ -149,8 +149,18 @@ function logFts5UnavailableOnce() {
 //     corresponding FTS MATCH fails to parse or throws SQLITE_ERROR.
 // Pure functions — no req/user reads, all access is via the
 // pre-resolved (d, filter) handle.
+//
+// The match is an infix substring test. SQLite's LIKE folds ASCII case
+// only, so a query with a non-ASCII cased letter ("кино") runs as a GLOB
+// with one class per letter instead (buildFoldedGlob) — core SQL, the
+// same on node:sqlite and bun:sqlite. ASCII queries keep the plain LIKE.
+function substringMatch(search) {
+  const glob = buildFoldedGlob(search);
+  return glob ? { op: 'GLOB', pattern: glob } : { op: 'LIKE', pattern: `%${search}%` };
+}
 
 function likeArtistsRows(d, filter, search) {
+  const m = substringMatch(search);
   return d.prepare(`
     SELECT DISTINCT a.name, (
       SELECT t2.album_art_file FROM tracks t2
@@ -158,9 +168,9 @@ function likeArtistsRows(d, filter, search) {
       LIMIT 1
     ) AS album_art_file
     FROM artists a JOIN tracks t ON t.artist_id = a.id
-    WHERE a.name LIKE ? AND ${filter.clause}
+    WHERE a.name ${m.op} ? AND ${filter.clause}
     ORDER BY a.name COLLATE NOCASE LIMIT 30
-  `).all(`%${search}%`, ...filter.params);
+  `).all(m.pattern, ...filter.params);
 }
 
 // Album hits are /db/albums cards, on both paths: the matching album rows
@@ -171,35 +181,38 @@ function likeArtistsRows(d, filter, search) {
 // visible rows vote on the credit, as there. Ties among same-name cards
 // break the listing's way (newest first, then art).
 function likeAlbumsRows(d, filter, search) {
+  const m = substringMatch(search);
   return d.prepare(`
     SELECT al.name, al.album_art_file, al.year,${ALBUM_CREDIT_COLUMNS}
     FROM albums al
     LEFT JOIN artists pa ON pa.id = al.artist_id
-    WHERE al.name LIKE ?
+    WHERE al.name ${m.op} ?
       AND EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = al.id AND ${filter.clause})
     ${ALBUM_ITEM_GROUP}
     ORDER BY al.name COLLATE NOCASE, al.year DESC, al.album_art_file LIMIT 30
-  `).all(`%${search}%`, ...filter.params);
+  `).all(m.pattern, ...filter.params);
 }
 
 function likeTitlesRows(d, filter, search) {
+  const m = substringMatch(search);
   return d.prepare(`
     SELECT t.id, t.title, t.album_art_file, a.name AS artist_name, l.name AS library_name, t.filepath
     FROM tracks t
     JOIN libraries l ON t.library_id = l.id
     LEFT JOIN artists a ON t.artist_id = a.id
-    WHERE t.title LIKE ? AND ${filter.clause}
+    WHERE t.title ${m.op} ? AND ${filter.clause}
     LIMIT 30
-  `).all(`%${search}%`, ...filter.params);
+  `).all(m.pattern, ...filter.params);
 }
 
 function likeFilesRows(d, filter, search) {
+  const m = substringMatch(search);
   return d.prepare(`
     SELECT t.id, l.name AS library_name, t.filepath, t.album_art_file
     FROM tracks t JOIN libraries l ON t.library_id = l.id
-    WHERE t.filepath LIKE ? AND ${filter.clause}
+    WHERE t.filepath ${m.op} ? AND ${filter.clause}
     LIMIT 30
-  `).all(`%${search}%`, ...filter.params);
+  `).all(m.pattern, ...filter.params);
 }
 
 // LIKE over the track's searchable lyrics: embedded plain text preferred,
@@ -207,6 +220,12 @@ function likeFilesRows(d, filter, search) {
 // lyrics_search_text — matching raw lyrics_synced_lrc here would let a
 // numeric query hit `[mm:ss.xx]` stamp digits). Same COALESCE the FTS
 // index stores. No FTS snippet on this path — `snippet` comes back NULL.
+//
+// Always the plain LIKE, never substringMatch's folding GLOB: over every
+// lyrics blob that costs seconds when nothing matches (25k tracks, half
+// with lyrics: 1.4–2.6 s against LIKE's 0.1 s), and what lands on this
+// path under combo — one letter, or a script without case — gains nothing
+// from it. Lyrics in a cased script are found by word, through FTS.
 function likeLyricsRows(d, filter, search) {
   return d.prepare(`
     SELECT t.id, t.title, t.album_art_file, a.name AS artist_name, l.name AS library_name, t.filepath,
