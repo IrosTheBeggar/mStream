@@ -42,10 +42,11 @@ const jwt = require('jsonwebtoken');
 const LIMIT = { timeout: 30_000 };
 
 /** A group as the page holds it, on a server and timers of the test's. */
-function boot({ server = fakeServer(), group = 'default' } = {}) {
+function boot({ server = fakeServer(), group = 'default', onAdded = undefined } = {}) {
   const timers = fakeTimers();
   const playlist = [];
   const notices = [];
+  const added = [];   // what the page was told became of each request to queue tracks
   let changes = 0;
   const shown = [];   // at each change the page was told of: the status of the trouble it could see then, or null
   const api = core.createApi({ fetch: server.fetch, base: () => '', token: () => 'tok' });
@@ -57,23 +58,24 @@ function boot({ server = fakeServer(), group = 'default' } = {}) {
       shown.push(held.trouble === null ? null : held.trouble.status);
     },
     onNotice: (label, detail) => { notices.push([label.key, label.params || null, detail.error]); },
+    onAdded: onAdded === undefined ? (what) => { added.push(what); } : onAdded,
   });
   return {
-    server, timers, playlist, notices, api, group: held, shown,
+    server, timers, playlist, notices, added, api, group: held, shown,
     changes: () => changes,
     titles: () => playlist.map((song) => song.metadata.title),
   };
 }
 
 /** paul's group with tracks in it, the first of them current, and a page that holds it. */
-async function open(names = ['a', 'b', 'c'], overrides = {}) {
+async function open(names = ['a', 'b', 'c'], overrides = {}, page = {}) {
   const server = fakeServer();
   const g = server.addGroup(overrides);
   server.edit(g, () => {
     g.items.push(...names.map((name) => server.item(`Music/${name}.flac`)));
     g.currentId = g.items.length > 0 ? g.items[0].id : null;
   });
-  const c = boot({ server });
+  const c = boot({ server, ...page });
   assert.equal(await c.group.start(), true);
   await settle();
   server.calls.length = 0;
@@ -909,6 +911,74 @@ describe('multiroom core: a group, as the page that plays it holds it', LIMIT, (
     c.group.stop();
   });
 
+  test('what became of each request to queue tracks is told to the page, when the server has answered it', async () => {
+    // (A page that says "added" says it of what the server took, and not at the press: a guest's
+    // page said so of a track the server then refused.)
+    const c = await open([]);
+    let release;
+    c.server.gate = (call) => (call.path.endsWith('/queue/add') && release === undefined ? new Promise((resolve) => { release = resolve; }) : undefined);
+    c.group.add('Music/a.flac');
+    c.group.add('missing/x.flac');
+    await c.timers.advance(0);
+    assert.deepEqual(c.added, [], 'not before the answer');
+    release();
+    await settle();
+    assert.equal(c.added.length, 1);
+    assert.deepEqual(c.added[0], { files: ['Music/a.flac', 'missing/x.flac'], ok: true, ids: [c.playlist[0].groupItem], skipped: [{ file: 'missing/x.flac', reason: 'not-found' }] });
+    // Of which nothing was queued: an answer all the same, with no ids in it.
+    c.group.add('missing/y.flac');
+    await c.timers.advance(0);
+    assert.deepEqual(c.added[1], { files: ['missing/y.flac'], ok: true, ids: [], skipped: [{ file: 'missing/y.flac', reason: 'not-found' }] });
+    // Refused, or never answered: not ok, and nothing of it.
+    c.server.plan.push((call) => (call.path.endsWith('/queue/add') ? refuse(409, 'the queue is full') : undefined));
+    c.group.add('Music/b.flac', { at: 'next' });
+    await settle();
+    assert.deepEqual(c.added[2], { files: ['Music/b.flac'], ok: false, ids: [], skipped: [] });
+    c.server.plan.length = 0;
+    // An answer that is not what the server's is (an older server, a proxy's page): no ids, nothing skipped.
+    for (const body of [null, 'ok', {}, { ids: 'all', skipped: 3 }]) {
+      c.server.plan.push((call) => (call.path.endsWith('/queue/add') ? json(200, body) : undefined));
+      c.group.add('Music/c.flac', { play: true });
+      await settle();
+      assert.deepEqual(c.added.at(-1), { files: ['Music/c.flac'], ok: true, ids: [], skipped: [] }, JSON.stringify(body));
+      c.server.plan.length = 0;
+    }
+    // More than a request takes: each lot is told as it is answered.
+    const before = c.added.length;
+    for (let i = 0; i < 1001; i++) { c.group.add(`Music/many-${i}.flac`); }
+    await c.timers.advance(0);
+    assert.deepEqual(c.added.slice(before).map((what) => [what.files.length, what.ids.length, what.ok]), [[1000, 1000, true], [1, 1, true]]);
+    // A page that is over is told nothing more.
+    const told = c.added.length;
+    c.group.add('Music/late.flac');
+    c.group.stop();
+    await c.timers.advance(0);
+    assert.equal(c.added.length, told);
+
+    // A mistake in what the page does with it is the page's own: the next request is sent all the same.
+    const logged = [];
+    const realError = console.error;
+    console.error = (...args) => { logged.push(args); };
+    try {
+      let calls = 0;
+      const d = await open([], {}, { onAdded: () => { calls += 1; throw new Error('the page fell over'); } });
+      d.group.add('Music/a.flac', { play: true });
+      d.group.add('Music/b.flac', { play: true });
+      await settle();
+      assert.deepEqual([calls, d.titles().sort()], [2, ['a', 'b']]);
+      assert.deepEqual(logged.map((args) => args[0]), ['multiroom: a listener threw', 'multiroom: a listener threw'], 'said in the console, where a developer looks');
+      d.group.stop();
+    } finally {
+      console.error = realError;
+    }
+    // And a page that asked to be told nothing is told nothing (the web app's own group page).
+    const e = await open([], {}, { onAdded: null });
+    e.group.add('Music/a.flac', { play: true });
+    await settle();
+    assert.deepEqual(e.titles(), ['a']);
+    e.group.stop();
+  });
+
   test('a row is removed and played by the id of its item, wherever it is by now', async () => {
     const c = await open(['a', 'b', 'c']);
     const ids = c.playlist.map((song) => song.groupItem);
@@ -1480,12 +1550,71 @@ describe('multiroom core: what the Speakers panel draws', () => {
 
   test('groups: whose they are, what they are doing, and which one this page plays', () => {
     const view = core.panelView(state, { me: 'paul', gid: GID });
+    const noGuests = { invited: false, canEndInvite: false };
     assert.deepEqual(view.groups, [
-      { id: GID, name: 'paul', owner: 'paul', mine: true, kind: 'default', state: 'playing', track: 'A Song', speakers: 2, listening: 2, open: true, canDelete: false, canRename: true },
-      { id: OTHER, name: 'Kitchen', owner: 'paul', mine: true, kind: 'user', state: 'stopped', track: null, speakers: 0, listening: 0, open: false, canDelete: true, canRename: true },
-      { id: 'a'.repeat(43), name: 'anna', owner: 'anna', mine: false, kind: 'default', state: 'paused', track: 'Music/untitled.flac', speakers: 1, listening: 0, open: false, canDelete: false, canRename: true },
+      { id: GID, name: 'paul', owner: 'paul', mine: true, kind: 'default', state: 'playing', track: 'A Song', speakers: 2, listening: 2, open: true, canDelete: false, canRename: true, ...noGuests, canInvite: true },
+      { id: OTHER, name: 'Kitchen', owner: 'paul', mine: true, kind: 'user', state: 'stopped', track: null, speakers: 0, listening: 0, open: false, canDelete: true, canRename: true, ...noGuests, canInvite: true },
+      { id: 'a'.repeat(43), name: 'anna', owner: 'anna', mine: false, kind: 'default', state: 'paused', track: 'Music/untitled.flac', speakers: 1, listening: 0, open: false, canDelete: false, canRename: true, ...noGuests, canInvite: false },
     ]);
     assert.deepEqual(core.panelView(state, { me: 'paul' }).groups.map((row) => row.open), [false, false, false], 'on the player\'s own page no group is open');
+  });
+
+  test('guests: an invite is its group\'s owner\'s to give, and the owner\'s or an admin\'s to end', () => {
+    const invited = { ...state, groups: state.groups.map((group) => ({ ...group, invited: true })) };
+    const rows = (view) => view.groups.map((row) => [row.owner, row.invited, row.canInvite, row.canEndInvite]);
+    // As the server has it (src/api/multiroom-control.js): the owner invites; an admin does not, for anybody else.
+    assert.deepEqual(rows(core.panelView(invited, { me: 'paul' })), [['paul', true, true, true], ['paul', true, true, true], ['anna', true, false, false]]);
+    assert.deepEqual(rows(core.panelView(invited, { me: 'boss', admin: true })), [['paul', true, false, true], ['paul', true, false, true], ['anna', true, false, true]]);
+    assert.deepEqual(rows(core.panelView(invited, { me: 'anna', admin: true })), [['paul', true, false, true], ['paul', true, false, true], ['anna', true, true, true]]);
+    // With no guests invited there is nothing to end, for anyone.
+    assert.deepEqual(rows(core.panelView(state, { me: 'boss', admin: true })), [['paul', false, false, false], ['paul', false, false, false], ['anna', false, false, false]]);
+    // Only a yes is a yes: a server that says nothing of guests (an older one) has none invited.
+    for (const odd of [undefined, null, 'true', 1, {}]) {
+      const view = core.panelView({ ...state, groups: state.groups.map((group) => ({ ...group, invited: odd })) }, { me: 'paul' });
+      assert.deepEqual(view.groups.map((row) => [row.invited, row.canEndInvite]), [[false, false], [false, false], [false, false]], JSON.stringify(odd));
+    }
+  });
+
+  test('the link a guest opens is /remote/<code> on the page\'s own server, wherever that is mounted', () => {
+    const code = 'abcdefghjkmn';
+    assert.equal(core.inviteLink('http://music.test:3000/', '', code), 'http://music.test:3000/remote/abcdefghjkmn');
+    assert.equal(core.inviteLink('http://music.test:3000/group?id=abc#now', '', code), 'http://music.test:3000/remote/abcdefghjkmn', 'from a group\'s page: beside it, and without what the page\'s address carried');
+    assert.equal(core.inviteLink('https://example.org/mstream/group?id=abc', '', code), 'https://example.org/mstream/remote/abcdefghjkmn', 'under a mount point');
+    assert.equal(core.inviteLink('https://example.org/mstream/', undefined, code), 'https://example.org/mstream/remote/abcdefghjkmn');
+    assert.equal(core.inviteLink('https://example.org/app/', 'https://other.test/music/', code), 'https://other.test/music/remote/abcdefghjkmn', 'the server the page is logged in to, when that is another');
+    // A code is letters and digits. Whatever else is given is one part of the address and no more.
+    assert.equal(core.inviteLink('http://music.test/', '', '../admin?x=1#y'), 'http://music.test/remote/..%2Fadmin%3Fx%3D1%23y');
+    // The server the page is logged in to, given without its last slash, or with what an address may carry.
+    assert.equal(core.inviteLink('https://example.org/app/', 'https://other.test/music/?a=1#b', code), 'https://other.test/music/remote/abcdefghjkmn');
+    assert.equal(core.inviteLink('https://example.org/app/', 'http://other.test:3000', code), 'http://other.test:3000/remote/abcdefghjkmn');
+    // A web address and nothing else. Should the server the page is logged in to ever be something a
+    // browser runs, the link is made from the page's own address, which is one...
+    for (const base of ['javascript:alert(1)//', 'data:text/html,<script>alert(1)</script>', 'file:///etc/', 'ftp://other.test/music/', 'blob:https://example.org/x', 'http://', 'https://exa mple.org/']) {
+      assert.equal(core.inviteLink('https://example.org/app/', base, code), 'https://example.org/app/remote/abcdefghjkmn', base);
+    }
+    // ...and where even that is none (a page opened from a file), there is no link. It is asked for
+    // while the panel is drawn: it says so, and does not throw.
+    for (const page of ['file:///C:/music/index.html', 'about:blank', 'not an address', '']) {
+      assert.equal(core.inviteLink(page, 'javascript:alert(1)//', code), '', page);
+      assert.equal(core.inviteLink(page, '', code), '', page);
+    }
+    assert.equal(core.inviteLink('file:///C:/music/index.html', 'https://other.test/', code), 'https://other.test/remote/abcdefghjkmn', 'a page from a file that is logged in to a server has that server\'s');
+  });
+
+  test('a link that only the machine it was made on can open is told apart', () => {
+    // (Made on the server's own machine, "localhost" is what the page's address says: a guest's phone gets nothing from it.)
+    for (const address of ['http://localhost:3000/remote/abcdefghjkmn', 'http://LOCALHOST/remote/x', 'https://music.localhost/remote/x', 'http://127.0.0.1:3000/remote/x', 'http://127.4.5.6/remote/x',
+      'http://[::1]:3000/remote/x',
+      // "This machine", as a server's own address is sometimes typed: a browser on it opens it, and no other does.
+      'http://0.0.0.0:3000/remote/x', 'http://[::]:3000/remote/x',
+      // And the same addresses written another way, which a browser reads as the same.
+      'http://127.1/remote/x', 'http://0/remote/x', 'http://[0:0:0:0:0:0:0:1]/remote/x']) {
+      assert.equal(core.isLoopback(address), true, address);
+    }
+    for (const address of ['http://192.168.1.20:3000/remote/x', 'https://music.example/remote/x', 'http://localhost.example/remote/x', 'http://notlocalhost/remote/x', 'http://1127.0.0.1/remote/x',
+      'http://127.0.0.1.example/remote/x', 'http://[::2]/remote/x', 'http://0.0.0.1/remote/x', 'http://10.0.0.0/remote/x', 'remote/abcdefghjkmn', '', null, undefined]) {
+      assert.equal(core.isLoopback(address), false, String(address));
+    }
   });
 
   test('speakers: what a row may do follows the server\'s rules', () => {

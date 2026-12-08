@@ -19,6 +19,7 @@ import { launchWorker } from './worker-process.js';
 import { invalidateWhitelistCache } from './admin-network.js';
 import { updateJsonAtomic, completedWrites, readJsonFile } from './atomic-json.js';
 import WebError from './web-error.js';
+import { invites } from '../state/multiroom-invites.js';
 
 const __dirname = getDirname(import.meta.url);
 
@@ -340,6 +341,12 @@ export async function deleteUser(username) {
   d.prepare('DELETE FROM users WHERE id = ?').run(user.id);
 
   db.invalidateCache();
+
+  // Whoever the account had invited to its multiroom groups came by ITS
+  // right to read its libraries: they are out with it, now, and not when
+  // one of them next asks for something.
+  const ended = invites.endOwnedBy(username);
+  if (ended > 0) { winston.info(`deleting user ${username}: ended ${ended} guest invite(s)`); }
 }
 
 export async function editUserPassword(username, password) {

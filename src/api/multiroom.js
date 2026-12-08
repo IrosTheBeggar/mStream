@@ -196,6 +196,9 @@ export function createRelay(overrides = {}) {
     }
     if (claims === null || typeof claims !== 'object') { throw new Refused('a token that names nobody'); }
     if (claims.jukebox === true) { throw new Refused('a remote-control guest token'); }
+    // A guest of a multiroom group controls it and is no speaker in it (plan, decision 9). Its token
+    // names no account, so the line below would turn it away as well: this one says what it was.
+    if (claims.multiroomGuest !== undefined || claims.invite !== undefined) { throw new Refused('a multiroom guest token'); }
     if (claims.shareToken === true) { throw new Refused('a shared-playlist token'); }
     if (claims.federationGuest === true) { throw new Refused('a federation guest token'); }
     if (typeof claims.username !== 'string' || claims.username === '') { throw new Refused('a token that names nobody'); }

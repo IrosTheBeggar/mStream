@@ -28,7 +28,7 @@ import winston from 'winston';
 import * as db from '../db/manager.js';
 import * as downloadsDb from '../db/plugin-downloads.js';
 import * as vpathUtil from '../util/vpath.js';
-import { checkUploadRight, refuseJukebox } from './discovery-plugin-jobs.js';
+import { checkUploadRight, refuseGuest } from './discovery-plugin-jobs.js';
 import { joiValidate } from '../util/validation.js';
 import WebError from '../util/web-error.js';
 
@@ -54,7 +54,7 @@ function withNames(rows, everyone) {
 }
 
 export function setup(mstream) {
-  mstream.use('/api/v1/discovery/downloads', refuseJukebox);
+  mstream.use('/api/v1/discovery/downloads', refuseGuest);
 
   mstream.get('/api/v1/discovery/downloads', (req, res) => {
     const schema = Joi.object({

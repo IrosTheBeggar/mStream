@@ -47,7 +47,7 @@ import {
 import { requireIndex, resolveSeedTrack, resolveVisible, considerBudget } from './discovery.js';
 import { searchPeers } from './discovery-p2p.js';
 import { fanOutFederation, recordPeerStatus, loadFederationClient } from './discovery-federation.js';
-import { refuseJukebox } from './discovery-plugin-jobs.js';
+import { refuseGuest } from './discovery-plugin-jobs.js';
 import { requireAccount } from '../util/require-account.js';
 import * as peerDbs from '../state/discovery-peer-dbs.js';
 import * as discoveryCatalog from '../state/discovery-catalog.js';
@@ -594,7 +594,7 @@ function federationDiscoveryOn() {
 // ── Routes ───────────────────────────────────────────────────────────────
 
 export function setup(mstream) {
-  mstream.use('/api/v1/discovery/taste', refuseJukebox);
+  mstream.use('/api/v1/discovery/taste', refuseGuest);
 
   mstream.post('/api/v1/discovery/taste', async (req, res) => {
     requireAccount(req);

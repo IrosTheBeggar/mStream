@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <title>mStream Remote</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <!-- This page's address holds the invite's code: it rides along to nothing the page asks for. -->
+  <meta name="referrer" content="no-referrer">
+  <!-- Where the dictionaries are from here (assets/js/i18n.js). -->
+  <meta name="i18n-base" content="../">
+
+  <link rel="apple-touch-icon" sizes="180x180" href="../assets/fav/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="../assets/fav/favicon-32x32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="../assets/fav/favicon-16x16.png">
+  <link rel="shortcut icon" href="../assets/fav/favicon.ico">
+  <meta name="theme-color" content="#264679">
+
+  <!-- Apply saved theme before first paint to prevent flash of unstyled content -->
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('mstream-remote-theme'); } catch (e) { /* no storage: the dark one */ }
+      document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : 'dark');
+    })();
+  </script>
+
+  <link rel="stylesheet" href="./index.css">
+  <link rel="stylesheet" href="./group.css">
+
+  <script src="../assets/js/lib/vue2.js"></script>
+  <script src="../assets/js/i18n.js"></script>
+  <script src="../alpha/multiroom-core.js"></script>
+  <script src="./group.js"></script>
+</head>
+
+<body>
+<div id="app" v-cloak>
+
+  <!-- For whoever has the page read aloud: where things stand, in a box that is there from the
+       first moment to the last. What is said aloud is a text that CHANGES in a box that was there.
+       The boxes below come and go with their words already in them, and that is often not said. -->
+  <div class="said-aloud" role="status">{{ standing }}</div>
+
+  <!-- ── Not in (yet, or any more): one box that says where things stand ───── -->
+  <div v-if="phase !== 'on' || gone" class="login-overlay">
+    <div class="login-box state-box">
+      <img class="login-logo" src="../assets/img/mstream-logo.svg" alt="mStream">
+      <template v-if="phase === 'joining'">
+        <div class="loading"><div class="spinner"></div></div>
+        <p class="state-words">{{ tr(trouble ? 'speakers.trouble' : 'remote.joining') }}</p>
+      </template>
+      <template v-else-if="phase === 'off'">
+        <p class="state-words">{{ tr('remote.off') }}</p>
+        <p class="state-help" v-if="reason">{{ reason }}</p>
+      </template>
+      <template v-else-if="phase === 'nocode'">
+        <p class="state-words">{{ tr('remote.noCode') }}</p>
+        <p class="state-help">{{ tr('remote.endedHelp') }}</p>
+      </template>
+      <template v-else-if="gone">
+        <p class="state-words">{{ tr('speakers.noticeGone') }}</p>
+        <p class="state-help">{{ tr('remote.endedHelp') }}</p>
+      </template>
+      <template v-else>
+        <p class="state-words">{{ tr('remote.ended') }}</p>
+        <p class="state-help">{{ tr('remote.endedHelp') }}</p>
+      </template>
+    </div>
+  </div>
+
+  <!-- ── Main App ───────────────────────────────────────────────────────────── -->
+  <div v-if="phase === 'on' && !gone" class="main-app">
+
+    <!-- Top Bar (the group + theme toggle) -->
+    <div class="top-bar">
+      <div class="top-group">{{ groupName ? tr('speakers.badge', { name: groupName }) : tr('remote.title') }}</div>
+      <button type="button" class="theme-toggle" v-on:click="toggleTheme" :title="tr(darkMode ? 'remote.themeLight' : 'remote.themeDark')" :aria-label="tr(darkMode ? 'remote.themeLight' : 'remote.themeDark')">
+        <svg v-if="darkMode" xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zM2 13h2c.55 0 1-.45 1-1s-.45-1-1-1H2c-.55 0-1 .45-1 1s.45 1 1 1zm18 0h2c.55 0 1-.45 1-1s-.45-1-1-1h-2c-.55 0-1 .45-1 1s.45 1 1 1zM11 2v2c0 .55.45 1 1 1s1-.45 1-1V2c0-.55-.45-1-1-1s-1 .45-1 1zm0 18v2c0 .55.45 1 1 1s1-.45 1-1v-2c0-.55-.45-1-1-1s-1 .45-1 1zM5.99 4.58c-.39-.39-1.03-.39-1.41 0-.39.39-.39 1.03 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0s.39-1.03 0-1.41L5.99 4.58zm12.37 12.37c-.39-.39-1.03-.39-1.41 0-.39.39-.39 1.03 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0 .39-.39.39-1.03 0-1.41l-1.06-1.06zm1.06-10.96c.39-.39.39-1.03 0-1.41-.39-.39-1.03-.39-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06zM7.05 18.36c.39-.39.39-1.03 0-1.41-.39-.39-1.03-.39-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06z"/></svg>
+        <svg v-else xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-.46-.04-.92-.1-1.36-.98 1.37-2.58 2.26-4.4 2.26-2.98 0-5.4-2.42-5.4-5.4 0-1.81.89-3.42 2.26-4.4-.44-.06-.9-.1-1.36-.1z"/></svg>
+      </button>
+    </div>
+
+    <!-- A server that is not answering: shown for as long as it lasts (and said aloud by the box at the top) -->
+    <div v-if="trouble" class="notice notice-warn">{{ tr('speakers.trouble') }}</div>
+
+    <!-- The lists there are. Buttons, and the one whose list is shown says so. -->
+    <div class="nav-tabs">
+      <button type="button" v-on:click="goToView('files')" :class="['tab', {active: activeTab==='files'}]" :aria-current="activeTab === 'files' ? 'page' : null">{{ tr('remote.tabFiles') }}</button>
+      <button type="button" v-on:click="goToView('albums')" :class="['tab', {active: activeTab==='albums'}]" :aria-current="activeTab === 'albums' ? 'page' : null">{{ tr('nav.albums') }}</button>
+      <button type="button" v-on:click="goToView('artists')" :class="['tab', {active: activeTab==='artists'}]" :aria-current="activeTab === 'artists' ? 'page' : null">{{ tr('nav.artists') }}</button>
+      <button type="button" v-on:click="goToView('search')" :class="['tab', {active: activeTab==='search'}]" :aria-current="activeTab === 'search' ? 'page' : null">{{ tr('nav.search') }}</button>
+      <button type="button" v-on:click="goToView('queue')" :class="['tab', {active: activeTab==='queue'}]" :aria-current="activeTab === 'queue' ? 'page' : null">{{ tr('remote.queue') }}<span v-if="queue.length" class="tab-count">{{ queue.length }}</span></button>
+    </div>
+
+    <!-- Content Area -->
+    <div class="content-area">
+
+      <!-- Content Header (back + title): the file explorer and the drill-down views -->
+      <div class="content-header" v-if="view === 'files' || canGoBack">
+        <button type="button" v-on:click="goBack" class="back-btn" v-if="canGoBack" :aria-label="tr('remote.back')">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="20" height="20" aria-hidden="true"><path d="M13.281 6.781l-8.5 8.5-.687.719.687.719 8.5 8.5 1.438-1.438L7.938 17H28v-2H7.937l6.782-6.781L13.28 6.78z"/></svg>
+        </button>
+        <div class="view-title">{{ viewTitle }}</div>
+      </div>
+
+      <div v-if="loading" class="loading"><div class="spinner"></div></div>
+
+      <!-- ── Files ───────────────────────────────────────────────────────────── -->
+      <div v-if="!loading && view === 'files'">
+        <div v-for="(item, i) in items" :key="'f' + i" v-on:click="openFile(item)" v-on:keydown.enter="openFile(item)" v-on:keydown.space.prevent="openFile(item)" class="list-item" role="button" tabindex="0">
+          <span class="item-icon" v-if="item.type === 'directory'">
+            <svg xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" fill="#888" aria-hidden="true"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+          </span>
+          <span class="item-icon" v-else>
+            <svg xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" fill="#888" aria-hidden="true"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </span>
+          <span class="item-name">{{ item.name }}</span>
+        </div>
+      </div>
+
+      <!-- ── Albums, and an artist's albums ──────────────────────────────────── -->
+      <div v-if="!loading && (view === 'albums' || view === 'artistAlbums')" class="album-grid">
+        <div v-for="(album, i) in items" :key="'a' + i" v-on:click="openAlbum(album)" v-on:keydown.enter="openAlbum(album)" v-on:keydown.space.prevent="openAlbum(album)" class="album-card" role="button" tabindex="0">
+          <img v-if="album.album_art_file" :src="artUrl(album.album_art_file)" class="album-art" loading="lazy" alt="">
+          <div v-else class="album-art-placeholder">
+            <svg xmlns="http://www.w3.org/2000/svg" height="40" viewBox="0 0 24 24" fill="#aaa" aria-hidden="true"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </div>
+          <div class="album-info">
+            <div class="album-name">{{ album.name || tr('remote.unknownAlbum') }}</div>
+            <div class="album-year" v-if="album.year">{{ album.year }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── An album's songs ────────────────────────────────────────────────── -->
+      <div v-if="!loading && view === 'albumSongs'">
+        <div v-for="(song, i) in items" :key="'s' + i" v-on:click="addSong(song.filepath, song.metadata && song.metadata.title)" v-on:keydown.enter="addSong(song.filepath, song.metadata && song.metadata.title)" v-on:keydown.space.prevent="addSong(song.filepath, song.metadata && song.metadata.title)" class="list-item song-item" role="button" tabindex="0">
+          <div class="song-track" v-if="song.metadata && song.metadata.track">{{ song.metadata.track }}</div>
+          <div class="song-details">
+            <div class="song-title">{{ song.metadata && song.metadata.title ? song.metadata.title : nameOf(song.filepath) }}</div>
+            <div class="song-meta" v-if="song.metadata && song.metadata.artist">{{ song.metadata.artist }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── Artists ─────────────────────────────────────────────────────────── -->
+      <div v-if="!loading && view === 'artists'">
+        <div v-for="(artist, i) in items" :key="'r' + i" v-on:click="openArtist(artist)" v-on:keydown.enter="openArtist(artist)" v-on:keydown.space.prevent="openArtist(artist)" class="list-item" role="button" tabindex="0">
+          <span class="item-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" fill="#888" aria-hidden="true"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
+          </span>
+          <span class="item-name">{{ artist }}</span>
+        </div>
+      </div>
+
+      <!-- ── Search ──────────────────────────────────────────────────────────── -->
+      <div v-if="view === 'search'" class="search-view">
+        <div class="search-bar">
+          <input v-model="searchQuery" v-on:keyup.enter="doSearch" type="search" :placeholder="tr('remote.searchPlaceholder')" :aria-label="tr('nav.search')" class="search-input">
+          <button type="button" v-on:click="doSearch" class="search-btn" :aria-label="tr('nav.search')">
+            <svg xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" fill="white" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          </button>
+        </div>
+
+        <div v-if="!loading && searchResults">
+          <div v-if="searchResults.artists.length">
+            <div class="section-header">{{ tr('nav.artists') }}</div>
+            <div v-for="(artist, i) in searchResults.artists" :key="'sa' + i" v-on:click="openArtist(artist)" v-on:keydown.enter="openArtist(artist)" v-on:keydown.space.prevent="openArtist(artist)" class="list-item" role="button" tabindex="0">
+              <span class="item-name">{{ artist }}</span>
+            </div>
+          </div>
+          <div v-if="searchResults.albums.length">
+            <div class="section-header">{{ tr('nav.albums') }}</div>
+            <div v-for="(album, i) in searchResults.albums" :key="'sb' + i" v-on:click="openAlbum(album)" v-on:keydown.enter="openAlbum(album)" v-on:keydown.space.prevent="openAlbum(album)" class="list-item" role="button" tabindex="0">
+              <span class="item-name">{{ album.name || tr('remote.unknownAlbum') }}</span>
+            </div>
+          </div>
+          <div v-if="searchResults.title.length">
+            <div class="section-header">{{ tr('nav.songs') }}</div>
+            <div v-for="(song, i) in searchResults.title" :key="'st' + i" v-on:click="addSong(song.path, song.name)" v-on:keydown.enter="addSong(song.path, song.name)" v-on:keydown.space.prevent="addSong(song.path, song.name)" class="list-item song-item" role="button" tabindex="0">
+              <span class="item-name">{{ song.name }}</span>
+            </div>
+          </div>
+          <div v-if="searchResults.files.length">
+            <div class="section-header">{{ tr('remote.tabFiles') }}</div>
+            <div v-for="(song, i) in searchResults.files" :key="'sf' + i" v-on:click="addSong(song.path, song.name)" v-on:keydown.enter="addSong(song.path, song.name)" v-on:keydown.space.prevent="addSong(song.path, song.name)" class="list-item song-item" role="button" tabindex="0">
+              <span class="item-name">{{ song.name }}</span>
+            </div>
+          </div>
+          <div v-if="!searchResults.artists.length && !searchResults.albums.length && !searchResults.title.length && !searchResults.files.length" class="empty-msg">{{ tr('remote.searchNone') }}</div>
+        </div>
+      </div>
+
+      <!-- ── The queue: the server's, as it is now ───────────────────────────── -->
+      <div v-if="view === 'queue'" class="playlist-view">
+        <div v-if="queue.length === 0" class="empty-msg">{{ tr('remote.queueEmpty') }}</div>
+        <!-- A press anywhere on a row plays it. What the keyboard is on, and what is read aloud as a
+             button, is the track's own part of the row: the row holds the button that removes it as
+             well, and a button inside a button is one that some readers cannot reach. -->
+        <div v-for="(song, i) in queue" :key="song.groupItem" :class="['playlist-item', { 'playlist-item-active': i === index, 'playlist-item-error': song.error }]" v-on:click="playAt(i)">
+          <img v-if="song.art" :src="artUrl(song.art)" class="queue-art" alt="">
+          <div v-else class="queue-art-placeholder">
+            <svg xmlns="http://www.w3.org/2000/svg" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </div>
+          <div class="playlist-item-info" v-on:keydown.enter="playAt(i)" v-on:keydown.space.prevent="playAt(i)" role="button" tabindex="0" :aria-current="i === index ? 'true' : null">
+            <div class="song-title">{{ song.title }}</div>
+            <div class="song-meta" v-if="song.artist || song.album">{{ [song.artist, song.album].filter(Boolean).join(' — ') }}</div>
+          </div>
+          <button type="button" v-on:click.stop="removeAt(i)" class="remove-btn" :title="tr('remote.remove')" :aria-label="tr('remote.remove') + ': ' + song.title">✕</button>
+        </div>
+      </div>
+
+    </div><!-- /content-area -->
+
+    <!-- ── Bottom Player ─────────────────────────────────────────────────────── -->
+    <div class="bottom-player">
+
+      <!-- What the page has to say in passing: a track that was queued, a refusal. Over the end of the
+           list, not in it: a row that moved under a finger as this came and went would be the wrong row.
+           Always there, and there to a reader too: with nothing to say it is an empty box of no size,
+           not one that is taken away, so that what is read aloud is a text that changed in it. -->
+      <div class="notice notice-passing" :class="{ 'notice-none': !notice }" role="status" v-on:click="notice = ''">{{ notice }}</div>
+
+      <div class="np-section" v-if="current">
+        <div class="np-row">
+          <img v-if="current.art" :src="artUrl(current.art)" class="np-art" alt="">
+          <div v-else class="np-art-placeholder">
+            <svg xmlns="http://www.w3.org/2000/svg" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+          </div>
+          <div class="np-info">
+            <div class="np-title">{{ current.title }}</div>
+            <div class="np-artist" v-if="current.artist || current.album">{{ [current.artist, current.album].filter(Boolean).join(' — ') }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="np-nobody" v-if="playing && listening === 0">{{ tr('remote.nobody') }}</div>
+
+      <!-- Where it is in the track; a press on the bar goes there -->
+      <div class="progress-section">
+        <div class="progress-bar progress-seek" v-on:click="seek($event)">
+          <div class="progress-bar-fill" :style="progressStyle"></div>
+        </div>
+        <div class="progress-times" v-if="current && current.durationMs > 0">
+          <span>{{ formatTime(positionMs) }}</span>
+          <span>{{ formatTime(current.durationMs) }}</span>
+        </div>
+      </div>
+
+      <div class="player-bar">
+        <button type="button" class="ctrl-btn" v-on:click="previous()" :aria-label="tr('remote.previous')">
+          <svg xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+        </button>
+        <button type="button" class="play-btn" v-on:click="playPause()" :aria-label="tr(playing ? 'remote.pause' : 'remote.play')">
+          <svg v-if="playing" xmlns="http://www.w3.org/2000/svg" height="30" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+          <svg v-else xmlns="http://www.w3.org/2000/svg" height="30" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        </button>
+        <button type="button" class="ctrl-btn" v-on:click="next()" :aria-label="tr('remote.next')">
+          <svg xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+        </button>
+      </div>
+
+      <!-- The group's volume. A group none of whose speakers can be set has none to set. -->
+      <div class="volume-section" :class="{ 'volume-off': !canVolume }">
+        <button type="button" class="volume-btn" v-on:click="toggleMute()" :disabled="!canVolume" :aria-label="tr(volume === 0 ? 'speakers.unmute' : 'speakers.mute')">
+          <svg xmlns="http://www.w3.org/2000/svg" height="18" viewBox="0 0 24 24" class="volume-icon" aria-hidden="true">
+            <path v-if="volume === 0" d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>
+            <path v-else-if="volume !== null && volume < 50" d="M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z"/>
+            <path v-else d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
+          </svg>
+        </button>
+        <input type="range" min="0" max="100" step="1" :value="volume === null ? 0 : volume" v-on:input="setVolume($event.target.value)" :disabled="!canVolume" :aria-label="tr('speakers.volume')" class="volume-slider">
+      </div>
+
+    </div><!-- /bottom-player -->
+
+  </div><!-- /main-app -->
+
+</div><!-- /app -->
+
+<script>
+  window.addEventListener('load', function () {
+    // What the page does is in group.js (REMOTE), which is tested without a page. This is the wiring:
+    // what REMOTE holds is copied to what Vue shows, and a press is handed on.
+    var vm = null;
+    var remote = REMOTE.createRemote({
+      fetch: function (url, init) { return fetch(url, init); },
+      timers: { setTimeout: function (fn, ms) { return setTimeout(fn, ms); }, clearTimeout: function (id) { clearTimeout(id); } },
+      clock: function () { return Date.now(); },
+      base: '../',
+      code: REMOTE.codeOf(window.location.pathname),
+      onChange: function () { if (vm) { vm.sync(); } },
+      onNotice: function (label, detail) { if (vm) { vm.say(label, detail); } }
+    });
+    var library = REMOTE.createBrowser({ remote: remote, onChange: function () { if (vm) { vm.syncLibrary(); } } });
+
+    // Was the last thing the guest did a key, and not a finger or a mouse? (See keepKeyboard().)
+    var byKey = false;
+    document.addEventListener('keydown', function () { byKey = true; }, true);
+    document.addEventListener('pointerdown', function () { byKey = false; }, true);
+    // The dictionary's own, where there is one to ask (REMOTE.words has the English for where there is none).
+    var translate = function (key, params) { return typeof I18N === 'undefined' ? key : I18N.t(key, params); };
+
+    vm = new Vue({
+      el: '#app',
+
+      data: {
+        darkMode: document.documentElement.getAttribute('data-theme') !== 'light',
+        // Read by tr(): raised when a dictionary has loaded, so that every word on the page is drawn again.
+        words: 0,
+
+        // What the remote says of itself and of the group (sync()).
+        phase: remote.phase,
+        trouble: false,
+        reason: null,
+        gone: false,
+        groupName: '',
+        playing: false,
+        current: null,
+        index: -1,
+        volume: null,
+        canVolume: false,
+        listening: 0,
+        positionMs: 0,
+        // The server's queue, kept in place by the remote: the same array.
+        queue: remote.playlist,
+
+        notice: '',
+        noticeTimer: null,
+
+        // The library, as the browser has it (syncLibrary()).
+        view: library.view,
+        items: [],
+        loading: false,
+        canGoBack: false,
+        activeTab: library.tab,
+        heading: library.title(),
+        searchResults: null,
+        searchQuery: '',
+        opened: false,
+
+        // The keyboard is to be kept in the list until then (keepKeyboard()); in the queue, at this row.
+        keepUntil: 0,
+        keepRow: null
+      },
+
+      computed: {
+        // Where things stand, in words, for the box that says it aloud. Nothing while all is well.
+        standing: function () {
+          if (this.phase === 'joining') { return this.tr(this.trouble ? 'speakers.trouble' : 'remote.joining'); }
+          if (this.phase === 'off') { return this.tr('remote.off'); }
+          if (this.phase === 'nocode') { return this.tr('remote.noCode'); }
+          if (this.phase === 'ended') { return this.tr('remote.ended'); }
+          if (this.gone) { return this.tr('speakers.noticeGone'); }
+          return this.trouble ? this.tr('speakers.trouble') : '';
+        },
+        viewTitle: function () {
+          if (!this.heading) { return ''; }
+          return typeof this.heading.text === 'string' ? this.heading.text : this.tr(this.heading.key);
+        },
+        progressStyle: function () {
+          var total = this.current ? this.current.durationMs : 0;
+          if (!(total > 0)) { return { width: '0%' }; }
+          return { width: Math.min((this.positionMs / total) * 100, 100) + '%' };
+        }
+      },
+
+      methods: {
+        // ── words ───────────────────────────────────────────────────────────────
+        // (`words` is read so that every word is drawn again when a dictionary has come. Until one
+        // has, and if none ever does, the page speaks English: REMOTE.words.)
+        tr: function (key, params) {
+          return this.words >= 0 ? REMOTE.words(translate, key, params) : key;
+        },
+
+        // ── what the remote holds, copied to what the page shows ────────────────
+        sync: function () {
+          var view = remote.view();
+          this.phase = view.phase;
+          this.trouble = view.trouble;
+          this.reason = view.reason;
+          this.gone = view.gone;
+          this.groupName = view.name;
+          this.playing = view.playing;
+          this.current = view.current;
+          this.index = view.index;
+          this.volume = view.volume;
+          this.canVolume = view.canVolume;
+          this.listening = view.listening;
+          this.positionMs = remote.ms();
+          if (view.phase === 'on' && !this.opened) {
+            this.opened = true;
+            library.open('files');
+          }
+          this.keepKeyboard();
+        },
+
+        syncLibrary: function () {
+          this.view = library.view;
+          this.items = library.items;
+          this.loading = library.loading;
+          this.canGoBack = library.canGoBack;
+          this.activeTab = library.tab;
+          this.heading = library.title();
+          this.searchResults = library.results;
+          this.keepKeyboard();
+        },
+
+        say: function (label, detail) {
+          var words = this.tr(label.key, label.params);
+          var text = detail && detail.error ? words + ' ' + detail.error : words;
+          var self = this;
+          // Taken away and then put: the same words twice running ("Added…", of one track pressed
+          // twice) are a change both times, and are read aloud both times.
+          this.notice = '';
+          this.$nextTick(function () { self.notice = text; });
+          clearTimeout(this.noticeTimer);
+          this.noticeTimer = setTimeout(function () { self.notice = ''; }, 4500);
+        },
+
+        // ── the keyboard ────────────────────────────────────────────────────────
+        // A list that is replaced takes the row the keyboard was on with it, and the keyboard falls
+        // to the page: the next Tab would begin at the top bar again, after every folder. So a press
+        // by key that replaces a list says so here (moving()), and when the new list has come and
+        // nothing has the keyboard, its first row is given it; in the queue, the row that is now
+        // where the one that went was. Only after such a press, and not for long: a guest who
+        // scrolls the page with the keyboard is not sent to the top of a list by a state that came.
+        moving: function (row) {
+          if (!byKey) { return; }
+          this.keepUntil = Date.now() + 5000;
+          this.keepRow = typeof row === 'number' ? row : null;
+        },
+        keepKeyboard: function () {
+          if (Date.now() > this.keepUntil) { return; }
+          var self = this;
+          this.$nextTick(function () {
+            var at = document.activeElement;
+            if (self.loading || Date.now() > self.keepUntil || (at && at !== document.body && at !== document.documentElement)) { return; }
+            var next = null;
+            if (self.view === 'queue' && self.keepRow !== null) {
+              var removers = document.querySelectorAll('.playlist-view .remove-btn');
+              next = removers.length > 0 ? removers[Math.min(self.keepRow, removers.length - 1)] : null;
+            }
+            next = next || document.querySelector('.content-area [role="button"]') || document.querySelector('.content-area .back-btn') || document.querySelector('.nav-tabs .tab.active');
+            if (next) {
+              next.focus();
+              self.keepUntil = 0;
+            }
+          });
+        },
+
+        // ── the library ─────────────────────────────────────────────────────────
+        goToView: function (view) { library.open(view); },
+        goBack: function () { this.moving(); library.back(); },
+        openFile: function (item) {
+          if (item.type === 'directory') { this.moving(); library.enter(item.name); } else { this.addSong(item.path, item.name); }
+        },
+        openAlbum: function (album) { this.moving(); library.openAlbum(album); },
+        openArtist: function (artist) { this.moving(); library.openArtist(artist); },
+        doSearch: function () { library.search(this.searchQuery); },
+
+        // ── the group ───────────────────────────────────────────────────────────
+        addSong: function (path, title) { remote.add(path, title); },
+        playAt: function (i) { remote.playAt(i); },
+        removeAt: function (i) { this.moving(i); remote.remove(i); },
+        playPause: function () { remote.playPause(); },
+        previous: function () { remote.previous(); },
+        next: function () { remote.next(); },
+        setVolume: function (value) { this.volume = remote.setVolume(value); },
+        toggleMute: function () { remote.toggleMute(); },
+        seek: function (event) {
+          var bar = event.currentTarget.getBoundingClientRect();
+          if (bar.width > 0) { remote.seekToFraction((event.clientX - bar.left) / bar.width); }
+        },
+
+        // ── helpers ─────────────────────────────────────────────────────────────
+        artUrl: function (file) { return remote.artUrl(file); },
+        nameOf: function (path) { return REMOTE.fileName(path); },
+        formatTime: function (ms) {
+          var seconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+          var secs = seconds % 60;
+          return Math.floor(seconds / 60) + ':' + (secs < 10 ? '0' : '') + secs;
+        },
+        toggleTheme: function () {
+          this.darkMode = !this.darkMode;
+          var theme = this.darkMode ? 'dark' : 'light';
+          document.documentElement.setAttribute('data-theme', theme);
+          try { localStorage.setItem('mstream-remote-theme', theme); } catch (e) { /* no storage: for this visit only */ }
+        }
+      },
+
+      mounted: function () {
+        var self = this;
+        this.ticker = setInterval(function () { if (self.phase === 'on') { self.positionMs = remote.ms(); } }, 250);
+        // The guest first: nothing below may stand between the page and its group.
+        this.sync();
+        this.syncLibrary();
+        remote.start();
+
+        // The words, in the browser's language where there is a dictionary for it, and in English
+        // where there is none: the page says which of the two it speaks (`lang`), since what is read
+        // aloud is read by that language's rules. A browser that keeps nothing for a site (storage
+        // switched off) makes the loader throw where it reads and where it writes its choice: the
+        // dictionaries are loaded all the same, so the page is drawn again whichever way the loading
+        // ends. Until it has ended, and if it never does, the page speaks English (tr()).
+        var drawn = function () {
+          self.words += 1;
+          document.title = self.tr('remote.title');
+        };
+        var lang = 'en';
+        try {
+          lang = I18N.detectLanguage();
+        } catch (e) {
+          lang = navigator.language;
+        }
+        lang = REMOTE.languageFor(lang);
+        document.documentElement.setAttribute('lang', lang);
+        try {
+          I18N.onChange(drawn);
+          Promise.resolve(I18N.loadLanguage(lang)).then(drawn, drawn);
+        } catch (e) {
+          drawn();
+        }
+      },
+
+      beforeDestroy: function () {
+        clearInterval(this.ticker);
+        remote.stop();
+      }
+    });
+  });
+</script>
+
+</body>
+</html>

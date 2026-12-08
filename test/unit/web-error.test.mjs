@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import WebError from '../../src/util/web-error.js';
 
 test('WebError defaults to 400 when no code is given', () => {
@@ -32,7 +33,89 @@ test('WebError carries the message and is a real Error', () => {
 // production server once collected ~100 error-level "Server error" lines a
 // day from one credential-less client being correctly told 401, burying the
 // signal a real 500 would need.
-import { classifyError } from '../../src/util/web-error.js';
+import { classifyError, urlForLog } from '../../src/util/web-error.js';
+
+// ── urlForLog: a request's address, as a log line may hold it ────────────────
+//
+// The terminal handler writes the address of every request it refuses. A
+// cover and a track are asked for with the token in their address (a picture
+// cannot send a header), so a refusal of one would write a credential into
+// the log: a login token, a shared-playlist link's, a guest's.
+
+test('urlForLog hides the value of a token in the query, and nothing else of the address', () => {
+  for (const [url, shown] of [
+    ['/album-art/x.jpg?compress=s&token=eyJhbGciOi.payload.sig', '/album-art/x.jpg?compress=s&token=(hidden)'],
+    ['/media/Music/a%20song.mp3?token=abc', '/media/Music/a%20song.mp3?token=(hidden)'],
+    ['/api/v1/multiroom/state?since=x&token=abc&more=1', '/api/v1/multiroom/state?since=x&token=(hidden)&more=1'],
+    ['/x?token=abc#frag', '/x?token=(hidden)#frag'],
+    ['/x?token=', '/x?token=(hidden)'],
+    ['/x?a=1&token=abc&token=def', '/x?a=1&token=(hidden)&token=(hidden)'],
+    // The name as the server's query parser reads it, however it was written.
+    ['/x?%74oken=abc', '/x?%74oken=(hidden)'],
+    ['/x?TOKEN=abc', '/x?TOKEN=(hidden)'],
+    ['/x?token[]=abc&token[a]=def', '/x?token[]=(hidden)&token[a]=(hidden)'],
+    ['/x?token%5B%5D=abc', '/x?token%5B%5D=(hidden)'],
+    ['/x?+token=abc', '/x?+token=(hidden)'],
+  ]) {
+    assert.equal(urlForLog(url), shown, url);
+    assert.equal(/abc|def|eyJ/.test(urlForLog(url)), false, url);
+  }
+});
+
+test('urlForLog hides the code of a remote\'s link, which is in the path, and nothing else of the address', () => {
+  // `/remote/<code>` lets in whoever has the code: a guest of a group (twelve characters), a jukebox's
+  // remote (eight). One that was mistyped is nearly the code, and is hidden as the code is.
+  for (const [url, shown] of [
+    ['/remote/abcdefghjkmn', '/remote/(hidden)'],
+    ['/remote/ABCDEFGHJKMN', '/remote/(hidden)'],
+    ['/remote/abcdefghjkm1', '/remote/(hidden)'],
+    ['/remote/Ab3_-xyz', '/remote/(hidden)'],
+    ['/remote/abcdefghjkmn/', '/remote/(hidden)/'],
+    ['/remote/abcdefghjkmn/group.js', '/remote/(hidden)/group.js'],
+    ['/REMOTE/abcdefghjkmn', '/REMOTE/(hidden)'],
+    ['//remote//abcdefghjkmn', '//remote//(hidden)'],
+    ['/remote/abcdefghjkmn?x=1&token=abc', '/remote/(hidden)?x=1&token=(hidden)'],
+    ['/remote/abcdefghjkmn#x', '/remote/(hidden)#x'],
+    ['/remote/abcdefghjkm%6e', '/remote/(hidden)'],
+  ]) {
+    assert.equal(urlForLog(url), shown, url);
+    assert.equal(/abcdefghjkm|ab3/i.test(urlForLog(url)), false, url);
+  }
+  // Only there: the first thing in the path, and with something after it.
+  for (const url of ['/remote', '/remote/', '/remote/?x=abcdefghjkmn', '/remotes/abcdefghjkmn', '/a/remote/abcdefghjkmn', '/api/v1/remote/abcdefghjkmn', 'remote/abcdefghjkmn', '/x?next=/remote/abcdefghjkmn']) {
+    assert.equal(urlForLog(url), url, url);
+  }
+});
+
+test('urlForLog leaves an address with no token in it as it is', () => {
+  for (const url of ['/', '/api/v1/db/search', '/x?a=1&b=2', '/x?tokens=abc', '/x?mytoken=abc', '/x?a=token', '/x?token', '/token=abc', '/a/token=abc/b?x=1', '/x#token=abc', '']) {
+    assert.equal(urlForLog(url), url, JSON.stringify(url));
+  }
+  // What is no text is made text, as a log line would make it.
+  assert.equal(urlForLog(undefined), 'undefined');
+  assert.equal(urlForLog(null), 'null');
+});
+
+test('the server writes no request\'s address into its log as it came: every one goes through urlForLog', () => {
+  // (src/server.js, read as text: its last handler writes a line for every request it refuses or
+  // fails at. One that wrote `req.originalUrl` or `req.url` as it is would write tokens and codes.)
+  const server = fs.readFileSync(new URL('../../src/server.js', import.meta.url), 'utf8');
+  const logged = server.split('\n').filter((line) => /winston\.\w+\(/.test(line) && /req\.(?:originalUrl|url)\b/.test(line));
+  assert.equal(logged.length, 4, 'the four lines of the last handler');
+  for (const line of logged) {
+    assert.equal((line.match(/req\.(?:originalUrl|url)\b/g) || []).length, (line.match(/urlForLog\(req\.originalUrl\)/g) || []).length, line.trim());
+  }
+  assert.deepEqual(logged.map((line) => /winston\.(\w+)\(`([A-Za-z ]+)/.exec(line).slice(1, 3).map((part) => part.trim())), [
+    ['warn', 'Rejected'], ['error', 'Request failed'], ['warn', 'Rejected'], ['error', 'Server error on route'],
+  ]);
+});
+
+test('urlForLog: a name that does not decode is left as written, and nothing is thrown', () => {
+  for (const url of ['/x?%E0%A4%A=1&token=abc', '/x?%=1&token=abc', '/x?%zz=abc&token=abc']) {
+    assert.doesNotThrow(() => urlForLog(url));
+    assert.equal(urlForLog(url).endsWith('&token=(hidden)'), true, url);
+  }
+});
 
 test('a 4xx WebError is a handled rejection: warn, no stack, its own status', () => {
   assert.deepEqual(classifyError(new WebError('Authentication Error', 401)),

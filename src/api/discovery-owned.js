@@ -32,7 +32,7 @@
 import Joi from 'joi';
 import * as db from '../db/manager.js';
 import { ownedTrack, ownedAlbum, ownedArtist, libraryIdsFor } from '../discovery-plugins/owned.js';
-import { refuseJukebox } from './discovery-plugin-jobs.js';
+import { refuseGuest } from './discovery-plugin-jobs.js';
 import { joiValidate } from '../util/validation.js';
 
 // One list's worth: a panel's rows, a peer's album names for one artist.
@@ -77,7 +77,7 @@ export const ownedBodySchema = Joi.object({
 }).or('songs', 'albums', 'artists');
 
 export function setup(mstream) {
-  mstream.use('/api/v1/discovery/owned', refuseJukebox);
+  mstream.use('/api/v1/discovery/owned', refuseGuest);
 
   mstream.post('/api/v1/discovery/owned', (req, res) => {
     const { value } = joiValidate(ownedBodySchema, req.body || {});

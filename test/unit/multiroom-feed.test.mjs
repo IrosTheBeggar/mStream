@@ -322,6 +322,45 @@ describe('multiroom feed: waiting for a change', LIMIT, () => {
   });
 });
 
+describe('multiroom feed: a change that is not the engine\'s', LIMIT, () => {
+  test('touched, the feed has a new revision and everyone waiting is answered; what is held of the engine is kept', async () => {
+    const env = setup();
+    env.says(1, 'said');
+    const rev = env.feed.rev;
+    const waiting = [env.feed.wait(rev, 'paul'), env.feed.wait(rev, 'anna')];
+    assert.equal(await env.answered(waiting[0]), false);
+    env.feed.touch();
+    assert.equal(env.feed.rev, rev + 1);
+    assert.deepEqual([await env.answered(waiting[0]), await env.answered(waiting[1])], [true, true]);
+    assert.equal(env.feed.waiting, 0);
+    assert.equal(env.timers.timeouts.size, 0);
+    // The engine has said nothing new, and is not asked: the state is the one that was held.
+    assert.deepEqual(await env.feed.current(), { rev: rev + 1, state: stateOf('said') });
+    assert.deepEqual(env.asked, []);
+    // A client that holds the revision from before is behind, and is answered at once.
+    assert.equal(await env.answered(env.feed.wait(rev, 'paul')), true);
+    assert.equal(await env.answered(env.feed.wait(rev + 1, 'paul')), false);
+  });
+
+  test('a closed feed is not touched', () => {
+    const env = setup();
+    const rev = env.feed.rev;
+    env.feed.close();
+    env.feed.touch();
+    assert.equal(env.feed.rev, rev);
+  });
+
+  test('whom the limit is counted for need not be a name: two invites are two, and neither is an account called the same', () => {
+    const env = setup({ maxWaitingPerUser: 2 });
+    const rev = env.feed.rev;
+    const [one, two] = [{ id: 'one' }, { id: 'one' }];   // alike, and not the same invite
+    for (const who of [one, one, two, two, 'one', 'one']) { env.feed.wait(rev, who); }
+    assert.deepEqual([...env.timers.timeouts.values()].map((timer) => timer.ms), new Array(6).fill(POLL_MS), 'each of the three has its two');
+    for (const who of [one, two, 'one']) { env.feed.wait(rev, who); }
+    assert.deepEqual([...env.timers.timeouts.values()].map((timer) => timer.ms).slice(6), new Array(3).fill(CROWDED_POLL_MS), 'and the third of each waits the short time');
+  });
+});
+
 describe('multiroom feed: the server stops or reboots', LIMIT, () => {
   test('a closed feed answers everyone, hears nothing more, and does not ask the engine again', async () => {
     const closedError = () => Object.assign(new Error('The server is restarting'), { status: 503 });

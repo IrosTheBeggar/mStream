@@ -19,7 +19,7 @@
 //
 // None of it is for a jukebox session: a remote-control guest holds the
 // owner's account with no writes, and every plug-in route here acts on the
-// account itself (auth.js buildJukeboxUser marks the user; refuseJukebox
+// account itself (auth.js buildGuestUser marks the user; refuseGuest
 // sits in front of every discovery plug-in route).
 //
 // One account may hold discoveryJobs.maxQueuedPerUser jobs queued or
@@ -71,18 +71,21 @@ export function checkJobsAccess(user) {
 // A file a plug-in lands in a library is an upload by another road: the
 // server switch and the caller's allow_upload both apply, at the request
 // (the job's later run re-checks the account, but the account's rights are
-// not always the request's — see buildJukeboxUser).
+// not always the request's — see buildGuestUser).
 export function checkUploadRight(user) {
   if (!destinations.uploadsAllowed(user)) {
     throw new WebError('Uploading Disabled', 403);
   }
 }
 
-// Express middleware for a route prefix: a jukebox session token reaches no
-// discovery plug-in route at all.
-export function refuseJukebox(req, res, next) {
-  if (req.user && req.user.jukebox === true) {
-    throw new WebError('not available in a jukebox session', 403);
+// Express middleware for a route prefix: a remote-control guest reaches no
+// discovery plug-in route at all. That is a jukebox session's token and a
+// multiroom guest's (auth.js marks both `guest`). The second never gets this
+// far, the wall holds it to a list of its own (multiroom-guest.js); it is
+// refused here all the same, should that list ever let one through.
+export function refuseGuest(req, res, next) {
+  if (req.user && req.user.guest === true) {
+    throw new WebError(req.user.invite ? 'not available to a guest' : 'not available in a jukebox session', 403);
   }
   next();
 }
@@ -100,10 +103,10 @@ function ownJob(req) {
 }
 
 export function setup(mstream) {
-  mstream.use('/api/v1/discovery/plugin-jobs', refuseJukebox);
+  mstream.use('/api/v1/discovery/plugin-jobs', refuseGuest);
 
   mstream.post('/api/v1/discovery/plugins/:name/jobs', (req, res) => {
-    refuseJukebox(req, res, () => {});
+    refuseGuest(req, res, () => {});
     const name = String(req.params.name || '');
     const plugin = NAME_RE.test(name) ? plugins.getPlugin(name) : null;
     // Unknown, disabled and unavailable (its probe failed — no yt-dlp) all

@@ -215,6 +215,11 @@ describe('multiroom relay: who gets in', BLOCK, () => {
     ['a token signed with another key', `?token=${token({ username: 'paul' }, 'some other secret')}`],
     ['an expired token', `?token=${jwt.sign({ username: 'paul' }, SECRET, { expiresIn: -10 })}`],
     ['a remote-control guest', `?token=${token({ username: 'paul', jukebox: true })}`],
+    // A guest of a group controls it and is no speaker in it. Its token names no account; one that
+    // carried a guest's claim AND an account's name would be a guest's all the same.
+    ['a multiroom guest', `?token=${token({ multiroomGuest: true, invite: 'an-invite' })}`],
+    ['a multiroom guest whose token names an account as well', `?token=${token({ username: 'paul', multiroomGuest: true, invite: 'an-invite' })}`],
+    ['a token that names an invite and an account', `?token=${token({ username: 'paul', invite: 'an-invite' })}`],
     ['a shared-playlist link', `?token=${token({ username: 'paul', shareToken: true, playlistId: 'abc' })}`],
     ['a federation guest', `?token=${token({ federationGuest: true, federationKeyId: 3 })}`],
     ['an account that does not exist', `?token=${token({ username: 'nobody' })}`],

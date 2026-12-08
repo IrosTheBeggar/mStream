@@ -89,11 +89,14 @@ describe('rewriteIndexForGroup, against the real index.html', () => {
     assert.equal(rewriteIndexForGroup(indexHtml, 'default').includes('<script>var groupMode = { group: "default" };</script>'), true);
   });
 
-  test('the scripts with no part in it are dropped', () => {
-    for (const src of ['assets/js/mstream.jukebox.js', 'assets/js/lib/qr.js', 'assets/js/t.js']) {
+  test('the scripts with no part in it are dropped, and the QR code stays', () => {
+    for (const src of ['assets/js/mstream.jukebox.js', 'assets/js/t.js']) {
       assert.ok(indexHtml.includes(src), `${src} must be in index.html for the strip to mean anything`);
       assert.ok(!out.includes(src), `${src} must be stripped`);
     }
+    // The Speakers panel draws the QR code of a group's invite, on this page as on the player's own.
+    assert.ok(indexHtml.includes('<script defer src="assets/js/lib/qr.js"></script>'));
+    assert.ok(out.includes('<script defer src="assets/js/lib/qr.js"></script>'), 'the QR code is on a group\'s page');
   });
 
   test('the visualizer\'s button becomes the badge, and what the badge opens is on the page', () => {
@@ -347,11 +350,16 @@ describe('GET /group', LIMIT, () => {
     await assert.rejects(ask({}), refused(403, 'Forbidden'));
     await assert.rejects(ask({ user: null }), refused(403, 'Forbidden'));
     await assert.rejects(ask({ user: { username: '' } }), refused(403, 'Forbidden'));
-    await assert.rejects(ask({ user: { username: 'paul', jukebox: true } }), refused(403, 'not available in a jukebox session'));
+    await assert.rejects(ask({ user: { username: 'paul', guest: true } }), refused(403, 'not available in a jukebox session'));
+    // A guest of a group controls it from its own page (/remote/<code>): the page the group is played from is an account's.
+    const guest = { id: null, username: 'paul', guest: true, invite: { id: 'an-invite', group: GID }, admin: false };
+    await assert.rejects(ask({ user: guest }), refused(403, 'not available to a guest'));
+    await assert.rejects(ask({ user: guest, query: { id: GID } }), refused(403, 'not available to a guest'));
     await assert.rejects(ask({ user: { username: 'peer', federation: true } }), refused(403, 'Forbidden'));
     await assert.rejects(ask({ user: PAUL, sharedPlaylistId: 'abc' }), refused(403, 'Forbidden'));
     // Who asks is looked at before what is asked for: a guest is not told which addresses name a group.
-    await assert.rejects(ask({ user: { username: 'paul', jukebox: true }, query: { id: 'nope' } }), refused(403));
+    await assert.rejects(ask({ user: { username: 'paul', guest: true }, query: { id: 'nope' } }), refused(403));
+    await assert.rejects(ask({ user: guest, query: { id: 'nope' } }), refused(403));
   });
 
   test('a page that cannot be read is a 500 that says so in the log, not a crash', async () => {
@@ -370,7 +378,7 @@ describe('GET /group', LIMIT, () => {
   test('while multiroom is off there is no such page, for anyone, whatever is asked for', async () => {
     await config.setup(writeConfig('off'));
     assert.equal(config.program.multiroom.enabled, false);
-    for (const req of [{ user: PAUL }, { user: PAUL, query: { id: GID } }, { user: PAUL, query: { id: 'nope' } }, {}, { user: { username: 'paul', jukebox: true } }]) {
+    for (const req of [{ user: PAUL }, { user: PAUL, query: { id: GID } }, { user: PAUL, query: { id: 'nope' } }, {}, { user: { username: 'paul', guest: true } }]) {
       const answer = await ask(req);
       assert.deepEqual([answer.status, answer.body], [404, OFF_PAGE]);
     }

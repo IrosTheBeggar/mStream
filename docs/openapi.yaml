@@ -141,9 +141,23 @@ tags:
       is `true` or `false`, not the text of one. Tracks are named
       by library path ("library/folder/track.mp3") in both directions: no
       filesystem path is accepted from, or returned to, a client. Not
-      reachable with a remote-control (jukebox) token, a shared-playlist
-      token or a federation credential. A track that plays in a group is
-      counted in the stats of the account that queued it.
+      reachable with a jukebox session's token, a shared-playlist token or
+      a federation credential. A track that plays in a group is counted in
+      the stats of the account that queued it. GUESTS: a group's owner can
+      invite guests to it (`POST …/groups/{gid}/invite`). A guest has no
+      account: it trades the invite's code for a guest token (`POST
+      …/guest/redeem`, the one route here that takes no login), which is
+      good for that one group until the invite ends. With it a guest may
+      read the state (its group, and no speakers), read the queue, add to
+      it, remove from it, jump in it, play, pause, skip, seek and set the
+      group's volume; every other route here answers it 403. `default`
+      does not stand for a group in a guest's request, and one request of
+      a guest's queues 100 tracks at most. Outside this
+      section a guest token reads the libraries of the account that
+      invited it (the file explorer, artists, albums, an album's songs,
+      search, and covers) and nothing else: no audio, no download, no
+      playlist. A track a guest queues is counted for the account that
+      invited it.
   - name: Jukebox
     description: Remote-control mode via WebSocket-backed REST.
   - name: YouTube DL
@@ -1957,7 +1971,7 @@ components:
         album: { type: string, nullable: true }
         durationMs: { type: integer, nullable: true }
         art: { type: string, nullable: true, description: "Album-art file name, as under `/album-art/`." }
-        by: { type: string, nullable: true, description: "The account that queued it. Its plays are counted for that account." }
+        by: { type: string, nullable: true, description: "The account that queued it. Its plays are counted for that account. Always null in what a guest is shown." }
     MultiroomGroup:
       type: object
       properties:
@@ -1983,6 +1997,7 @@ components:
         speakers: { type: array, items: { type: string }, description: "Ids of the speakers that belong to it, connected or not." }
         listening: { type: integer, description: "How many connections it is playing to right now." }
         volume: { type: integer, nullable: true, minimum: 0, maximum: 100, description: "The mean of the speakers it can set; null when there is none." }
+        invited: { type: boolean, description: "Are guests invited to it right now? Not in what a guest is shown." }
         error:
           type: object
           nullable: true
@@ -2075,8 +2090,9 @@ components:
     MultiroomOff:
       description: >-
         Multiroom is switched off on this server (`features.multiroom` is
-        false), or the caller is a remote-control guest, a shared-playlist
-        link or a federation credential.
+        false), or the caller is a jukebox session's guest, a shared-playlist
+        link or a federation credential, or a guest of a group on a route
+        that is not a guest's.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -7767,7 +7783,11 @@ paths:
         answered after two seconds at most, and asks again. Asking starts
         the playback engine if it is not running. On any error, wait before
         asking again: an error to a request with `since` comes a second late
-        for that reason, and says so in `Retry-After`.
+        for that reason, and says so in `Retry-After`. A guest is shown the
+        group it was invited to and no speakers; its waiting requests are
+        counted for its invite, not for the account that invited it; and
+        when the invite ends, a guest that waits is answered at once, with
+        a 401.
       parameters:
         - name: since
           in: query
@@ -7889,6 +7909,108 @@ paths:
         "403": { $ref: "#/components/responses/MultiroomOff" }
         "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
         "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/groups/{gid}/invite:
+    post:
+      tags: [Multiroom]
+      summary: The group's guest invite
+      description: >-
+        The invite guests come to this group by, made if the group has
+        none. Asked for again it is the same one, with the same code: a
+        group has one invite at a time, and showing its code a second time
+        puts nobody out. The code is the last part of the link a guest
+        opens (`/remote/<code>`), and what `POST
+        /api/v1/multiroom/guest/redeem` takes. An invite lives for 24
+        hours, or until it is ended, its group is deleted, the account that
+        made it is removed, multiroom is switched off, or the server
+        process ends (invites are not kept over a restart). Only the
+        account the group belongs to can ask
+        for it, not an admin: a guest reads the libraries of the account
+        that invited it.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200":
+          description: The invite.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code: { type: string, description: "Twelve lower-case letters and digits." }
+                  expiresAt: { type: integer, description: "When it ends by itself, epoch ms." }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: >-
+            Multiroom is switched off, the caller is not an account, or the
+            caller is an admin and the group is another account's (to any
+            other account such a group does not exist: 404).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "409": { $ref: "#/components/responses/MultiroomConflict" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+    delete:
+      tags: [Multiroom]
+      summary: End the group's guest invite
+      description: >-
+        Every guest that came by it is out at once: its token is refused
+        from then on (401), and one that is waiting on the state is answered
+        with that. The group's owner's to do, and an admin's. Answers the
+        same when there was no invite to end.
+      parameters:
+        - { $ref: "#/components/parameters/MultiroomGroupId" }
+      responses:
+        "200": { $ref: "#/components/responses/EmptySuccess" }
+        "400": { $ref: "#/components/responses/MultiroomBadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404": { $ref: "#/components/responses/MultiroomNoSuchGroup" }
+        "503": { $ref: "#/components/responses/MultiroomUnavailable" }
+
+  /api/v1/multiroom/guest/redeem:
+    post:
+      tags: [Multiroom]
+      summary: Trade an invite's code for a guest token
+      security: []
+      description: >-
+        Takes no login: this is how somebody with no account gets in. The
+        token is sent like a login token (`x-access-token`, or `token` in
+        the address of a cover) and is good until the invite ends; see the
+        section's description for what it may ask for. Every call gives a
+        new token for the same invite. One answer, 404, for a code that
+        never was one, an invite that was ended and one whose time is up.
+        On a server with no accounts the token is not needed, and not
+        looked at: everyone may do everything there.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200":
+          description: A guest token, and the group it is for.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  group: { type: string, description: "The group's id: a guest names it in every request, `default` is not it." }
+                  expiresAt: { type: integer, description: "When the invite, and with it the token, ends by itself, epoch ms." }
+        "400": { description: "The body is not JSON. (One that is JSON and holds no invite's code is a 404, like any code that is none.)" }
+        "403": { $ref: "#/components/responses/MultiroomOff" }
+        "404":
+          description: There is no such invite, or no longer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /api/v1/multiroom/groups/{gid}/speakers:
     post:

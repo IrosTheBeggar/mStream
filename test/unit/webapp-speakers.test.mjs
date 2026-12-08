@@ -21,6 +21,13 @@
  *     a button;
  *   - the two-step delete and the rename field are drawn in the row's place,
  *     not in a dialog of the browser's;
+ *   - a group's guests: its owner is shown the invite (what it lets a guest
+ *     do and until when, the QR code, the link) when the server has given it;
+ *     an invite is ended by two presses, as a group is deleted; what is asked
+ *     about invites reaches the server in the order of the presses; an
+ *     invite that is no more is not left on the screen; the link is drawn as
+ *     one only where it is a web address, copied by the clipboard or by the
+ *     selection, and said to lead nowhere when it is the server's own machine;
  *   - "this device" is offered only on a group's page, and says what it is
  *     doing (off, connecting, playing, reconnecting, not possible here);
  *   - the words: every key the three files ask for is in
@@ -70,8 +77,13 @@ const speaker = (overrides = {}) => ({
   volume: 40, muted: false, canVolume: false, canMute: false, canAdd: false, canRemove: false, canForget: false, ...overrides,
 });
 const group = (overrides = {}) => ({
-  id: GID, name: 'paul', owner: 'paul', mine: true, kind: 'default', state: 'stopped', track: null, speakers: 0, listening: 0, open: false, canDelete: false, canRename: true, ...overrides,
+  id: GID, name: 'paul', owner: 'paul', mine: true, kind: 'default', state: 'stopped', track: null, speakers: 0, listening: 0, open: false, canDelete: false, canRename: true,
+  invited: false, canInvite: false, canEndInvite: false, ...overrides,
 });
+const INVITED = 'i'.repeat(43);
+const CODE = 'abcdefghjkmn';
+// The page's part in showing an invite, as a test's: a link that names the code, a picture that names the link, a time that names the moment.
+const invite = { link: (code) => `https://music.example/remote/${code}`, qr: (link) => `<svg data-for="${link}"></svg>`, when: (ms) => `at ${ms}`, local: () => false };
 
 describe('Speakers panel: what is drawn', () => {
   test('before the first state: that it is loading, and trouble when there is some', () => {
@@ -261,17 +273,99 @@ describe('Speakers panel: what is drawn', () => {
     const { t } = translator();
     const all = [
       SPEAKERS.render({
-        groups: [group({ open: true }), group({ id: OTHER, kind: 'user', canDelete: true }), group({ id: 'r'.repeat(43), kind: 'user', canDelete: true }), group({ id: 'd'.repeat(43), kind: 'user', canDelete: true, mine: false, owner: 'anna' })],
+        groups: [group({ open: true }), group({ id: OTHER, kind: 'user', canDelete: true, canInvite: true }), group({ id: 'r'.repeat(43), kind: 'user', canDelete: true }),
+          group({ id: 'd'.repeat(43), kind: 'user', canDelete: true, mine: false, owner: 'anna' }), group({ id: INVITED, kind: 'user', canInvite: true, invited: true })],
         speakers: [speaker({ canVolume: true, canMute: true, canAdd: true, canRemove: true, canForget: true })],
-      }, { t, gid: GID, here: { supported: true, state: 'off' }, trouble: false, ui: { renaming: 'r'.repeat(43), deleting: 'd'.repeat(43) } }),
+      }, { t, gid: GID, here: { supported: true, state: 'off' }, trouble: false, ui: { renaming: 'r'.repeat(43), deleting: 'd'.repeat(43), inviting: { id: INVITED, code: CODE, expiresAt: 5 } }, invite }),
       SPEAKERS.render({ groups: [], speakers: [] }, { t, gid: GID, here: { supported: true, state: 'on', linked: true }, trouble: false, ui: {} }),
+      // The question before an invite is ended.
+      SPEAKERS.render({ groups: [group({ id: INVITED, kind: 'user', canInvite: true, invited: true })], speakers: [] }, { t, gid: null, here: null, trouble: false, ui: { ending: INVITED }, invite }),
     ].join('');
     const drawn = new Set(acts(all));
     const handled = new Set([...PANEL_SRC.matchAll(/case '([a-z-]+)':/g)].map((m) => m[1]));
     assert.ok(PANEL_SRC.includes("el.getAttribute('data-act') !== 'volume'"), 'the slider is handled by what it says as it moves');
     handled.add('volume');
     assert.deepEqual([...drawn].sort(), [...handled].sort());
-    assert.equal(drawn.size, 17);
+    assert.equal(drawn.size, 23);
+  });
+
+  test('a group\'s guests: its owner invites, and is shown the invite there is; an admin who is not the owner can only end one', () => {
+    const { t } = translator();
+    const row = (overrides, ui = {}) => SPEAKERS.groupRow(group({ kind: 'user', canDelete: true, name: 'Kitchen', ...overrides }), t, ui, invite);
+    // Its owner's: between Rename and Delete, and nothing says "guests" until there are some.
+    const mine = row({ canInvite: true });
+    assert.deepEqual(acts(mine), ['open', 'rename', 'invite', 'delete']);
+    assert.match(mine, /<button type="button" class="spk-btn" data-act="invite" data-id="g{43}" aria-label="\[speakers\.invite\]: Kitchen">\[speakers\.invite\]<\/button>/);
+    assert.equal(mine.includes('is-invited'), false);
+    // Invited: the row says so, and the same button shows the invite there is.
+    const invited = row({ canInvite: true, canEndInvite: true, invited: true });
+    assert.deepEqual(acts(invited), ['open', 'rename', 'invite', 'delete']);
+    assert.match(invited, /<span class="spk-name">Kitchen<\/span><span class="spk-tag is-invited">\[speakers\.invited\]<\/span><\/div>/);
+    assert.match(invited, /data-act="invite" data-id="g{43}" aria-label="\[speakers\.inviteShow\]: Kitchen">\[speakers\.inviteShow\]</);
+    // Another account's, seen by an admin: no inviting; ending, when there is one to end.
+    assert.deepEqual(acts(row({ mine: false, owner: 'anna' })), ['open', 'rename', 'delete']);
+    const theirs = row({ mine: false, owner: 'anna', invited: true, canEndInvite: true });
+    assert.deepEqual(acts(theirs), ['open', 'rename', 'invite-end', 'delete']);
+    assert.match(theirs, /class="spk-tag">\[speakers\.groupOwner name=anna\]<\/span><span class="spk-tag is-invited">\[speakers\.invited\]<\/span>/);
+    assert.match(theirs, /data-act="invite-end" data-id="g{43}" aria-label="\[speakers\.inviteEnd\]: Kitchen">\[speakers\.inviteEnd\]</);
+    // The group every account has without making it can have guests too.
+    assert.deepEqual(acts(SPEAKERS.groupRow(group({ canInvite: true }), t, {})), ['open', 'rename', 'invite']);
+  });
+
+  test('the invite is drawn in its row: what it is for and until when, the QR code, the link, and three buttons', () => {
+    const { t } = translator();
+    const row = (ui, overrides = {}, how = invite) => SPEAKERS.groupRow(group({ kind: 'user', canDelete: true, name: 'Kitchen', canInvite: true, invited: true, ...overrides }), t, ui, how);
+    const shown = row({ inviting: { id: GID, code: CODE, expiresAt: 1_765_000_000_000 } });
+    assert.deepEqual(acts(shown), ['invite-copy', 'invite-done', 'invite-end'], 'in the place of the row\'s own buttons, and End last: not between the two that are pressed all the time');
+    assert.match(shown, /<div class="spk-row-sub">[^<]*<\/div><div class="spk-invite"><p class="spk-help">\[speakers\.inviteHelp when=at 1765000000000\]<\/p>/);
+    assert.match(shown, /<div class="spk-qr" role="img" aria-label="\[speakers\.inviteQr\]"><svg data-for="https:\/\/music\.example\/remote\/abcdefghjkmn"><\/svg><\/div>/);
+    assert.match(shown, /<a class="spk-invite-link" href="https:\/\/music\.example\/remote\/abcdefghjkmn" target="_blank" rel="noopener noreferrer">https:\/\/music\.example\/remote\/abcdefghjkmn<\/a><\/div><div class="spk-row-controls">/);
+    assert.match(shown, /<button type="button" class="spk-btn is-main" data-act="invite-copy" data-id="g{43}" aria-label="\[speakers\.inviteCopy\]: Kitchen">\[speakers\.inviteCopy\]<\/button>/);
+    assert.match(shown, /data-act="invite-done" data-id="g{43}" aria-label="\[speakers\.inviteDone\]: Kitchen">\[speakers\.inviteDone\]<.*data-act="invite-end" data-id="g{43}" aria-label="\[speakers\.inviteEnd\]: Kitchen">\[speakers\.inviteEnd\]</);
+    assert.equal(shown.includes('inviteLocal'), false, 'a link other devices can open says nothing of where it works');
+    // Not a field: the panel is not drawn again under a caret, and the link is to be read, pressed or copied, not typed in.
+    assert.equal(/<input/.test(shown), false);
+    // Another row's invite is not this row's; an invite goes before a rename or a question that is also set.
+    assert.deepEqual(acts(row({ inviting: { id: OTHER, code: CODE, expiresAt: 5 } })), ['open', 'rename', 'invite', 'delete']);
+    assert.deepEqual(acts(row({ inviting: { id: GID, code: CODE, expiresAt: 5 }, renaming: GID, deleting: GID })), ['invite-copy', 'invite-done', 'invite-end']);
+    // A page that cannot draw a QR code shows the link alone.
+    const bare = row({ inviting: { id: GID, code: CODE, expiresAt: 5 } }, {}, { ...invite, qr: () => '' });
+    assert.equal(bare.includes('spk-qr'), false);
+    // A link made on the server's own machine: said, where it is made, that no other device can open it.
+    const local = row({ inviting: { id: GID, code: CODE, expiresAt: 5 } }, {}, { ...invite, local: (link) => link === 'https://music.example/remote/abcdefghjkmn' });
+    assert.match(local, /<\/p><p class="spk-note is-warn">\[speakers\.inviteLocal\]<\/p><div class="spk-qr"/);
+    assert.equal(row({ inviting: { id: GID, code: CODE, expiresAt: 5 } }, {}, { link: invite.link, qr: invite.qr, when: invite.when }).includes('inviteLocal'), false, 'a page that does not say is not asked');
+    // What is no web address is not made a link, whatever it is: it is text, and no QR code is drawn of nothing.
+    const plain = SPEAKERS.groupRow(group({ canInvite: true }), t, { inviting: { id: GID, code: CODE, expiresAt: 5 } });
+    assert.match(plain, /<span class="spk-invite-link">remote\/abcdefghjkmn<\/span>/);
+    assert.equal(plain.includes('inviteLocal'), false, 'and a page that gives nothing for it is not said to be on this machine alone');
+    for (const address of ['javascript:alert(1)//remote/x', 'data:text/html,x', 'ftp://x/remote/y', ' https://x/', '//x/remote/y', '']) {
+      const drawn = row({ inviting: { id: GID, code: CODE, expiresAt: 5 } }, {}, { ...invite, link: () => address });
+      assert.equal(/<a\b/.test(drawn), false, address);
+      assert.equal(/href=/.test(drawn), false, address);
+    }
+    assert.equal(row({ inviting: { id: GID, code: CODE, expiresAt: 5 } }, {}, { ...invite, link: () => '' }).includes('spk-qr'), false);
+    // What the page says the link is is text, wherever it is put.
+    const odd = row({ inviting: { id: GID, code: CODE, expiresAt: 5 } }, {}, { link: () => 'https://x/"><img src=x onerror=alert(1)>', qr: () => '', when: () => '<b>soon</b>' });
+    assert.equal(/<img|<b>/.test(odd), false);
+    assert.match(odd, /href="https:\/\/x\/&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;"/);
+    assert.match(odd, /when=&lt;b&gt;soon&lt;\/b&gt;\]/);
+  });
+
+  test('ending an invite is asked first, in the row: said aloud, Cancel first, and the invite still in view', () => {
+    const { t } = translator();
+    const row = (overrides, ui) => SPEAKERS.groupRow(group({ kind: 'user', canDelete: true, name: 'Kitchen', canInvite: true, canEndInvite: true, invited: true, ...overrides }), t, ui, invite);
+    // From the invite itself: the question takes the buttons' place, and the invite it is about stays above it.
+    const asked = row({}, { ending: GID, inviting: { id: GID, code: CODE, expiresAt: 5 } });
+    assert.deepEqual(acts(asked), ['invite-end-no', 'invite-end-yes']);
+    assert.match(asked, /class="spk-invite-link"[^]*<div class="spk-row-controls"><span class="spk-ask" role="alert">\[speakers\.inviteEndAsk name=Kitchen\]<\/span><button type="button" class="spk-btn" data-act="invite-end-no" data-id="g{43}" aria-label="\[speakers\.cancel\]: Kitchen">\[speakers\.cancel\]<\/button><button type="button" class="spk-btn is-danger" data-act="invite-end-yes" data-id="g{43}" aria-label="\[speakers\.inviteEnd\]: Kitchen">\[speakers\.inviteEnd\]<\/button>/);
+    // From an admin's row of another account's group: the same question, with no invite to show.
+    const admins = row({ mine: false, owner: 'anna', canInvite: false }, { ending: GID });
+    assert.deepEqual(acts(admins), ['invite-end-no', 'invite-end-yes']);
+    assert.equal(admins.includes('spk-invite-link'), false);
+    // It goes before a rename or a delete that is also set, and another row's is not this row's.
+    assert.deepEqual(acts(row({}, { ending: GID, renaming: GID, deleting: GID })), ['invite-end-no', 'invite-end-yes']);
+    assert.deepEqual(acts(row({}, { ending: OTHER })), ['open', 'rename', 'invite', 'delete']);
   });
 });
 
@@ -285,11 +379,27 @@ describe('Speakers panel: what a press does', { timeout: 30_000 }, () => {
     const said = [];
     const here = { started: 0, stopped: 0 };
     const timers = fakeTimers();
-    const ui = { renaming: null, deleting: null };
+    const ui = { renaming: null, deleting: null, inviting: null, ending: null };
     const count = { refreshed: 0, drawn: 0 };
+    const copied = [];
+    const clipboard = { works: true, throws: false };
+    // A server that takes its time: with `held` set, a request is answered when the test lets it be (waiting.shift()()).
+    const gate = { held: false, waiting: [] };
     let clock = 50_000;
     const panel = SPEAKERS.createPanel({
-      api: { call: (method, path, body) => { calls.push(body === undefined ? [method, path] : [method, path, body]); return Promise.resolve(answers.length > 0 ? answers.shift() : fine); } },
+      link: invite.link,
+      copy: (text) => {
+        copied.push(text);
+        if (clipboard.throws) { throw new Error('no clipboard here'); }
+        return clipboard.works ? Promise.resolve(true) : Promise.reject(new Error('not allowed'));
+      },
+      api: {
+        call: (method, path, body) => {
+          calls.push(body === undefined ? [method, path] : [method, path, body]);
+          const answer = answers.length > 0 ? answers.shift() : fine;
+          return gate.held ? new Promise((resolve) => { gate.waiting.push(() => resolve(answer)); }) : Promise.resolve(answer);
+        },
+      },
       gid: () => gid,
       ui,
       now: () => clock,
@@ -297,12 +407,286 @@ describe('Speakers panel: what a press does', { timeout: 30_000 }, () => {
       speaker: () => (speaker ? { start: () => { here.started += 1; }, stop: () => { here.stopped += 1; } } : null),
       go: (address, newTab) => { went.push([address, newTab]); },
       keeps: () => keeps,
-      notify: (key, answer) => { said.push([key, answer.error]); },
+      // (What is said of a request carries the answer; what is said of the clipboard carries none, and whether it is good news.)
+      notify: (key, answer, good) => { said.push(good === undefined ? [key, answer.error] : [key, answer, good]); },
       refresh: () => { count.refreshed += 1; },
       redraw: () => { count.drawn += 1; },
     });
-    return { panel, ui, calls, answers, went, said, here, timers, count, later: (ms) => { clock += ms; } };
+    return { panel, ui, calls, answers, went, said, here, timers, count, copied, clipboard, gate, later: (ms) => { clock += ms; }, clock: () => clock };
   }
+
+  test('guests are invited by a press: the invite is asked for, and shown when the server has answered', async () => {
+    const c = setup();
+    c.answers.push({ ok: true, status: 200, body: { code: CODE, expiresAt: 1_765_000_000_000 }, error: null });
+    assert.deepEqual(c.panel.press('invite', OTHER), { redraw: false, focus: null }, 'nothing is drawn before there is something to draw');
+    assert.equal(c.ui.inviting, null);
+    await settle();
+    assert.deepEqual(c.calls, [['POST', `/groups/${OTHER}/invite`, {}]]);
+    assert.deepEqual(c.ui.inviting, { id: OTHER, code: CODE, expiresAt: 1_765_000_000_000, live: false, shownAt: c.clock() }, 'and when it was shown: see settle()');
+    assert.deepEqual([c.count.drawn, c.count.refreshed], [1, 1], 'drawn once, with the invite in it; and the state is asked for, which says the group has guests');
+    // Put away: the row's own buttons are back, the keyboard on the one that opened it, and nothing is asked of the server.
+    assert.deepEqual(c.panel.press('invite-done', OTHER), { redraw: true, focus: { act: 'invite', id: OTHER } });
+    assert.deepEqual([c.ui.inviting, c.calls.length], [null, 1]);
+    // The time is the server's, as a number, whichever way it was written.
+    c.answers.push({ ok: true, status: 200, body: { code: CODE, expiresAt: '7' }, error: null });
+    c.panel.press('invite', OTHER);
+    await settle();
+    assert.equal(c.ui.inviting.expiresAt, 7);
+    c.ui.inviting = null;
+  });
+
+  test('an invite that is answered late does not throw away what was begun meanwhile', async () => {
+    // Between the press and the answer: a name that is being typed, a question that is up, in this row or
+    // in another. The invite is there all the same, and its row says so ("Show invite").
+    const c = setup();
+    for (const [act, at] of [['rename', 'renaming'], ['delete', 'deleting'], ['invite-end', 'ending']]) {
+      for (const row of [OTHER, GID]) {
+        c.answers.push({ ok: true, status: 200, body: { code: CODE, expiresAt: 5 }, error: null });
+        c.panel.press('invite', OTHER);
+        c.panel.press(act, row);
+        await settle();
+        assert.deepEqual([c.ui[at], c.ui.inviting, c.count.drawn], [row, null, 0], `${act} of ${row === OTHER ? 'the same row' : 'another row'}`);
+        c.ui[at] = null;
+      }
+    }
+    assert.equal(c.count.refreshed, 6, 'the state is asked for each time: it says the group has guests');
+    // With nothing begun, the next one is shown as any is.
+    c.answers.push({ ok: true, status: 200, body: { code: CODE, expiresAt: 5 }, error: null });
+    c.panel.press('invite', OTHER);
+    await settle();
+    assert.deepEqual([c.ui.inviting.id, c.count.drawn], [OTHER, 1]);
+  });
+
+  test('what is asked about invites goes to the server one request after the other, in the order of the presses', async () => {
+    // "End" and then "Show", sent side by side, could reach the server the other way round: the invite
+    // that was shown would be the one the other request then ended, with nothing to say so.
+    const c = setup();
+    c.gate.held = true;
+    c.ui.inviting = { id: OTHER, code: CODE, expiresAt: 5, live: true, shownAt: 0 };
+    // (In the order the server is asked: the mute, the end, the invite.)
+    c.answers.push(fine, fine, { ok: true, status: 200, body: { code: 'zyxwvutsrqpn', expiresAt: 9 }, error: null });
+    c.panel.press('invite-end', OTHER);
+    c.later(SPEAKERS.CONFIRM_AFTER_MS);
+    c.panel.press('invite-end-yes', OTHER);
+    c.panel.press('invite', OTHER);
+    c.panel.press('mute', 's1', true);
+    await settle();
+    assert.deepEqual(c.calls, [['POST', '/speakers/s1/mute', { muted: true }], ['DELETE', `/groups/${OTHER}/invite`, {}]], 'the second waits for the first to be answered; what is not about invites waits for nothing');
+    c.gate.waiting.shift()();
+    await settle();
+    assert.equal(c.calls.length, 2, 'and not for the answer to something else');
+    c.gate.waiting.shift()();
+    await settle();
+    assert.deepEqual([c.calls.at(-1), c.calls.length, c.ui.inviting], [['POST', `/groups/${OTHER}/invite`, {}], 3, null]);
+    c.gate.waiting.shift()();
+    await settle();
+    assert.deepEqual(c.ui.inviting, { id: OTHER, code: 'zyxwvutsrqpn', expiresAt: 9, live: false, shownAt: c.clock() }, 'the invite that is shown is the one made after the other was ended');
+    // A request that was refused does not hold up the one after it.
+    c.ui.inviting = null;
+    c.answers.push({ ok: false, status: 500, body: null, error: null }, { ok: true, status: 200, body: { code: CODE, expiresAt: 9 }, error: null });
+    c.panel.press('invite', GID);
+    c.panel.press('invite', OTHER);
+    await settle();
+    c.gate.waiting.shift()();
+    await settle();
+    c.gate.waiting.shift()();
+    await settle();
+    assert.deepEqual([c.calls.slice(3), c.ui.inviting.id], [[['POST', `/groups/${GID}/invite`, {}], ['POST', `/groups/${OTHER}/invite`, {}]], OTHER]);
+  });
+
+  test('an invite that was not given is said in the server\'s words, and nothing is shown', async () => {
+    const c = setup();
+    c.answers.push({ ok: false, status: 403, body: { error: 'only the account a group belongs to can invite guests to it' }, error: 'only the account a group belongs to can invite guests to it' });
+    c.panel.press('invite', OTHER);
+    await settle();
+    assert.deepEqual([c.ui.inviting, c.count.drawn], [null, 0]);
+    assert.deepEqual(c.said, [['speakers.noticeRefused', 'only the account a group belongs to can invite guests to it']]);
+    // An answer that is no invite shows nothing either, whatever its status says.
+    // (An invite is a code and the time it ends at: one without the other is not shown as one.)
+    for (const body of [{}, null, { code: '', expiresAt: 5 }, { code: 42, expiresAt: 5 }, 'abcdefghjkmn', { expiresAt: 5 }, { code: CODE }, { code: CODE, expiresAt: 0 }, { code: CODE, expiresAt: -5 },
+      { code: CODE, expiresAt: null }, { code: CODE, expiresAt: 'tomorrow' }]) {
+      c.answers.push({ ok: true, status: 200, body, error: null });
+      c.panel.press('invite', OTHER);
+      await settle();
+      assert.equal(c.ui.inviting, null, JSON.stringify(body));
+    }
+    // And one that comes after the panel is gone is let go of.
+    c.answers.push({ ok: true, status: 200, body: { code: CODE, expiresAt: 5 }, error: null });
+    c.panel.press('invite', OTHER);
+    c.panel.end();
+    await settle();
+    assert.deepEqual([c.ui.inviting, c.count.drawn], [null, 0]);
+  });
+
+  test('an invite is ended by two presses, the second a moment after the first; renaming or deleting puts the invite away', async () => {
+    const c = setup();
+    const up = () => { c.ui.inviting = { id: OTHER, code: CODE, expiresAt: 5, live: true, shownAt: 0 }; };
+    up();
+    assert.deepEqual(c.panel.press('invite-end', OTHER), { redraw: true, focus: { act: 'invite-end-no', id: OTHER } }, 'the question, and the keyboard on Cancel');
+    assert.deepEqual([c.ui.ending, c.ui.inviting.id, c.calls], [OTHER, OTHER, []], 'the invite it is about stays in view, and nobody is put out yet');
+    // The second half of a double click on "End invite" lands on the button that says yes. It is not a yes.
+    assert.deepEqual(c.panel.press('invite-end-yes', OTHER), { redraw: false, focus: null });
+    c.later(SPEAKERS.CONFIRM_AFTER_MS - 1);
+    c.panel.press('invite-end-yes', OTHER);
+    await settle();
+    assert.deepEqual([c.ui.ending, c.ui.inviting.id, c.calls], [OTHER, OTHER, []], 'the question stands');
+    c.later(1);
+    assert.deepEqual(c.panel.press('invite-end-yes', OTHER), { redraw: true, focus: { act: 'invite', id: OTHER } }, 'the keyboard goes to where the next invite is asked for');
+    assert.deepEqual([c.ui.ending, c.ui.inviting], [null, null]);
+    await settle();
+    assert.deepEqual([c.calls, c.count.refreshed], [[['DELETE', `/groups/${OTHER}/invite`, {}]], 1]);
+    // Cancel: the invite is as it was, the keyboard back on the button that asked, and the server is asked nothing.
+    up();
+    c.panel.press('invite-end', OTHER);
+    assert.deepEqual(c.panel.press('invite-end-no', OTHER), { redraw: true, focus: { act: 'invite-end', id: OTHER } });
+    assert.deepEqual([c.ui.ending, c.ui.inviting.id], [null, OTHER]);
+    // A yes for a row whose question is not up (a button from before the panel was drawn again) is nothing;
+    // and a question that is put up long after another has its own moment.
+    c.later(10_000);
+    c.panel.press('invite-end-yes', OTHER);
+    c.panel.press('invite-end', OTHER);
+    assert.deepEqual(c.panel.press('invite-end-yes', OTHER), { redraw: false, focus: null });
+    c.later(10_000);
+    c.panel.press('invite-end-yes', GID);
+    await settle();
+    assert.deepEqual([c.calls.length, c.ui.ending], [1, OTHER]);
+    c.panel.press('invite-end-no', OTHER);
+    // An admin's, from the row of a group that is not the admin's: another row's invite stays where it is.
+    c.panel.press('invite-end', GID);
+    c.later(SPEAKERS.CONFIRM_AFTER_MS);
+    assert.deepEqual(c.panel.press('invite-end-yes', GID), { redraw: true, focus: { act: 'invite', id: GID } });
+    await settle();
+    assert.deepEqual([c.ui.inviting.id, c.calls.at(-1), c.calls.length], [OTHER, ['DELETE', `/groups/${GID}/invite`, {}], 2]);
+    // One row at a time shows its field or its question, and each takes the other's place. A rename or a
+    // delete puts the invite away too; the question about ending it does not: it is the invite it asks about.
+    c.panel.press('rename', GID);
+    assert.deepEqual([c.ui.renaming, c.ui.inviting], [GID, null]);
+    up();
+    c.panel.press('invite-end', OTHER);
+    assert.deepEqual([c.ui.renaming, c.ui.deleting, c.ui.ending, c.ui.inviting.id], [null, null, OTHER, OTHER]);
+    c.panel.press('rename', GID);
+    assert.deepEqual([c.ui.renaming, c.ui.ending, c.ui.inviting], [GID, null, null]);
+    up();
+    c.panel.press('delete', GID);
+    assert.deepEqual([c.ui.renaming, c.ui.deleting, c.ui.inviting], [null, GID, null]);
+    c.panel.press('invite-end', OTHER);
+    assert.deepEqual([c.ui.deleting, c.ui.ending], [null, OTHER]);
+    c.panel.press('delete', GID);
+    assert.deepEqual([c.ui.deleting, c.ui.ending], [GID, null]);
+    assert.equal(c.calls.length, 2, 'none of which asks the server for anything');
+  });
+
+  test('"Copy link" copies the link, inside the press, and says whether it did', async () => {
+    const c = setup();
+    assert.deepEqual(c.panel.press('invite-copy', OTHER), { redraw: false, focus: null });
+    assert.deepEqual(c.copied, [], 'no invite is shown: there is nothing to copy');
+    c.ui.inviting = { id: OTHER, code: CODE, expiresAt: 5, live: true };
+    c.panel.press('invite-copy', GID);
+    assert.deepEqual(c.copied, [], 'not another row\'s');
+    assert.deepEqual(c.panel.press('invite-copy', OTHER), { redraw: false, focus: null });
+    assert.deepEqual(c.copied, ['https://music.example/remote/abcdefghjkmn'], 'before the press is over: a browser lets a page write to the clipboard only then');
+    await settle();
+    assert.deepEqual(c.said, [['speakers.inviteCopied', null, true]]);
+    assert.deepEqual([c.calls, c.count.drawn], [[], 0], 'the server is asked nothing, and nothing is drawn again');
+    // A browser that will not (a page served over plain http), and one that has no clipboard to ask.
+    c.clipboard.works = false;
+    c.panel.press('invite-copy', OTHER);
+    await settle();
+    c.clipboard.throws = true;
+    c.panel.press('invite-copy', OTHER);
+    await settle();
+    assert.deepEqual(c.said.slice(1), [['speakers.inviteCopyFailed', null, false], ['speakers.inviteCopyFailed', null, false]]);
+    // What comes back after the panel is gone is said to nobody.
+    c.clipboard.throws = false;
+    c.panel.press('invite-copy', OTHER);
+    c.panel.end();
+    await settle();
+    assert.equal(c.said.length, 3);
+    // A panel that was given no way to copy says that it did not.
+    const said = [];
+    const plain = SPEAKERS.createPanel({ api: { call: () => Promise.resolve(fine) }, gid: () => GID, ui: { renaming: null, deleting: null, inviting: { id: OTHER, code: CODE, expiresAt: 5 } }, now: () => 0, timers: fakeTimers(),
+      speaker: () => null, go: () => {}, keeps: () => false, notify: (key, answer, good) => { said.push([key, good]); }, refresh: () => {}, redraw: () => {} });
+    plain.press('invite-copy', OTHER);
+    await settle();
+    assert.deepEqual(said, [['speakers.inviteCopyFailed', false]]);
+  });
+
+  test('an invite that is shown and is no more is not shown again: its group gone, ended from another page, not this account\'s to give', () => {
+    const c = setup();
+    const view = (...groups) => ({ groups, speakers: [] });
+    const shown = () => { c.ui.inviting = { id: OTHER, code: CODE, expiresAt: 5, live: false, shownAt: c.clock() }; };
+    const without = view(group({ id: OTHER, canInvite: true, invited: false }));
+    c.panel.settle(view(group({ id: OTHER, canInvite: true, invited: true })));
+    assert.equal(c.ui.inviting, null, 'with none shown, nothing is done');
+    // It is shown a moment before the state says the group has guests: that state does not take it away.
+    shown();
+    c.panel.settle(without);
+    assert.deepEqual(c.ui.inviting, { id: OTHER, code: CODE, expiresAt: 5, live: false, shownAt: c.clock() });
+    c.panel.settle(null);
+    assert.equal(c.ui.inviting.live, false, 'no state yet says nothing either way');
+    c.panel.settle(view(group({ id: OTHER, canInvite: true, invited: true })));
+    assert.equal(c.ui.inviting.live, true);
+    c.panel.settle(view(group({ id: OTHER, canInvite: true, invited: true }), group({ id: GID })));
+    assert.equal(c.ui.inviting.id, OTHER);
+    // Ended from another page: the state has said it had guests, and now says it has none.
+    c.panel.settle(without);
+    assert.equal(c.ui.inviting, null);
+    // Ended from another page in the moment before any state said it was there: no state ever will.
+    // For as long as that moment can be the invite stays, and not longer: a code that lets nobody in is not left on the screen.
+    shown();
+    c.later(SPEAKERS.INVITE_SETTLE_MS);
+    c.panel.settle(without);
+    assert.equal(c.ui.inviting.id, OTHER);
+    c.later(1);
+    c.panel.settle(null);
+    assert.equal(c.ui.inviting.id, OTHER, 'with no state to go by, it is not judged');
+    c.panel.settle(without);
+    assert.equal(c.ui.inviting, null);
+    assert.equal(SPEAKERS.INVITE_SETTLE_MS, 5000);
+    // One the state has said is there stays for as long as it says so.
+    shown();
+    c.later(10 * SPEAKERS.INVITE_SETTLE_MS);
+    c.panel.settle(view(group({ id: OTHER, canInvite: true, invited: true })));
+    assert.equal(c.ui.inviting.live, true);
+    // Its group is gone.
+    c.panel.settle(view(group({ id: GID, canInvite: true, invited: true })));
+    assert.equal(c.ui.inviting, null);
+    // Not this account's to give (the account at the page changed): the code is not left on the screen.
+    shown();
+    c.panel.settle(view(group({ id: OTHER, canInvite: false, canEndInvite: true, invited: true, mine: false, owner: 'anna' })));
+    assert.equal(c.ui.inviting, null);
+  });
+
+  test('the question about ending an invite goes when there is nothing left to end', () => {
+    const c = setup();
+    const view = (...groups) => ({ groups, speakers: [] });
+    const others = (invited) => group({ id: OTHER, canEndInvite: invited, invited, mine: false, owner: 'anna' });
+    // An admin's, in the row of another account's group: it stands while the state says there is an invite.
+    c.ui.ending = OTHER;
+    c.panel.settle(view(others(true)));
+    c.panel.settle(null);
+    assert.equal(c.ui.ending, OTHER);
+    c.panel.settle(view(others(false)));
+    assert.equal(c.ui.ending, null, 'ended from another page');
+    c.ui.ending = OTHER;
+    c.panel.settle(view(group({ id: GID, invited: true })));
+    assert.equal(c.ui.ending, null, 'its group is gone');
+    // Asked from an invite that is shown, a moment before the state says the group has guests: both stay...
+    c.ui.inviting = { id: OTHER, code: CODE, expiresAt: 5, live: false, shownAt: c.clock() };
+    c.ui.ending = OTHER;
+    const mine = view(group({ id: OTHER, canInvite: true, invited: false }), group({ id: GID, invited: false }));
+    c.panel.settle(mine);
+    assert.deepEqual([c.ui.ending, c.ui.inviting.id], [OTHER, OTHER]);
+    // ...and another row's question is not kept by it.
+    c.ui.ending = GID;
+    c.panel.settle(mine);
+    assert.deepEqual([c.ui.ending, c.ui.inviting.id], [null, OTHER]);
+    // When the invite goes, the question about it goes with it.
+    c.ui.ending = OTHER;
+    c.later(SPEAKERS.INVITE_SETTLE_MS + 1);
+    c.panel.settle(mine);
+    assert.deepEqual([c.ui.ending, c.ui.inviting], [null, null]);
+  });
 
   test('a group is renamed in its row', async () => {
     const c = setup();
@@ -526,8 +910,216 @@ describe('Speakers panel: what a press does', { timeout: 30_000 }, () => {
     assert.match(read('alpha', 'vp.js'), /\.spk-panel, \.group-mode-badge'\) !== null;/, 'and the panel is where the player\'s keys are off');
     assert.equal(at({ field: 'rename', id: 'g1' }), -1);
     assert.equal(SPEAKERS.nextFocus({ act: 'mute', id: 's1' }, []), -1);
+    // A group's invite: its own buttons where "Invite guests" was (the server's answer draws them, a moment
+    // after the press), and "Invite guests" again when the invite is put away, ended, or gone.
+    const inviteUp = [control('invite-copy', 'g1'), control('invite-done', 'g1'), control('invite-end', 'g1'), control('rename', 'g2'), control('invite', 'g2'), field('new'), control('new')];
+    assert.equal(SPEAKERS.nextFocus({ act: 'invite', id: 'g1' }, inviteUp), 0, 'the invite is shown: Copy link, where Invite guests was');
+    assert.equal(SPEAKERS.nextFocus({ act: 'invite', id: 'g2' }, inviteUp), 4, 'another row\'s is its own');
+    const owners = [control('rename', 'g1'), control('invite', 'g1'), control('new')];
+    for (const act of ['invite-copy', 'invite-done', 'invite-end', 'invite-end-no', 'invite-end-yes']) { assert.equal(SPEAKERS.nextFocus({ act, id: 'g1' }, owners), 1, act); }
+    // The question about ending it: Cancel where "End invite" was, and "End invite" again when it was cancelled.
+    assert.equal(SPEAKERS.nextFocus({ act: 'invite-end', id: 'g1' }, [control('invite-end-no', 'g1'), control('invite-end-yes', 'g1'), control('new')]), 0, 'the question is up: Cancel, not the button that ends it');
+    assert.equal(SPEAKERS.nextFocus({ act: 'invite-end-no', id: 'g1' }, inviteUp), 2);
+    // An admin's row of another account's group has no "Invite guests": "End invite" while the state says
+    // there is an invite, and when that is gone too, Rename, which every row has. (With nothing in its
+    // place the keyboard would rest on no control, and the next Tab would start at the top of the panel.)
+    const admins = [control('open', 'g1'), control('rename', 'g1'), control('invite-end', 'g1'), control('new')];
+    for (const act of ['invite-end', 'invite-end-no', 'invite-end-yes', 'invite']) { assert.equal(SPEAKERS.nextFocus({ act, id: 'g1' }, admins), 2, act); }
+    const ended = [control('open', 'g1'), control('rename', 'g1'), control('new'), control('invite-end', 'g2')];
+    for (const act of ['invite-end', 'invite-end-no', 'invite-end-yes', 'invite']) { assert.equal(SPEAKERS.nextFocus({ act, id: 'g1' }, ended), 1, act); }
+    // What only an owner's row shows has no place in a row that is not the owner's any more.
+    for (const act of ['invite-copy', 'invite-done']) { assert.equal(SPEAKERS.nextFocus({ act, id: 'g1' }, ended), -1, act); }
+    assert.equal(SPEAKERS.nextFocus({ act: 'invite', id: 'g9' }, inviteUp), -1, 'a group that went: not another row\'s invite');
   });
 });
+
+describe('Speakers panel: the page\'s part in an invite', { timeout: 30_000 }, () => {
+  const LINK = 'http://192.168.1.20:3000/remote/abcdefghjkmn';
+
+  /** Things of a page's, for the length of a test: put where the panel reaches for them, and taken away again. */
+  async function onPage(things, run) {
+    const before = Object.keys(things).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+    for (const [name, value] of Object.entries(things)) { Object.defineProperty(globalThis, name, { value, configurable: true, writable: true, enumerable: true }); }
+    try {
+      return await run();
+    } finally {
+      for (const [name, was] of before) {
+        if (was === undefined) { delete globalThis[name]; } else { Object.defineProperty(globalThis, name, was); }
+      }
+    }
+  }
+
+  /** As much of a document as copying by selection touches, writing down what was done to it. `copies`: what the browser says of the copy, or what it throws. */
+  function page({ copies = true, focused = true } = {}) {
+    const log = [];
+    const body = [];
+    const document = {
+      activeElement: focused ? { focus: (options) => { log.push(['focus back', options]); } } : null,
+      createElement: (tag) => ({
+        tag, value: '', attrs: {}, style: {},
+        setAttribute(name, value) { this.attrs[name] = value; },
+        select() { log.push(['select', this.value]); },
+        setSelectionRange(from, to) { log.push(['range', from, to]); },
+      }),
+      body: {
+        appendChild: (el) => { body.push(el); },
+        removeChild: (el) => { body.splice(body.indexOf(el), 1); },
+      },
+      execCommand: (what) => {
+        log.push(['copy', what, body.map((el) => [el.tag, el.value, el.attrs.readonly, el.attrs['aria-hidden']])]);
+        if (copies instanceof Error) { throw copies; }
+        return copies;
+      },
+    };
+    return { document, log, body };
+  }
+  const bySelection = [['select', LINK], ['range', 0, LINK.length], ['copy', 'copy', [['textarea', LINK, '', 'true']]], ['focus back', { preventScroll: true }]];
+  /** With the console's warnings written down, and not printed. */
+  async function quietly(run) {
+    const warned = [];
+    const real = console.warn;
+    console.warn = (...args) => { warned.push(args); };
+    try {
+      await run();
+    } finally {
+      console.warn = real;
+    }
+    return warned;
+  }
+
+  test('a link is copied by the browser\'s clipboard where the page is given one', async () => {
+    const p = page();
+    const written = [];
+    await onPage({ document: p.document, navigator: { clipboard: { writeText: (text) => { written.push(text); return Promise.resolve(); } } } }, async () => {
+      assert.equal(await SPEAKERS.copyText(LINK), true);
+    });
+    assert.deepEqual([written, p.log, p.body], [[LINK], [], []], 'and nothing is selected for it');
+  });
+
+  test('where it is given none, the link is selected in a field of its own and copied from there', async () => {
+    // A page served over plain http from another machine has no clipboard: that is most home servers.
+    const refused = { clipboard: { writeText: () => Promise.reject(new Error('NotAllowedError')) } };
+    for (const navigator of [refused, {}, { clipboard: null }, { clipboard: {} }, undefined]) {
+      const p = page();
+      await onPage({ document: p.document, navigator }, async () => {
+        assert.equal(await SPEAKERS.copyText(LINK), true, JSON.stringify(navigator));
+      });
+      // The whole of it by its range too (an iPhone does not select a field that is not to be typed in), while
+      // the field is in the page; the field is gone again, and the keyboard back on the button that was pressed.
+      assert.deepEqual([p.log, p.body], [bySelection, []], JSON.stringify(navigator));
+    }
+    // Nothing had the keyboard: nothing is given it.
+    const nowhere = page({ focused: false });
+    await onPage({ document: nowhere.document, navigator: {} }, async () => {
+      assert.equal(await SPEAKERS.copyText(LINK), true);
+    });
+    assert.deepEqual(nowhere.log, bySelection.slice(0, 3));
+  });
+
+  test('a browser that copies neither way: said to be not copied, and the page is left as it was', async () => {
+    // Only a yes is a yes.
+    for (const copies of [false, null, 'true', 1]) {
+      const p = page({ copies });
+      await onPage({ document: p.document, navigator: refusedClipboard() }, async () => {
+        assert.equal(await SPEAKERS.copyText(LINK), false, String(copies));
+      });
+      assert.deepEqual([p.log, p.body], [bySelection, []]);
+    }
+    // One that throws at the asking: the same, and said in the console, where a developer looks.
+    const p = page({ copies: new Error('copy is not allowed here') });
+    const warned = await quietly(() => onPage({ document: p.document, navigator: refusedClipboard() }, async () => {
+      assert.equal(await SPEAKERS.copyText(LINK), false);
+    }));
+    assert.deepEqual([p.log, p.body], [bySelection, []], 'the field is taken away and the keyboard put back all the same');
+    assert.deepEqual(warned.map((args) => [args[0], args[1].message]), [['speakers: the link could not be copied', 'copy is not allowed here']]);
+  });
+
+  test('the link is made from the page\'s own address, or from the server the page is logged in to', async () => {
+    await onPage({ window: { location: { href: 'https://music.example/mstream/group?id=abc#now' } } }, () => {
+      assert.equal(SPEAKERS.pageInvite.link(CODE), 'https://music.example/mstream/remote/abcdefghjkmn');
+    });
+    await onPage({ window: { location: { href: 'https://app.example/' } }, MSTREAMAPI: { currentServer: { host: 'https://other.example/music/' } } }, () => {
+      assert.equal(SPEAKERS.pageInvite.link(CODE), 'https://other.example/music/remote/abcdefghjkmn');
+    });
+    // A page that is logged in to no other server, however it says so, has its own.
+    for (const api of [{}, { currentServer: null }, { currentServer: {} }, { currentServer: { host: 42 } }, { currentServer: { host: '' } }]) {
+      await onPage({ window: { location: { href: 'https://app.example/x/' } }, MSTREAMAPI: api }, () => {
+        assert.equal(SPEAKERS.pageInvite.link(CODE), 'https://app.example/x/remote/abcdefghjkmn', JSON.stringify(api));
+      });
+    }
+    // Whether it leads anywhere but to this machine.
+    assert.deepEqual(['http://localhost:3000/remote/x', 'http://127.0.0.1:3000/remote/x', LINK, ''].map((link) => SPEAKERS.pageInvite.local(link)), [true, true, false, false]);
+  });
+
+  test('the QR code is the picture alone, of the link it is given; with no library to draw it, or one that cannot, there is none', async () => {
+    const unasked = await quietly(() => { assert.equal(SPEAKERS.pageInvite.qr(LINK), '', 'a page without qr.js shows the link alone'); });
+    assert.deepEqual(unasked, [], 'and that is no mistake to tell the console of');
+    // The library the page loads, as it is (webapp/assets/js/lib/qr.js): a script that says `var qrcodegen`.
+    const qrcodegen = new Function(`${read('assets', 'js', 'lib', 'qr.js')}\nreturn qrcodegen;`)();
+    await onPage({ qrcodegen }, async () => {
+      const picture = SPEAKERS.pageInvite.qr(LINK);
+      // (The library gives a whole file, with a prolog and a doctype: put into a page as it is, both are text on the screen.)
+      assert.match(picture, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" version="1\.1" viewBox="0 0 (\d+) \1" stroke="none">\n\t<rect [^>]*\/>\n\t<path d="[Mhvz0-9, -]+" fill="#000000"\/>\n<\/svg>\n$/);
+      assert.equal(picture, qrcodegen.QrCode.encodeText(LINK, qrcodegen.QrCode.Ecc.MEDIUM).toSvgString(2).split('\n').slice(2).join('\n'), 'of that link, and with room around it');
+      assert.notEqual(picture, SPEAKERS.pageInvite.qr(`${LINK}x`));
+      // More than a QR code holds: no picture, the link stands alone, and the console says why.
+      const warned = await quietly(() => { assert.equal(SPEAKERS.pageInvite.qr(`http://music.example/${'x'.repeat(5000)}`), ''); });
+      assert.deepEqual(warned.map((args) => args[0]), ['speakers: no QR code for the invite']);
+    });
+    // A library that gives something that is no picture.
+    for (const file of ['', '<?xml version="1.0"?>', 'nothing']) {
+      await onPage({ qrcodegen: { QrCode: { Ecc: { MEDIUM: 1 }, encodeText: () => ({ toSvgString: () => file }) } } }, () => {
+        assert.equal(SPEAKERS.pageInvite.qr(LINK), '', file);
+      });
+    }
+  });
+
+  test('the time an invite ends at is said in the page\'s language: the day and the time of day', async () => {
+    const at = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const options = { weekday: 'short', hour: '2-digit', minute: '2-digit' };
+    const own = new Date(at).toLocaleString(undefined, options);
+    assert.equal(SPEAKERS.pageInvite.when(at), own, 'a page with no dictionary says it the browser\'s way');
+    const said = {};
+    for (const lang of ['en', 'de', 'ja']) {
+      await onPage({ I18N: { getLanguage: () => lang } }, () => { said[lang] = SPEAKERS.pageInvite.when(at); });
+      assert.equal(said[lang], new Date(at).toLocaleString(lang, options), lang);
+    }
+    assert.equal(new Set(Object.values(said)).size, 3, 'each in its own words');
+    assert.match(said.en, /^\w{3},? \d{2}:\d{2}/, 'no date and no year: an invite ends within a day');
+    // A language the browser does not know by that name, or a dictionary that cannot say which it is: the
+    // browser's own. So too in a browser that keeps nothing for a site, where asking which language was
+    // chosen throws: this is asked while the panel is drawn, and the panel is drawn all the same.
+    for (const I18N of [{ getLanguage: () => 'not a language' }, {}, { getLanguage: 'en' }, { getLanguage: () => { throw new Error('The operation is insecure.'); } }]) {
+      await onPage({ I18N }, () => { assert.equal(SPEAKERS.pageInvite.when(at), own); });
+    }
+  });
+
+  test('what the panel says in passing is a toast: a warning, or good news where it is that, and never markup', async () => {
+    const shown = [];
+    const iziToast = { success: (options) => { shown.push(['success', options]); }, warning: (options) => { shown.push(['warning', options]); } };
+    await onPage({ iziToast }, () => {
+      SPEAKERS.toast('Link copied.', null, true);
+      SPEAKERS.toast('Not done.', { error: 'an account makes at most 8 groups' });
+      SPEAKERS.toast('Not copied.', null, false);
+      // Only a yes is good news; and what a server said is text, as is what was said of it.
+      SPEAKERS.toast('<b>Done</b>', { error: '<img src=x onerror=alert(1)>' }, 'true');
+    });
+    assert.deepEqual(shown.map(([kind, options]) => [kind, options.message]), [
+      ['success', 'Link copied.'],
+      ['warning', 'Not done. an account makes at most 8 groups'],
+      ['warning', 'Not copied.'],
+      ['warning', '&lt;b&gt;Done&lt;/b&gt; &lt;img src=x onerror=alert(1)&gt;'],
+    ]);
+    assert.deepEqual(shown.map(([, options]) => [options.position, options.timeout]), new Array(4).fill(['topCenter', 4500]));
+    // A page with nothing to show one with says nothing, and does not fall over.
+    assert.doesNotThrow(() => SPEAKERS.toast('Link copied.', null, true));
+  });
+});
+
+/** A browser that has a clipboard and will not let this page write to it. */
+function refusedClipboard() {
+  return { clipboard: { writeText: () => Promise.reject(new Error('NotAllowedError')) } };
+}
 
 describe('Speakers panel and group page: the words', () => {
   const LANGS = ['en', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'nl', 'pl', 'pt', 'ru', 'zh'];
@@ -545,29 +1137,35 @@ describe('Speakers panel and group page: the words', () => {
     for (const [, key] of read('index.html').matchAll(/data-i18n="((?:speakers|nav\.speakers)[^"]*)"/g)) { used.add(key); }
     assert.deepEqual([...used].sort(), [...core.KEYS].sort());
     assert.equal(new Set(core.KEYS).size, core.KEYS.length, 'no key twice');
-    assert.equal(core.KEYS.length, 60);
+    assert.equal(core.KEYS.length, 72);
   });
 
   test('what the panel draws asks only for declared keys', () => {
     const { t, asked } = translator();
     const view = {
-      groups: [group({ open: true, state: 'playing', track: 'x' }), group({ id: OTHER, kind: 'user', canDelete: true, mine: false, owner: 'anna', state: 'paused' })],
+      groups: [group({ open: true, state: 'playing', track: 'x', canInvite: true }), group({ id: OTHER, kind: 'user', canDelete: true, mine: false, owner: 'anna', state: 'paused', invited: true, canEndInvite: true }),
+        group({ id: INVITED, kind: 'user', canInvite: true, invited: true })],
       speakers: [speaker({ here: true, canVolume: true, canMute: true, canAdd: true, canRemove: true, canForget: true }), speaker({ id: 's2', connected: false, inGroup: false, groupName: null, muted: true, canMute: true }),
         speaker({ id: 's3', playing: true }), speaker({ id: 's4', away: true })],
     };
     for (const here of [{ supported: false, state: 'off' }, { supported: true, state: 'off' }, { supported: true, state: 'starting' }, { supported: true, state: 'on', linked: true }, { supported: true, state: 'on', linked: false },
       { supported: true, state: 'on', linked: true, inGroup: false }]) {
-      for (const ui of [{}, { renaming: OTHER }, { deleting: OTHER }]) { SPEAKERS.render(view, { t, gid: GID, here, trouble: true, ui }); }
+      for (const ui of [{}, { renaming: OTHER }, { deleting: OTHER }, { inviting: { id: INVITED, code: CODE, expiresAt: 5 } }, { ending: OTHER }, { ending: INVITED, inviting: { id: INVITED, code: CODE, expiresAt: 5 } }]) {
+        SPEAKERS.render(view, { t, gid: GID, here, trouble: true, ui, invite });
+        SPEAKERS.render(view, { t, gid: GID, here, trouble: true, ui, invite: { ...invite, local: () => true } });
+      }
     }
     SPEAKERS.render(null, { t, gid: null, here: null, trouble: false, ui: {} });
     SPEAKERS.render({ groups: [], speakers: [] }, { t, gid: null, here: null, trouble: false, ui: {} });
     const unknown = [...asked].filter((key) => !core.KEYS.includes(key));
     assert.deepEqual(unknown, []);
-    assert.ok(asked.size >= 45, `only ${asked.size} keys were asked for: the panel draws less than this test thinks`);
+    assert.ok(asked.size >= 55, `only ${asked.size} keys were asked for: the panel draws less than this test thinks`);
+    for (const key of ['invite', 'inviteShow', 'invited', 'inviteHelp', 'inviteQr', 'inviteCopy', 'inviteEnd', 'inviteDone', 'inviteEndAsk', 'inviteLocal']) { assert.ok(asked.has(`speakers.${key}`), key); }
   });
 
   test('every key is in all twelve dictionaries, as a plain sentence with English\'s placeholders', () => {
-    const expected = { 'speakers.noticeSkipped': ['n'], 'speakers.groupSpeakers': ['n'], 'speakers.badge': ['name'], 'speakers.groupOwner': ['name'], 'speakers.groupDeleteAsk': ['name'] };
+    const expected = { 'speakers.noticeSkipped': ['n'], 'speakers.groupSpeakers': ['n'], 'speakers.badge': ['name'], 'speakers.groupOwner': ['name'], 'speakers.groupDeleteAsk': ['name'], 'speakers.inviteHelp': ['when'],
+      'speakers.inviteEndAsk': ['name'] };
     for (const key of core.KEYS) {
       assert.deepEqual(holes(DICTS.en[key]), expected[key] || [], `${key}: what the code fills in`);
       for (const lang of LANGS) {

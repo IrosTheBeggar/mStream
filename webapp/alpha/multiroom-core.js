@@ -367,6 +367,9 @@
    *   onChange     () after the state or the queue has been taken: the page copies what it shows
    *   onNotice     (label, { error }) something the user should read; `error`
    *                is the server's own sentence when there is one
+   *   onAdded      ({ files, ok, ids, skipped }) what became of one request
+   *                to queue tracks, when the server has answered it: for a
+   *                page that says "added" (left out: nothing is said)
    *
    * What it holds, for the page to read:
    *   id           the group's id once known, else null
@@ -377,7 +380,7 @@
    *   trouble      the last answer that was not a state, or null
    *   ms()         where it is in its track now
    */
-  function createGroup({ api, timers, clock, group, playlist, makeSong, onChange, onNotice }) {
+  function createGroup({ api, timers, clock, group, playlist, makeSong, onChange, onNotice, onAdded = null }) {
     const self = {
       id: group === 'default' ? null : group,
       group: null,
@@ -602,6 +605,10 @@
         andLook(send('POST', '/queue/add', body, { done })).then((answer) => {
           const skipped = answer.ok && answer.body && Array.isArray(answer.body.skipped) ? answer.body.skipped : [];
           if (skipped.length > 0) { say(label('speakers.noticeSkipped', { n: skipped.length }), { error: null, skipped }); }
+          // What a page says of it ("added") is said when the server has said so, not at the press.
+          if (typeof onAdded === 'function' && !stopped) {
+            tell(onAdded, { files, ok: answer.ok, ids: answer.ok && answer.body && Array.isArray(answer.body.ids) ? answer.body.ids : [], skipped });
+          }
         });
       }
     }
@@ -732,6 +739,49 @@
   }
 
   /**
+   * The link a guest opens: /remote/<code> on the page's own server, wherever
+   * that server is mounted. A web address and nothing else: `base` is the
+   * server this page is logged in to, and should that ever be something a
+   * browser runs (`javascript:`), or nothing a browser can read, the link is
+   * made from the page's own address, which is one. '' where even that is
+   * none. It is called while the panel is drawn: it never throws.
+   */
+  function inviteLink(pageUrl, base, code) {
+    // (What is no address at all is no web address: null, and the same as any other that is none.)
+    const at = (address, from) => {
+      try {
+        return new URL(address, from);
+      } catch (_err) {
+        return null;
+      }
+    };
+    const web = (url) => url !== null && (url.protocol === 'http:' || url.protocol === 'https:');
+    let from = at(base || './', pageUrl);
+    if (!web(from)) { from = at('./', pageUrl); }
+    if (!web(from)) { return ''; }
+    // (Beside where `from` is, and without what its address carried: a query and a fragment are
+    // the address's they were written on, and are not taken over by what is said relative to it.)
+    return new URL(`remote/${encodeURIComponent(code)}`, from).toString();
+  }
+
+  /**
+   * Is this address one that only the machine it was made on can open? A
+   * link to it is no use to a guest's phone. localhost, 127.x and ::1 are
+   * that machine itself; 0.0.0.0 and :: are "this machine" to a browser on
+   * it (a server's own address is sometimes typed that way) and nothing to
+   * any other.
+   */
+  function isLoopback(address) {
+    let host;
+    try {
+      host = new URL(address).hostname.toLowerCase();
+    } catch (_err) {
+      return false;   // not an address at all: nothing to say about where it leads
+    }
+    return host === 'localhost' || host.endsWith('.localhost') || /^127(?:\.\d{1,3}){3}$/.test(host) || host === '[::1]' || host === '0.0.0.0' || host === '[::]';
+  }
+
+  /**
    * The account a login token is for, as the token itself says (`username`
    * in its payload); '' where it says none, and with no token at all (a
    * server with no accounts, where everyone is the one account it makes up).
@@ -801,6 +851,12 @@
       // the next time its page asks for it.
       canDelete: group.kind === 'user',
       canRename: true,
+      // Guests: an invite is its group's owner's to give (not an admin's: a
+      // guest reads the libraries of the account that invited it), and the
+      // owner's or an admin's to end.
+      invited: group.invited === true,
+      canInvite: group.owner === me,
+      canEndInvite: group.invited === true && (group.owner === me || admin),
     }));
     const byId = new Map(groups.map((group) => [group.id, group]));
     const speakers = (state && Array.isArray(state.speakers) ? state.speakers : []).map((speaker) => {
@@ -858,6 +914,10 @@
     'speakers.groupOpen', 'speakers.groupOpenMine', 'speakers.groupRename', 'speakers.groupDelete', 'speakers.groupDeleteAsk',
     'speakers.groupNew', 'speakers.groupNewPlaceholder', 'speakers.groupNewButton', 'speakers.save', 'speakers.cancel',
     'speakers.trouble', 'speakers.backToPlayer',
+    // the panel: a group's guests
+    'speakers.invite', 'speakers.inviteShow', 'speakers.invited', 'speakers.inviteHelp', 'speakers.inviteQr',
+    'speakers.inviteCopy', 'speakers.inviteCopied', 'speakers.inviteCopyFailed', 'speakers.inviteEnd', 'speakers.inviteDone',
+    'speakers.inviteEndAsk', 'speakers.inviteLocal',
   ]);
 
   return {
@@ -866,6 +926,6 @@
     createApi, createFollower, positionMs,
     fetchQueue, escapePath, pathOfSong, songFromItem, reconcile, movedItem,
     createLatest, createGroup,
-    speakerUrl, userOfToken, deviceName, panelView,
+    speakerUrl, inviteLink, isLoopback, userOfToken, deviceName, panelView,
   };
 }));

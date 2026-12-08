@@ -1,0 +1,209 @@
+/* The guest's page of a multiroom group (group.html): what it needs on top of
+   the jukebox remote's sheet (index.css), whose look it keeps. */
+
+[v-cloak] { display: none; }
+
+/* ── The box that says where things stand: joining, ended, off ───────────── */
+
+.state-box {
+  text-align: center;
+}
+
+.state-box .loading {
+  padding: 8px 0 0;
+}
+
+.state-words {
+  margin: 20px 0 0;
+  font-size: 17px;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.state-help {
+  margin: 10px 0 0;
+  font-size: 14px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* ── Top bar: the group's name where the logo was ────────────────────────── */
+
+.top-group {
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  padding-right: 12px;
+}
+
+/* ── What the page has to say ─────────────────────────────────────────────── */
+
+.notice {
+  flex-shrink: 0;
+  padding: 8px 16px;
+  padding-left: calc(16px + env(safe-area-inset-left, 0px));
+  padding-right: calc(16px + env(safe-area-inset-right, 0px));
+  background: var(--np-bg);
+  border-bottom: 1px solid var(--np-border);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.notice-warn {
+  background: #6b4a12;
+  border-bottom-color: #8a6420;
+  color: #fff;
+}
+
+/* Said in passing: it lies over the end of the list, just above the player,
+   and takes no room of its own. (A notice that pushed the list down as it
+   came, and let it up again as it went, moved the rows under the finger.) */
+.bottom-player {
+  position: relative;
+}
+
+.notice-passing {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  border-bottom: 0;
+  border-top: 1px solid var(--np-border);
+  cursor: pointer;
+}
+
+/* With nothing to say it is still in the page, for whoever has the page read
+   aloud (a box that is taken away and comes back with its words in it is
+   often not read): an empty box of no size, that a finger goes through. */
+.notice-none {
+  padding-top: 0;
+  padding-bottom: 0;
+  border: 0;
+  pointer-events: none;
+}
+
+/* Where things stand, for whoever has the page read aloud, and for nobody's
+   eyes: the boxes that show the same come and go. */
+.said-aloud {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ── Controls that are buttons now, and looked like the divs they were ───── */
+
+button.tab,
+button.back-btn,
+button.ctrl-btn,
+button.play-btn,
+button.volume-btn {
+  font-family: inherit;
+  border: 0;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+/* (Its size, its colours and its place are the sheet's own, .tab: only what a button brings is taken off.)
+   A word that is wider than a fifth of a narrow phone ("Warteschlange", «Исполнители») breaks,
+   by the rules of the page's language where the browser knows them: it is not cut off at the edge. */
+button.tab {
+  border-bottom: 2px solid transparent;
+  background: none;
+  min-width: 0;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  -webkit-hyphens: auto;
+  hyphens: auto;
+}
+
+button.tab.active {
+  border-bottom-color: var(--accent-light);
+}
+
+button.back-btn,
+button.ctrl-btn,
+button.volume-btn {
+  background: none;
+  color: inherit;
+  padding: 0;
+}
+
+button.play-btn {
+  padding: 0;
+}
+
+.tab-count {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--item-active);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 16px;
+  vertical-align: middle;
+}
+
+.volume-btn {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+
+.volume-btn:disabled {
+  cursor: default;
+}
+
+.volume-off {
+  opacity: .45;
+}
+
+/* What the keyboard is on is shown: this page is a guest's, and may be anybody's. */
+.list-item:focus-visible,
+.album-card:focus-visible,
+.playlist-item-info:focus-visible,
+button:focus-visible,
+.volume-slider:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: -2px;
+}
+
+/* ── The queue ────────────────────────────────────────────────────────────── */
+
+.playlist-item-error .song-title {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+/* ── The bar a press goes somewhere in the track on ───────────────────────── */
+
+.progress-seek {
+  cursor: pointer;
+  /* A finger's worth of height around four pixels of bar. */
+  box-sizing: content-box;
+  padding: 8px 0;
+  margin: -8px 0;
+  background-clip: content-box;
+}
+
+.np-nobody {
+  padding: 6px 16px 0;
+  padding-left: calc(16px + env(safe-area-inset-left, 0px));
+  padding-right: calc(16px + env(safe-area-inset-right, 0px));
+  font-size: 12px;
+  color: var(--text-secondary);
+}

@@ -13,6 +13,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createControl } from '../../src/api/multiroom-control.js';
+import { setupBeforeAuth, REDEEM_PATH } from '../../src/api/multiroom-guest.js';
 import { fakeApp } from '../helpers/multiroom-app.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -37,20 +38,26 @@ function described(part) {
   return out;
 }
 
-/** The routes the control mounts, with their parameters written the document's way. */
+/**
+ * The routes the control mounts, and the one of the API that sits in front of
+ * the login wall (a guest's trade of a code for a token), with their
+ * parameters written the document's way.
+ */
 function mounted() {
   const app = fakeApp();
   const control = createControl({ events: new EventEmitter(), request: () => Promise.reject(new Error('not asked here')), enabled: () => true });
   control.mount(app);
   control.close();
-  return app.list().map((route) => route.replace(/:([A-Za-z]+)/g, '{$1}'));
+  setupBeforeAuth(app);
+  return app.list().filter((route) => route.includes('/multiroom')).map((route) => route.replace(/:([A-Za-z]+)/g, '{$1}'));
 }
 
 describe('multiroom: the routes and docs/openapi.yaml', () => {
   test('every route is described, and nothing is described that is not a route', () => {
     const inDocument = described('/multiroom');
     const inCode = mounted();
-    assert.ok(inCode.length >= 25);
+    assert.ok(inCode.length >= 28);
+    assert.ok(inCode.includes(`POST ${REDEEM_PATH}`), 'the route in front of the wall is one of them');
     assert.deepEqual(inCode.filter((route) => !inDocument.includes(route)), [], 'mounted, and not in docs/openapi.yaml');
     assert.deepEqual(inDocument.filter((route) => !inCode.includes(route)), [], 'in docs/openapi.yaml, and not mounted');
     assert.equal(new Set(inDocument).size, inDocument.length, 'and none of them twice');
@@ -67,11 +74,28 @@ describe('multiroom: the routes and docs/openapi.yaml', () => {
     assert.ok(/\n {22}multiroom:\n/.test(document), 'features.multiroom is described where the other feature flags are');
     // Every operation of the section answers for a server where the feature is off, or for a caller that is not an admin.
     const blocks = document.split(/\n(?= {2}\/)/).filter((block) => /^ {2}\/api\/v1\/(admin\/)?multiroom/.test(block));
-    assert.equal(blocks.length, 25);
+    assert.equal(blocks.length, 27);
     for (const block of blocks) {
-      assert.ok(/"403":/.test(block), `${block.split('\n')[0]} says what it answers while multiroom is off`);
-      assert.ok(/"401":/.test(block), `${block.split('\n')[0]} says what it answers with no login`);
-      assert.ok(/tags: \[Multiroom\]/.test(block), block.split('\n')[0]);
+      const path = block.split('\n')[0].trim().replace(/:$/, '');
+      assert.ok(/"403":/.test(block), `${path} says what it answers while multiroom is off`);
+      assert.ok(/tags: \[Multiroom\]/.test(block), path);
+      if (path === REDEEM_PATH) {
+        // The one route that takes no login, and says so; what it answers a code that is no invite's is a 404.
+        assert.ok(/\n {6}security: \[\]\n/.test(block), `${path} is marked as taking no login`);
+        assert.ok(!/"401":/.test(block) && /"404":/.test(block), path);
+      } else {
+        assert.ok(/"401":/.test(block), `${path} says what it answers with no login`);
+        assert.ok(!/security: \[\]/.test(block), `${path} takes a login`);
+      }
     }
+  });
+
+  test('a guest: the invite is described where it is made, and what a guest may do is said in the section', () => {
+    const invite = document.split(/\n(?= {2}\/)/).find((block) => block.startsWith('  /api/v1/multiroom/groups/{gid}/invite:'));
+    assert.ok(/\n {4}post:\n/.test(invite) && /\n {4}delete:\n/.test(invite));
+    for (const word of ['code', 'expiresAt']) { assert.ok(invite.includes(`${word}:`), word); }
+    const section = document.slice(document.indexOf('\n  - name: Multiroom\n'), document.indexOf('\n  - name: Jukebox\n'));
+    assert.match(section, /GUESTS/);
+    assert.ok(document.includes('\n        invited: { type: boolean'), 'a group says whether guests are invited to it');
   });
 });
