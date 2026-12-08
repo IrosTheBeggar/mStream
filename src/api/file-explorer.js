@@ -146,7 +146,25 @@ export function setup(mstream) {
     fsOld.mkdirSync(pathInfo.fullPath, { recursive: true });
 
     const bb = busboy({ headers: req.headers, defParamCharset: 'utf8' });
+    let writeFailed = false;
+    // What busboy made of a body it could not read: not the multipart form it
+    // claims to be, or one that stops before its closing boundary.
+    let badBody = null;
+    // The connection went away before the body was complete.
+    let clientGone = false;
+    const writes = [];
     bb.on('file', (fieldname, file, info) => {
+      // busboy ends the part it is reading with an 'error' when the body is
+      // malformed or cut short (it says the same on `bb`, below). Every part
+      // needs a listener, the ones skipped here included: with none, that
+      // 'error' is an uncaught exception. And pipe() leaves its destination
+      // open when the source dies, so the write is ended here: what arrived
+      // is written out and the file closed. Ended, not destroyed: Node
+      // reports a write stream destroyed with a write in flight as a failed
+      // write, and the log would blame the disk for a client that hung up.
+      let out = null;
+      file.on('error', () => { if (out) { out.end(); } });
+
       // Sanitize filename — strip path separators and traversal sequences
       const rawName = info.filename || 'upload';
       const safeName = path.basename(rawName.replace(/\\/g, '/'));
@@ -162,10 +180,57 @@ export function setup(mstream) {
         return;
       }
       winston.info(`Uploading from ${req.user.username} to: ${saveTo}`);
-      file.pipe(fsOld.createWriteStream(saveTo));
+      out = fsOld.createWriteStream(saveTo);
+      // .pipe() does not forward errors: without a listener a failed write
+      // (target is a directory, permission denied, disk full) is an uncaught
+      // exception that takes the whole server down.
+      out.on('error', (err) => {
+        writeFailed = true;
+        winston.error(`Upload write failed for ${saveTo}`, { stack: err });
+        file.unpipe(out);
+        file.resume(); // drain so the request can finish
+      });
+      writes.push(new Promise(resolve => { out.on('close', resolve); }));
+      file.pipe(out);
     });
 
-    bb.on('close', () => { res.json({}); });
+    // A body busboy cannot read: no closing boundary (a client that stopped
+    // half way, or sent nothing at all), or a part header it cannot parse. It
+    // says so here, sometimes more than once. With nobody listening that was
+    // an uncaught exception, and one such request took the whole server down.
+    bb.on('error', (err) => {
+      if (!badBody) {
+        badBody = err;
+        winston.warn(`Upload from ${req.user.username} to ${pathInfo.fullPath} could not be read: ${err.message}`);
+      }
+      // pipe() lets go of busboy at its first 'error', so nothing would end it
+      // any more: it is ended here. Not in this tick: busboy can emit 'error'
+      // from inside a write, where a destroy would pull the parser from under
+      // the rest of that write.
+      setImmediate(() => { bb.destroy(); });
+      // What is left of the request is read and dropped, so the answer can go out.
+      req.unpipe(bb);
+      req.resume();
+    });
+
+    // pipe() does not pass on a connection that closes mid-body either:
+    // busboy would wait for the rest for ever, with the file it was writing
+    // held open.
+    let bodyEnded = false;
+    req.on('end', () => { bodyEnded = true; });
+    req.on('close', () => {
+      if (bodyEnded) { return; }
+      clientGone = true;
+      bb.destroy();
+    });
+
+    bb.on('close', async () => {
+      await Promise.all(writes); // a write error surfaces after busboy is done
+      if (clientGone) { return; } // nobody left to answer
+      if (badBody) { return res.status(400).json({ error: 'Malformed upload' }); }
+      if (writeFailed) { return res.status(500).json({ error: 'Upload failed' }); }
+      res.json({});
+    });
     req.pipe(bb);
   });
 

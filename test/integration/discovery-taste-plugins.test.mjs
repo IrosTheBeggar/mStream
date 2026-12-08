@@ -173,7 +173,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Hand-seed a server's discovery.db: rows = [[library, relative filepath, vector]].
 function seedVectors(srv, rows) {
   const mdb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'), { readOnly: true });
-  const ddb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'discovery.db'));
+  const ddb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
   try {
     const byPath = mdb.prepare(`
       SELECT COALESCE(t.audio_hash, t.file_hash) AS hash, a.name AS artist, t.title, t.duration

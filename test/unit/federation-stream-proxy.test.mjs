@@ -32,16 +32,16 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import express from 'express';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 import { relayPeerMedia, describeProxy, FORWARD_REQ } from '../../src/api/federation-stream.js';
 
 const FILE = crypto.randomBytes(64 * 1024);
 
-function listen(handler) {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, '127.0.0.1', () => resolve(server));
-  });
+async function listen(handler) {
+  const server = http.createServer(handler);
+  await listenOnFreePort(server);
+  return server;
 }
 const base = (server) => `http://127.0.0.1:${server.address().port}`;
 const close = (server) => new Promise((resolve) => server.close(resolve));

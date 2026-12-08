@@ -20,6 +20,16 @@ import {
 } from '../../src/discovery-plugins/index.js';
 import { registerPlugin, unregisterPluginForTests } from '../../src/discovery-plugins/registry.js';
 import { buildLinks } from '../../src/discovery-plugins/plugins/links.js';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
+
+// listPlugins() below asks whether each shipped plug-in is available, which
+// starts the youtube plug-in's check in the background, and that check is
+// where mStream's own yt-dlp is fetched (helpers/server-env.mjs has the
+// story). On a machine with no recent yt-dlp of its own, which is every CI
+// runner, this file started that download and stayed up until it was done.
+// It is no server, but it runs a server's registry, so it takes the yt-dlp a
+// test server is given, one that is not there.
+process.env.MSTREAM_YTDLP_BIN = NO_DOWNLOADS_ENV.MSTREAM_YTDLP_BIN;
 
 const ON = { links: { enabled: true } };
 const OFF = { links: { enabled: false } };

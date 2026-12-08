@@ -106,7 +106,7 @@ const taste = (user, body = {}) => call(server, 'POST', TASTE, body, tokens[user
 // Hand-seed discovery.db with the vectors above, keyed to the scanned rows.
 function seedVectors(srv) {
   const mdb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'mstream.db'), { readOnly: true });
-  const ddb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'discovery.db'));
+  const ddb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
   try {
     const byTitle = mdb.prepare(`
       SELECT COALESCE(t.audio_hash, t.file_hash) AS hash, a.name AS artist, t.duration
@@ -965,7 +965,22 @@ function seedGoneHistory(username, { analyzed = true } = {}) {
   // 5 s keep-alive idle timeout on a slow runner disk, after which the next
   // fetch reuses a pooled socket the server has closed (ECONNRESET on
   // Windows; the dlna-surface flake, #1043, was the same mechanism).
-  mdb.exec('BEGIN');
+  //
+  // IMMEDIATE on mstream.db: that transaction reads (the user, the library)
+  // before it writes, and SQLite does not let a transaction that has read
+  // wait for the write lock. Under a plain BEGIN its first INSERT fails at
+  // once with "database is locked" when the server is writing, whatever the
+  // timeout above (transaction() in src/db/manager.js has the same rule).
+  // The discovery.db one writes first, so its plain BEGIN waits as it should.
+  try {
+    mdb.exec('BEGIN IMMEDIATE');
+  } catch (err) {
+    // The lock was not to be had in 5 s. Nothing has begun, so the finally
+    // below has nothing to commit: the two connections are closed here.
+    ddb.close();
+    mdb.close();
+    throw err;
+  }
   ddb.exec('BEGIN');
   try {
     const userId = mdb.prepare('SELECT id FROM users WHERE username = ?').get(username).id;

@@ -9,33 +9,83 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from './free-port.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { after } from 'node:test';
 import { ensureFixtures } from './fixtures.mjs';
+import { NO_DOWNLOADS_ENV } from './server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// How much of the child's stderr to keep when logs aren't captured. Big
-// enough for a full ERR_MODULE_NOT_FOUND / Joi stack, small enough that a
-// chatty server can't grow test-process memory.
-const STDERR_TAIL_BYTES = 4096;
+// `ms` from now, and then one more turn of the event loop: what arrived
+// while this process was kept from running is dealt with before a wait that
+// races this is called off.
+const sleepThenTurn = ms => sleep(ms).then(() => new Promise(r => setImmediate(r)));
+
+// How long fail() waits to hear of an exit that may already have happened.
+// The news trails the failed request by 6 to 9 ms on an idle Windows machine.
+const EXIT_NEWS_MS = 500;
+
+// How much of the child's output to keep, per stream, when logs aren't
+// captured. Big enough for a full ERR_MODULE_NOT_FOUND / Joi stack or the
+// last few dozen lines of a boot log, small enough that a chatty server
+// can't grow test-process memory.
+const OUTPUT_TAIL_BYTES = 4096;
+
+// The server's console lines are coloured; an error message is not a terminal.
+const ANSI_COLOURS = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
+
+// Drain a child's output stream, keeping the last `max` bytes it wrote.
+// Returns a function that gives that tail as text.
+function keepTail(stream, max = OUTPUT_TAIL_BYTES) {
+  const chunks = [];
+  let length = 0;
+  stream.on('data', (chunk) => {
+    chunks.push(chunk);
+    length += chunk.length;
+    while (length > max) {
+      const excess = length - max;
+      if (chunks[0].length <= excess) {
+        length -= chunks.shift().length;
+      } else {
+        chunks[0] = chunks[0].subarray(excess);
+        length -= excess;
+      }
+    }
+  });
+  // Blank lines go from both ends; the first line keeps its indentation.
+  return () => Buffer.concat(chunks).toString('utf8').replace(ANSI_COLOURS, '').replace(/^(\s*\n)+/, '').trimEnd();
+}
+
+// Append the server's output to an error's message, in place: the error
+// keeps its type, its cause and the stack that says where it was thrown.
+function withOutput(err, tail) {
+  if (!tail) { return err; }
+  const isError = err instanceof Error;
+  // The stack is read before the message changes: V8 formats it on first
+  // use, from the message the error has by then, and the output would be in
+  // it twice.
+  const message = isError ? err.message : String(err);
+  const stack = isError ? err.stack : undefined;
+  if (isError) {
+    try {
+      err.message = message + tail;
+      if (typeof stack === 'string') {
+        // The stack is what a reporter prints. The output goes where the
+        // message ends in it: ahead of the first frame.
+        const frames = stack.indexOf('\n    at ');
+        err.stack = frames === -1 ? stack + tail : stack.slice(0, frames) + tail + stack.slice(frames);
+      }
+      return err;
+    } catch { /* a message that cannot be set (a DOMException's): wrapped below */ }
+  }
+  // Not an error, or not one that can be added to: a new one around it.
+  return new Error(message + tail, { cause: err });
+}
 
 // ── never leave a server behind ──────────────────────────────────────────────
 //
@@ -104,19 +154,56 @@ process.once('exit', () => { for (const proc of live) { killTree(proc); } });
 // because heavy discovery suites (onnxruntime + iroh sidecar init) have blown
 // a 30s budget on loaded windows-latest CI runners ("server not ready within
 // 30000ms: fetch failed"), taking every test in the file down with them.
-async function waitForReady(baseUrl, { timeoutMs = 90_000, getExitError = () => null } = {}) {
+const READY_TIMEOUT_MS = 90_000;
+
+// A request left unanswered for this long says something about the server.
+// One the deadline cut sooner than that had barely been sent.
+const UNANSWERED_TELLS_MS = 1000;
+
+// A signal that cuts a request off after `ms`. AbortSignal.timeout() takes
+// whole milliseconds, and no more of them than a timer can count.
+const cutAfter = ms => AbortSignal.timeout(Math.min(Math.max(1, Math.ceil(ms)), 2 ** 31 - 1));
+
+// The start of a response body on one line, for an error message.
+async function bodyExcerpt(res) {
+  const text = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim();
+  return text ? `: ${text.slice(0, 200)}` : '';
+}
+
+// Running out of time says what the server last did with a request: refused
+// the connection (it is not listening), answered 5xx (it is listening and
+// not serving: the 503 it gives while its app is being rebuilt), or took the
+// request and never answered. That last case is why each request is bounded
+// by what is left of the budget: fetch would wait five minutes on it, and the
+// ceiling would not be one.
+//
+// A request that failed is reported with its cause's code, and with the
+// cause's message when it has none. "bad port" is such a cause: fetch sending
+// nothing, because the port is on its list of ones it refuses (free-port.mjs).
+// The port the harness finds for a server never is; one a caller names can be.
+async function waitForReady(baseUrl, { timeoutMs = READY_TIMEOUT_MS, getExitError = () => null } = {}) {
   const start = Date.now();
-  let lastErr;
+  let last = null;
   while (Date.now() - start < timeoutMs) {
     const exitErr = getExitError();
     if (exitErr) { throw new Error(exitErr); }
+    const asked = Date.now();
     try {
-      const r = await fetch(`${baseUrl}/api/`);
+      const r = await fetch(`${baseUrl}/api/`, { signal: cutAfter(timeoutMs - (asked - start)) });
       if (r.status < 500) { return; }
-    } catch (err) { lastErr = err; }
+      last = `it answered HTTP ${r.status}${await bodyExcerpt(r)}`;
+    } catch (err) {
+      const waited = Date.now() - asked;
+      if (err.name !== 'TimeoutError') {
+        const why = err.cause?.code || err.cause?.message;
+        last = `${err.message}${why ? ` (${why})` : ''}`;
+      } else if (!last || waited >= UNANSWERED_TELLS_MS) {
+        last = `a request went ${waited}ms without an answer`;
+      }
+    }
     await sleep(50);
   }
-  throw new Error(`server not ready within ${timeoutMs}ms: ${lastErr?.message || 'unknown'}`);
+  throw new Error(`server not ready within ${timeoutMs}ms: ${last || 'no request was made'}`);
 }
 
 // Same loaded-CI-runner ceiling as waitForReady — the scan (plus the
@@ -203,6 +290,13 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
  * @param {number} [opts.dlnaPort]                Port for DLNA separate-port mode (a
  *                                                 free port is picked when omitted)
  * @param {boolean} [opts.waitForScan=true]        Block until the initial scan finishes
+ * @param {number}  [opts.readyTimeoutMs=90000]    How long the API may take to answer.
+ *                                                 A ceiling, not a wait; the harness's
+ *                                                 own tests shorten it.
+ * @param {number}  [opts.port]                    Port to start the server on. A free
+ *                                                 one that fetch will talk to is found
+ *                                                 when omitted, which is what a suite
+ *                                                 wants; the harness's own tests name one.
  * @param {boolean} [opts.captureLogs=false]       Pipe stdout/stderr to the test process
  * @param {string[]} [opts.extraArgs]              Extra CLI args after `-j <config>`
  *                                                 (e.g. ['--supervised'])
@@ -227,6 +321,8 @@ export async function startServer(opts = {}) {
     dlnaPort,
     rustPlayerPort,
     waitForScan   = true,
+    readyTimeoutMs = READY_TIMEOUT_MS,
+    port: namedPort,
     captureLogs   = false,
     extraArgs     = [],
     stdin         = 'ignore',
@@ -252,7 +348,7 @@ export async function startServer(opts = {}) {
 
   const musicDir = await ensureFixtures();
   const tmpDir   = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-test-'));
-  const port     = await findFreePort();
+  const port     = namedPort ?? await findFreePort();
 
   // Separate-port DLNA needs its own free port if the caller didn't pick one.
   const dPort = dlnaMode === 'separate-port'
@@ -369,52 +465,38 @@ export async function startServer(opts = {}) {
     {
       cwd: REPO_ROOT,
       stdio: captureLogs ? 'inherit' : [stdin, 'pipe', 'pipe'],
-      // MSTREAM_SIDECAR_BASE → dead local port: same guard family as the
-      // seedListUrl one above. When no sidecar binary is on disk, a suite
-      // that enables discoveryP2p would otherwise have the server fetch the
-      // manifest-pinned binary from the REAL sidecar release mid-test; the
-      // dead base makes that path fail instantly and locally instead (the
-      // stack degrades exactly like the missing-binary case). Suites that
-      // exercise the fetch itself bring their own loopback store and
-      // override this via `env`.
-      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', MSTREAM_SIDECAR_BASE: 'http://127.0.0.1:9', MSTREAM_PLAYER_BASE: 'http://127.0.0.1:9', ...env },
+      // NO_DOWNLOADS_ENV → every installer's download base on a dead local
+      // port, the same guard family as the seedListUrl one above: no test
+      // server fetches ffmpeg, yt-dlp, the sidecar or the player, or swaps a
+      // binary the suite shares (server-env.mjs has the why of each; the
+      // suites that spawn their own server spread it too). A suite that
+      // exercises a fetch brings its own loopback store and overrides the
+      // base through `env`.
+      env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_BAKED_SEEDS: '[]', ...NO_DOWNLOADS_ENV, ...env },
     },
   );
   live.add(proc);
 
   // Drain output so the buffer doesn't back up even when not captured — but
-  // keep a rolling tail of stderr. A boot crash used to surface as a bare
-  // "server exited with code 1" with the real cause (e.g. a missing package
-  // taking every integration suite down) discarded here.
-  const stderrChunks = [];
-  let stderrTailLen = 0;
-  if (!captureLogs) {
-    proc.stdout.on('data', () => {});
-    proc.stderr.on('data', chunk => {
-      stderrChunks.push(chunk);
-      stderrTailLen += chunk.length;
-      while (stderrTailLen > STDERR_TAIL_BYTES) {
-        const excess = stderrTailLen - STDERR_TAIL_BYTES;
-        if (stderrChunks[0].length <= excess) {
-          stderrTailLen -= stderrChunks.shift().length;
-        } else {
-          stderrChunks[0] = stderrChunks[0].subarray(excess);
-          stderrTailLen -= excess;
-        }
-      }
-    });
-  }
-  // Empty when captureLogs is true (stdio inherited — the crash already
+  // keep a rolling tail of both streams. A boot crash used to surface as a
+  // bare "server exited with code 1" with the real cause (e.g. a missing
+  // package taking every integration suite down) discarded here. Stdout as
+  // well as stderr: the server logs through winston's console transport, so
+  // its own account of a boot that failed ("Failed to validate config file",
+  // and Joi's reason) and of how far a stalled one got is on stdout.
+  const stderrTail = captureLogs ? () => '' : keepTail(proc.stderr);
+  const stdoutTail = captureLogs ? () => '' : keepTail(proc.stdout);
+  // Empty when captureLogs is true (stdio inherited — the server already
   // printed to the test's own console) or when the child wrote nothing.
-  const stderrTail = () => {
-    const text = Buffer.concat(stderrChunks).toString('utf8').trim();
-    return text ? `\n--- server stderr (tail) ---\n${text}` : '';
-  };
-  // 'exit' can fire while stderr data is still in the pipe; before building
-  // an error message from the tail, wait (capped — a surviving scanner
-  // grandchild can hold the pipe open) for the child's stdio to close.
+  const outputTail = () => [['stderr', stderrTail()], ['stdout', stdoutTail()]]
+    .filter(([, text]) => text)
+    .map(([name, text]) => `\n--- server ${name} (tail) ---\n${text}`)
+    .join('');
+  // 'exit' can fire while output is still in the pipes; before building an
+  // error message from the tails, wait (capped — a surviving scanner
+  // grandchild can hold a pipe open) for the child's stdio to close.
   const procClosed = new Promise(r => proc.once('close', r));
-  const flushStderr = () => Promise.race([procClosed, sleep(250)]);
+  const flushOutput = () => Promise.race([procClosed, sleep(250)]);
 
   // Where the server answers: a test may bind it to one other interface
   // (extraConfig.address) or turn SSL on (extraConfig.ssl, a certificate the
@@ -426,21 +508,32 @@ export async function startServer(opts = {}) {
   proc.once('exit', code => {
     if (!exitedEarly) { exitedEarly = `server exited with code ${code}`; }
   });
+  const procExited = new Promise(r => proc.once('exit', r));
 
   // Every failure after the spawn goes through here: the child is killed
-  // (tree and all), its stderr tail flushed for the message, its pipes
+  // (tree and all), its output tails flushed for the message, its pipes
   // released and its tmpDir removed — THEN the caller sees the error. A
   // boot that threw without killing left a live server nobody referenced.
   const fail = async (err) => {
+    // Had the server exited on its own? A server that dies takes its
+    // connections with it, and the request of ours that failed for it gets
+    // here some milliseconds ahead of the exit: that is waited for.
+    await Promise.race([procExited, sleepThenTurn(EXIT_NEWS_MS)]);
+    // And it is read BEFORE the kill. killTree() ends the child as well, and
+    // that exit is the harness's own doing (code 1 on Windows, where taskkill
+    // ends it): a server that merely was not ready in time used to be
+    // reported as "server exited with code 1", which reads as a boot crash
+    // and names neither the timeout nor what the server was doing.
+    const exitedOnItsOwn = exitedEarly;
     killTree(proc);
-    await flushStderr();
+    await flushOutput();
     release(proc);
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    throw exitedEarly ? new Error(exitedEarly + stderrTail()) : err;
+    throw exitedOnItsOwn ? new Error(exitedOnItsOwn + outputTail()) : withOutput(err, outputTail());
   };
 
   try {
-    await waitForReady(baseUrl, { getExitError: () => exitedEarly });
+    await waitForReady(baseUrl, { timeoutMs: readyTimeoutMs, getExitError: () => exitedEarly });
   } catch (err) {
     await fail(err);
   }
@@ -487,7 +580,7 @@ export async function startServer(opts = {}) {
     });
     if (!r.ok) {
       const msg = await r.text();
-      throw new Error(`failed to create user "${u.username}": ${r.status} ${msg}${stderrTail()}`);
+      throw new Error(`failed to create user "${u.username}": ${r.status} ${msg}`);
     }
   }
   } catch (err) {

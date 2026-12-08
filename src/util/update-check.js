@@ -54,8 +54,10 @@
 // keep `current` off held versions (enforceHold — the belt to the
 // launcher's suspenders), and drop entries once a version >= them boots:
 // the fixed release supersedes the hold, and a hand-re-applied version
-// that boots proves its hold stale. The admin settings expose clearHold as
-// the manual override.
+// that boots proves its hold stale. Only the managed install's own boot is
+// that proof (ownsBootRecords): the hold file sits in a data home every
+// other instance of this user shares. The admin settings expose clearHold
+// as the manual override.
 import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
@@ -66,6 +68,7 @@ import { writeJsonAtomic } from './atomic-json.js';
 import { downloadToFile, computeFileChecksum } from './ffmpeg-bootstrap.js';
 import { appRoot, isBunStandalone, userDataHome, underSystemPrefix } from './esm-helpers.js';
 import { VERSION_RE, compareVersions, parseBundleName, HOLD_FILE, readHoldEntries } from './update-shared.js';
+import { findManagedContext } from './boot-watchdog.js';
 import packageJson from '../../package.json' with { type: 'json' };
 
 // The pure halves live in update-shared.js so the pre-boot headless guard
@@ -220,6 +223,37 @@ export function backgroundStageWanted({ method, mode, notifyOnly, skipped, held,
 // an explicit click.
 export function autoAppliesUnasked(method) {
   return method === 'managed' || method === 'inno';
+}
+
+// Whose boot counts for the boot-failure records in the data home. A hold
+// (update-hold.json) is only ever written for a script-managed install: by
+// the launcher's watchdog (rust-launcher/src/rollback.rs) and by the
+// headless boot guard (boot-watchdog.js), each of which acts on a managed
+// layout and nothing else. So "a version >= the held one is running" says
+// the held release was fixed, or boots after all, only when the running
+// server IS that install.
+//
+// The data home is shared by every instance this user runs: a development
+// checkout, a docker exec, a second portable copy and every server the test
+// suite starts read the same file, and none of them booted the bundle that
+// failed. Such a server used to drop the hold 30 s after it came up, which
+// left the installed copy's next daily check free to stage the failed
+// release again. The same reasoning keeps writeStatus() to the
+// launcher-supervised instance.
+//
+// The headless guard's attempt count (boot-attempts.json, boot-watchdog.js)
+// is the same case: only the guard writes it, for a managed layout, and a
+// listen acknowledges a boot only of that install. Any server that listened
+// used to clear it, which threw away the crashed boots counted so far.
+//
+// Managed as EITHER detector sees it, so that no managed install loses
+// anything it did before. The updater's (detectInstallMethod) knows the
+// macOS ~/Applications copy, which the guard's geometry walk does not; the
+// guard's (findManagedContext) acts on a managed layout inside a container,
+// which the updater calls docker before it looks at geometry. Pure, like
+// the tables above; isBootRecordOwner() is the wiring.
+export function ownsBootRecords({ method, guardManaged = false }) {
+  return method === 'managed' || guardManaged === true;
 }
 
 // ── Module state ────────────────────────────────────────────────────────────
@@ -383,7 +417,10 @@ function refreshHolds() {
 // NEWER than the running one are the active ones and stay. Called from
 // doCheck — which fires no earlier than the post-listen boot check, so a
 // crash-during-boot can never clear the very hold that protects against it.
+// Only for the managed install (ownsBootRecords): any other instance reads
+// the holds and leaves the file as it found it.
 async function pruneHolds() {
+  if (!isBootRecordOwner()) { return; }
   const holds = readHolds();
   if (!holds.length) { return; }
   const keep = holds.filter((h) => compareVersions(state.current, h.version) < 0);
@@ -500,6 +537,23 @@ function detectInstall() {
     state.method = _install.method;
   }
   return _install;
+}
+
+// ownsBootRecords for this process. Asked by pruneHolds, and by server.js
+// before a listen acknowledges the boot (markBootOk in boot-watchdog.js).
+// A layout the guard cannot read is an answer, not a throw: server.js asks
+// from its listen callback, where the updater's answer is the one setup()
+// already cached. The two detectors' answers are parameters for the unit
+// tests only.
+export function isBootRecordOwner({ method = detectInstall().method, guard = findManagedContext } = {}) {
+  let guardManaged = false;
+  try {
+    guardManaged = guard() !== null;
+  } catch (err) {
+    // As in the guard itself: a layout that cannot be read is not ours.
+    winston.warn(`[update] Could not look for a managed layout: ${err.message}`);
+  }
+  return ownsBootRecords({ method, guardManaged });
 }
 
 // ── Checking ────────────────────────────────────────────────────────────────

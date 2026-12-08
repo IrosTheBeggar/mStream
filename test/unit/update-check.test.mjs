@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import winston from 'winston';
 import {
   compareVersions,
   validateManifest,
@@ -9,6 +13,8 @@ import {
   backgroundStageWanted,
   autoAppliesUnasked,
   isIdle,
+  ownsBootRecords,
+  isBootRecordOwner,
 } from '../../src/util/update-check.js';
 
 // ── isIdle ───────────────────────────────────────────────────────────────────
@@ -322,6 +328,84 @@ test('auto mode applies managed and inno on its own, never a pkg', () => {
   assert.equal(autoAppliesUnasked('pkg'), false);
   for (const method of ['deb-rpm', 'docker', 'npm-source', 'portable', null]) {
     assert.equal(autoAppliesUnasked(method), false, String(method));
+  }
+});
+
+// ── ownsBootRecords ─────────────────────────────────────────────────────────
+// Whose boot counts for the boot-failure records in the data home: the holds
+// (update-hold.json) and the headless guard's attempt count
+// (boot-attempts.json). Everything that writes them acts on a managed layout
+// only, and the files sit in a data home every instance of the user shares:
+// a source run or a portable copy that boots a newer version, or listens,
+// says nothing about the bundle that failed. inno and pkg installs download
+// updates too, but nothing ever writes either file for them. (End to end:
+// test/integration/update-hold-prune.test.mjs and boot-attempts-owner.test.mjs.)
+
+const OTHER_METHODS = ['inno', 'pkg', 'deb-rpm', 'docker', 'npm-source', 'portable', null];
+
+test('only the script-managed install owns the boot-failure records', () => {
+  assert.equal(ownsBootRecords({ method: 'managed' }), true);
+  for (const method of OTHER_METHODS) {
+    assert.equal(ownsBootRecords({ method }), false, String(method));
+    assert.equal(ownsBootRecords({ method, guardManaged: false }), false, String(method));
+  }
+});
+
+// The two detectors disagree at the edges, and an install that either calls
+// managed keeps what it did before. The updater's knows the macOS
+// ~/Applications copy, where the guard's geometry walk finds nothing; the
+// guard's acts on a managed layout inside a container, which the updater
+// calls docker before it looks at geometry.
+test('managed as the updater sees it, or as the boot guard does', () => {
+  assert.equal(ownsBootRecords({ method: 'managed', guardManaged: false }), true, 'the updater alone');
+  assert.equal(ownsBootRecords({ method: 'managed', guardManaged: true }), true, 'both');
+  for (const method of OTHER_METHODS) {
+    assert.equal(ownsBootRecords({ method, guardManaged: true }), true, `the guard alone: ${String(method)}`);
+  }
+});
+
+// The wiring pruneHolds and server.js ask. A source run can never be
+// managed for the guard without being managed for the updater too (both
+// take MSTREAM_UPDATE_ROOT), so the guard's leg has no server test: this is
+// the one that would notice if its answer stopped being passed on.
+test('isBootRecordOwner asks both detectors, and a layout it cannot read is not ours', () => {
+  const nothing = () => null;
+  const layout = () => ({ root: '/srv/mstream', currentVersion: '6.22.0', key: 'linux-x64' });
+  const unreadable = () => { throw new Error('EIO: i/o error, readlink'); };
+
+  assert.equal(isBootRecordOwner({ method: 'npm-source', guard: nothing }), false);
+  assert.equal(isBootRecordOwner({ method: 'managed', guard: nothing }), true, 'the updater alone');
+  assert.equal(isBootRecordOwner({ method: 'docker', guard: layout }), true, 'the guard alone');
+  assert.equal(isBootRecordOwner({ method: 'managed', guard: layout }), true, 'both');
+  // Asked from the listen callback: an answer, never a throw. It logs the
+  // cause, which a silent transport keeps out of the test output.
+  const quiet = new winston.transports.Console({ silent: true });
+  winston.add(quiet);
+  try {
+    assert.equal(isBootRecordOwner({ method: 'portable', guard: unreadable }), false);
+    assert.equal(isBootRecordOwner({ method: 'managed', guard: unreadable }), true);
+  } finally {
+    winston.remove(quiet);
+  }
+});
+
+// With nothing injected the guard's leg is the boot guard's own detector,
+// which reads this process's environment: a managed root there, with
+// `current` on a bundle, is a yes even for a method the updater calls docker.
+test('isBootRecordOwner with no guard injected asks the boot guard\'s findManagedContext', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-owner-')));
+  const bundle = path.join(root, 'mStream-6.22.0-linux-x64');
+  fs.mkdirSync(bundle);
+  fs.symlinkSync(bundle, path.join(root, 'current'), process.platform === 'win32' ? 'junction' : 'dir');
+  const inherited = process.env.MSTREAM_UPDATE_ROOT;
+  try {
+    delete process.env.MSTREAM_UPDATE_ROOT;
+    assert.equal(isBootRecordOwner({ method: 'docker' }), false, 'a source run with no managed root');
+    process.env.MSTREAM_UPDATE_ROOT = root;
+    assert.equal(isBootRecordOwner({ method: 'docker' }), true, 'the guard finds the layout');
+  } finally {
+    if (inherited === undefined) { delete process.env.MSTREAM_UPDATE_ROOT; } else { process.env.MSTREAM_UPDATE_ROOT = inherited; }
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

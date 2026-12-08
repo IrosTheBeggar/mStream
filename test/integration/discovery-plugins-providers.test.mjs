@@ -90,7 +90,7 @@ describe('discovery plug-ins — Deezer, iTunes, federation-play', () => {
       extraConfig: { federation: { enabled: true } },
     });
     // A paired peer for federation-play — the row is all the plug-in reads.
-    const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const db = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
       db.prepare("INSERT INTO federation_peers (id, name, endpoint_ticket, api_key) VALUES (7, 'Peer F', 'ticket-not-used', 'fedk_test')").run();
     } finally { db.close(); }
