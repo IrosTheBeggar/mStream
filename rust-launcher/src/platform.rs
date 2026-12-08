@@ -311,12 +311,11 @@ pub enum PlayerPage {
     /// one-player rule (paths::desktop_player_lock): the player holds an
     /// exclusive lock on that file for its lifetime, so the launcher can
     /// tell an open player from a closed one before it opens another —
-    /// None for a player release without the flag. `serve_port` is the
-    /// control face's port (paths::rust_player_port): the GUI hosts the
-    /// server-audio control API there, always, and the server takes it up
-    /// while autoBootServerAudio is on, so the machine has one player —
-    /// None for a release without the face.
-    Player { instance_lock: Option<std::path::PathBuf>, serve_port: Option<u16> },
+    /// None for a player release without the flag. (The launcher used to
+    /// pass `--serve-port` here as well, so that the server could take the
+    /// open player for its Server Audio engine. Server Audio is gone, and
+    /// the player is told to host nothing.)
+    Player { instance_lock: Option<std::path::PathBuf> },
 }
 
 impl PlayerPage {
@@ -343,16 +342,7 @@ impl PlayerPage {
     /// has one (the Player variant of a player that takes it).
     fn instance_lock(&self) -> Option<&std::path::Path> {
         match self {
-            PlayerPage::Player { instance_lock, .. } => instance_lock.as_deref(),
-            _ => None,
-        }
-    }
-    /// The port a `--serve-port <port>` pair carries, when this launch has
-    /// one (the Player variant of a player whose GUI hosts the control
-    /// face). Rides after the lock pair, before the server flag.
-    fn serve_port(&self) -> Option<u16> {
-        match self {
-            PlayerPage::Player { serve_port, .. } => *serve_port,
+            PlayerPage::Player { instance_lock } => instance_lock.as_deref(),
             _ => None,
         }
     }
@@ -1407,7 +1397,7 @@ fn player_shell_words(page: &PlayerPage, player_bin: &std::path::Path, server_ur
 /// One word of a player launch's argv after the binary. `data` marks the
 /// words that come from outside this code — the lock's path, the server's
 /// URL — which the sh line single-quotes; the rest are the page's static
-/// words, flags and port numbers, which never need it.
+/// words and flags, which never need it.
 struct PlayerWord {
     text: std::ffi::OsString,
     // Read by the sh line only; Windows hosts take argv elements.
@@ -1418,10 +1408,9 @@ struct PlayerWord {
 /// THE argv of a player launch, after the binary — shared by every route
 /// so they cannot drift: the sh line (macOS .command, Linux chain), wt.exe,
 /// the conhost fallback, and the window route.
-/// `<page words> [--window] [--instance-lock <path>] [--serve-port <port>]
-/// <server flag> <url>`. `window` adds the one word the window route
-/// differs by, right after the page's own (`gui --window`); every value
-/// is the terminal route's.
+/// `<page words> [--window] [--instance-lock <path>] <server flag> <url>`.
+/// `window` adds the one word the window route differs by, right after the
+/// page's own (`gui --window`); every value is the terminal route's.
 fn player_words(page: &PlayerPage, server_url: &str, window: bool) -> Vec<PlayerWord> {
     let flag = |s: &str| PlayerWord { text: s.into(), data: false };
     let mut words: Vec<PlayerWord> = page.args().into_iter().map(flag).collect();
@@ -1431,10 +1420,6 @@ fn player_words(page: &PlayerPage, server_url: &str, window: bool) -> Vec<Player
     if let Some(lock) = page.instance_lock() {
         words.push(flag("--instance-lock"));
         words.push(PlayerWord { text: lock.as_os_str().to_owned(), data: true });
-    }
-    if let Some(port) = page.serve_port() {
-        words.push(flag("--serve-port"));
-        words.push(flag(&port.to_string()));
     }
     words.push(flag(page.server_flag()));
     words.push(PlayerWord { text: server_url.into(), data: true });
@@ -1452,7 +1437,7 @@ mod page_tests {
 
     /// The desktop player page of a player without the lock flag.
     fn player() -> PlayerPage {
-        PlayerPage::Player { instance_lock: None, serve_port: None }
+        PlayerPage::Player { instance_lock: None }
     }
 
     fn every_page() -> Vec<PlayerPage> {
@@ -1518,7 +1503,7 @@ mod page_tests {
 
     #[test]
     fn the_player_page_carries_the_launchers_instance_lock() {
-        let locked = PlayerPage::Player { instance_lock: Some("/Application Support/mStream/desktop-player.lock".into()), serve_port: None };
+        let locked = PlayerPage::Player { instance_lock: Some("/Application Support/mStream/desktop-player.lock".into()) };
         assert_eq!(
             locked.instance_lock().map(|p| p.to_string_lossy().into_owned()).as_deref(),
             Some("/Application Support/mStream/desktop-player.lock")
@@ -1537,7 +1522,7 @@ mod page_tests {
             );
         }
         // …and as its own argv elements for wt.exe.
-        let page = PlayerPage::Player { instance_lock: Some(r"C:\Users\me\AppData\Local\mStream\desktop-player.lock".into()), serve_port: None };
+        let page = PlayerPage::Player { instance_lock: Some(r"C:\Users\me\AppData\Local\mStream\desktop-player.lock".into()) };
         let wt: Vec<String> = super::wt_invocation(&page, std::path::Path::new(r"C:\m\p.exe"), "http://x:1")
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1549,28 +1534,17 @@ mod page_tests {
     }
 
     #[test]
-    fn the_player_page_carries_the_control_faces_port() {
-        let faced = PlayerPage::Player { instance_lock: Some("/d/desktop-player.lock".into()), serve_port: Some(3333) };
-        assert_eq!(faced.serve_port(), Some(3333));
-        assert_eq!(player().serve_port(), None);
-        for page in [PlayerPage::Setup, PlayerPage::QuickConnect] {
-            assert_eq!(page.serve_port(), None, "{page:?}");
+    fn no_route_tells_the_player_to_host_a_control_face() {
+        // `--serve-port <port>` made the open player the engine of the
+        // server's Server Audio. That is gone: with a lock or without, in a
+        // terminal or in a window of its own, the pair is not there.
+        for page in [player(), PlayerPage::Player { instance_lock: Some("/d/desktop-player.lock".into()) }] {
+            for window in [false, true] {
+                let words: Vec<String> =
+                    super::player_argv(&page, "http://x:1", window).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                assert!(!words.iter().any(|w| w.contains("serve-port")), "{page:?}: {words:?}");
+            }
         }
-        // After the lock pair, before the server flag — on the sh line…
-        #[cfg(unix)]
-        assert_eq!(
-            super::player_shell_words(&faced, std::path::Path::new("/p"), "http://x:1"),
-            "'/p' gui --instance-lock '/d/desktop-player.lock' --serve-port 3333 --bundled-server 'http://x:1'"
-        );
-        // …and as argv elements for wt.exe. The two pairs are independent
-        // (no release has one without the other, but the page does not
-        // know that).
-        let faced_only = PlayerPage::Player { instance_lock: None, serve_port: Some(4444) };
-        let wt: Vec<String> = super::wt_invocation(&faced_only, std::path::Path::new(r"C:\m\p.exe"), "http://x:1")
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(wt[4..], [r"C:\m\p.exe", "gui", "--serve-port", "4444", "--bundled-server", "http://x:1"]);
     }
 
     #[test]
@@ -1639,25 +1613,25 @@ mod page_tests {
 
     #[test]
     fn the_window_route_passes_the_terminal_routes_values_plus_window() {
-        let page = PlayerPage::Player { instance_lock: Some("/Application Support/mStream/desktop-player.lock".into()), serve_port: Some(3333) };
+        let page = PlayerPage::Player { instance_lock: Some("/Application Support/mStream/desktop-player.lock".into()) };
         let argv = |window: bool| -> Vec<String> {
             super::player_argv(&page, "http://localhost:3000", window).iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
         // The terminal route's argv, the one every terminal host runs.
         assert_eq!(
             argv(false),
-            ["gui", "--instance-lock", "/Application Support/mStream/desktop-player.lock", "--serve-port", "3333", "--bundled-server", "http://localhost:3000"]
+            ["gui", "--instance-lock", "/Application Support/mStream/desktop-player.lock", "--bundled-server", "http://localhost:3000"]
         );
         // The window route: the same values, `--window` right after `gui`.
         assert_eq!(
             argv(true),
-            ["gui", "--window", "--instance-lock", "/Application Support/mStream/desktop-player.lock", "--serve-port", "3333", "--bundled-server", "http://localhost:3000"]
+            ["gui", "--window", "--instance-lock", "/Application Support/mStream/desktop-player.lock", "--bundled-server", "http://localhost:3000"]
         );
         let mut without: Vec<String> = argv(true);
         without.retain(|w| w != "--window");
         assert_eq!(without, argv(false), "--window is the only difference");
-        // A player without the lock or the face: still just --window more.
-        let bare = PlayerPage::Player { instance_lock: None, serve_port: None };
+        // A player without the lock: still just --window more.
+        let bare = PlayerPage::Player { instance_lock: None };
         let words: Vec<String> = super::player_argv(&bare, "http://x:1", true).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(words, ["gui", "--window", "--bundled-server", "http://x:1"]);
         // The sh line still quotes exactly the data words (the lock, the
@@ -1665,12 +1639,12 @@ mod page_tests {
         #[cfg(unix)]
         assert_eq!(
             super::player_shell_words(&page, std::path::Path::new("/p"), "http://localhost:3000"),
-            "'/p' gui --instance-lock '/Application Support/mStream/desktop-player.lock' --serve-port 3333 --bundled-server 'http://localhost:3000'"
+            "'/p' gui --instance-lock '/Application Support/mStream/desktop-player.lock' --bundled-server 'http://localhost:3000'"
         );
         // The wizard and Quick Connect take the same route once the player
         // says `window-pages`: `--window` after the page's own word, the
-        // terminal route's `--server <url>`, and never a lock or a port —
-        // a page holds no instance lock and hosts no control face.
+        // terminal route's `--server <url>`, and never a lock: a page
+        // holds no instance lock.
         let url = "http://localhost:3000";
         let page_argv = |page: &PlayerPage, window: bool| -> Vec<String> {
             super::player_argv(page, url, window).iter().map(|a| a.to_string_lossy().into_owned()).collect()
@@ -1681,7 +1655,7 @@ mod page_tests {
         assert_eq!(page_argv(&PlayerPage::QuickConnect, false), ["qr", "--server", url], "the terminal route's argv");
         for page in [PlayerPage::Setup, PlayerPage::QuickConnect] {
             let words = page_argv(&page, true);
-            assert!(!words.iter().any(|w| w == "--instance-lock" || w == "--serve-port" || w == "--bundled-server"), "{page:?}: {words:?}");
+            assert!(!words.iter().any(|w| w == "--instance-lock" || w == "--bundled-server"), "{page:?}: {words:?}");
             let mut without = words.clone();
             without.retain(|w| w != "--window");
             assert_eq!(without, page_argv(&page, false), "{page:?}: --window is the only difference");
@@ -1733,7 +1707,7 @@ mod page_tests {
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let log = dir.join("desktop-player.log");
         std::fs::write(&log, "a previous session's output\n").unwrap();
-        let page = PlayerPage::Player { instance_lock: Some(dir.join("desktop-player.lock")), serve_port: Some(3333) };
+        let page = PlayerPage::Player { instance_lock: Some(dir.join("desktop-player.lock")) };
         let mut child = super::spawn_player_window(&stub, "http://localhost:3000", &page, &log).unwrap();
         let pid = child.id();
         let status = child.wait().unwrap();
@@ -1742,7 +1716,7 @@ mod page_tests {
         assert!(!out.contains("previous session"), "the file is truncated per open: {out}");
         assert!(
             out.contains(&format!(
-                "argv: gui --window --instance-lock {} --serve-port 3333 --bundled-server http://localhost:3000",
+                "argv: gui --window --instance-lock {} --bundled-server http://localhost:3000",
                 dir.join("desktop-player.lock").display()
             )),
             "{out}"
@@ -1768,7 +1742,7 @@ mod page_tests {
         );
         // The desktop player names the server as its bundled one.
         assert_eq!(
-            super::player_shell_words(&PlayerPage::Player { instance_lock: None, serve_port: None }, player, "http://localhost:3000"),
+            super::player_shell_words(&PlayerPage::Player { instance_lock: None }, player, "http://localhost:3000"),
             "'/Application Support/bin/mstream-player' gui --bundled-server 'http://localhost:3000'"
         );
         // A quote inside a path survives as the POSIX '\'' dance.
@@ -1789,7 +1763,7 @@ mod page_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let page = match std::env::var("MSTREAM_DEMO_PAGE").as_deref() {
             Ok("qr") => PlayerPage::QuickConnect,
-            Ok("gui") => PlayerPage::Player { instance_lock: None, serve_port: None },
+            Ok("gui") => PlayerPage::Player { instance_lock: None },
             _ => PlayerPage::Setup,
         };
         let label = format!("{page:?}");
@@ -1813,7 +1787,7 @@ mod tests {
     fn each_page_writes_its_own_command_script() {
         // Distinct script files: no two tray items may clobber each
         // other's .command while both windows are open.
-        let pages = [super::PlayerPage::Setup, super::PlayerPage::QuickConnect, super::PlayerPage::Player { instance_lock: None, serve_port: None }];
+        let pages = [super::PlayerPage::Setup, super::PlayerPage::QuickConnect, super::PlayerPage::Player { instance_lock: None }];
         let names: Vec<String> = pages.iter().map(|p| p.script_name()).collect();
         for (i, a) in names.iter().enumerate() {
             assert!(a.ends_with(".command"), "{a}");
@@ -1822,7 +1796,7 @@ mod tests {
             }
         }
         assert_eq!(super::PlayerPage::QuickConnect.script_name(), "quickconnect-mstream.command");
-        assert_eq!(super::PlayerPage::Player { instance_lock: None, serve_port: None }.script_name(), "player-mstream.command");
+        assert_eq!(super::PlayerPage::Player { instance_lock: None }.script_name(), "player-mstream.command");
     }
 
     #[test]

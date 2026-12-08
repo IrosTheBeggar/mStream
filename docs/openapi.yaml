@@ -112,15 +112,6 @@ tags:
       Last.fm — the link status, similar artists for Auto DJ, and the legacy
       scrobble routes older clients still call. A new client reports its
       plays to `/api/v1/stats/plays` instead.
-  - name: Server Playback
-    description: >-
-      Server-side playback: plays on the sound device of the machine mStream
-      runs on, by proxying to the mstream-player engine (the only backend; it
-      runs when autoBootServerAudio is on). Every route requires the per-user
-      allow_server_audio flag; admins always pass. Every route answers 503
-      while the engine is not running. Files are named by
-      library path ("library/folder/track.mp3") in both directions: no
-      filesystem path is accepted from, or returned to, a client.
   - name: Multiroom
     description: >-
       Synced playback to several speakers at once: the server owns a play
@@ -2059,14 +2050,6 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     NotFound:
       description: Resource not found.
-      content:
-        application/json:
-          schema: { $ref: "#/components/schemas/Error" }
-    ServerAudioUnavailable:
-      description: >-
-        The server-audio engine did not answer: it is not running, or it did
-        not respond in time. Every /api/v1/server-playback route can answer
-        this.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -8573,263 +8556,6 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "405": { $ref: "#/components/responses/AdminLocked" }
 
-  # ── Server Playback (Rust audio proxy) ───────────────────────────────────
-
-  /api/v1/server-playback/pause:
-    post:
-      tags: [Server Playback]
-      summary: Pause playback
-      responses: { "200": { description: Proxied response from the Rust audio server. } }
-  /api/v1/server-playback/resume:
-    post:
-      tags: [Server Playback]
-      summary: Resume playback
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/stop:
-    post:
-      tags: [Server Playback]
-      summary: Stop and clear queue
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/next:
-    post:
-      tags: [Server Playback]
-      summary: Next track
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/previous:
-    post:
-      tags: [Server Playback]
-      summary: Previous track
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/loop:
-    post:
-      tags: [Server Playback]
-      summary: Toggle loop mode
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/seek:
-    post:
-      tags: [Server Playback]
-      summary: Seek
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                position: { type: number, description: "Seconds." }
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/volume:
-    post:
-      tags: [Server Playback]
-      summary: Set volume
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                volume: { type: number, minimum: 0, maximum: 1 }
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/shuffle:
-    post:
-      tags: [Server Playback]
-      summary: Shuffle queue
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/status:
-    get:
-      tags: [Server Playback]
-      summary: Get playback state
-      description: >-
-        The active backend's own status object (playing, paused, position,
-        duration, volume, queue_index, queue_length, shuffle, loop_mode, ...)
-        with three fields added by the proxy that say which backend answered
-        (`backend`, `player`) and which engine (`engine`: `headless` for the
-        one the server spawned, `desktop` for the open desktop player it
-        adopted). `file`, the current track, is a library path like the
-        queue's entries — translated from the headless engine's absolute
-        path, passed through from the desktop player; it is an empty string
-        while nothing is loaded.
-      responses:
-        "200":
-          description: Proxied status.
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-                properties:
-                  file:
-                    type: string
-                    description: Library path of the current track, or "" when idle.
-                  backend:
-                    type: string
-                    nullable: true
-                    enum: [rust, null]
-                    description: "`rust` — the mstream-player engine, the only backend. The field predates the removal of the CLI players and keeps its value."
-                  player:
-                    type: string
-                    nullable: true
-                    description: "`mstream-player`."
-        "503": { $ref: "#/components/responses/ServerAudioUnavailable" }
-  /api/v1/server-playback/queue:
-    get:
-      tags: [Server Playback]
-      summary: Get the current queue
-      description: Absolute paths are translated back to virtual paths.
-      responses:
-        "200":
-          description: Queue.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  queue:
-                    type: array
-                    items: { type: string }
-  /api/v1/server-playback/play:
-    post:
-      tags: [Server Playback]
-      summary: Clear queue and play a file
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [file]
-              properties:
-                file: { type: string, description: "Library path, e.g. `music/Artist/track.mp3`." }
-      responses:
-        "200": { description: Proxied response. }
-        "400":
-          description: Malformed body.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "404":
-          description: >-
-            The path names a library that does not exist or that this user
-            cannot access (the same answer for both, as everywhere else).
-            Judged before the backend is contacted.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "503": { $ref: "#/components/responses/ServerAudioUnavailable" }
-  /api/v1/server-playback/queue/add:
-    post:
-      tags: [Server Playback]
-      summary: Add one file to the queue
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [file]
-              properties:
-                file: { type: string, description: Library path. }
-      responses:
-        "200": { description: Proxied response. }
-        "400":
-          description: Malformed body.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "404":
-          description: >-
-            The path names a library that does not exist or that this user
-            cannot access (the same answer for both, as everywhere else).
-            Judged before the backend is contacted.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "503": { $ref: "#/components/responses/ServerAudioUnavailable" }
-  /api/v1/server-playback/queue/add-many:
-    post:
-      tags: [Server Playback]
-      summary: Add multiple files to the queue
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [files]
-              properties:
-                files:
-                  type: array
-                  items: { type: string, description: Library path. }
-      responses:
-        "200": { description: Proxied response. }
-        "400":
-          description: Malformed body.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "404":
-          description: >-
-            The path names a library that does not exist or that this user
-            cannot access (the same answer for both, as everywhere else).
-            Judged before the backend is contacted.
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "503": { $ref: "#/components/responses/ServerAudioUnavailable" }
-  /api/v1/server-playback/queue/play-index:
-    post:
-      tags: [Server Playback]
-      summary: Jump to a queue index
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [index]
-              properties:
-                index: { type: integer }
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/queue/remove:
-    post:
-      tags: [Server Playback]
-      summary: Remove one track from the queue
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [index]
-              properties:
-                index: { type: integer }
-      responses: { "200": { description: Proxied response. } }
-  /api/v1/server-playback/queue/clear:
-    post:
-      tags: [Server Playback]
-      summary: Clear the queue
-      responses: { "200": { description: Proxied response. } }
-
-  /server-remote:
-    get:
-      tags: [Server Playback]
-      summary: Server-audio webapp
-      description: >-
-        index.html with the browser player swapped for the server-audio
-        client. Sits behind the same auth wall and per-user allow_server_audio
-        gate as the /api/v1/server-playback/* routes.
-      responses:
-        "200":
-          description: HTML.
-          content:
-            text/html:
-              schema: { type: string }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "503":
-          description: No server-audio backend is running (an HTML page with a retry link and how to get one running).
-          content:
-            text/html:
-              schema: { type: string }
-
   # ── YouTube DL ───────────────────────────────────────────────────────────
 
   /api/v1/ytdl:
@@ -9632,8 +9358,6 @@ paths:
                   ssl: { type: object }
                   storage: { type: object }
                   maxRequestSize: { type: string }
-                  autoBootServerAudio: { type: boolean }
-                  rustPlayerPort: { type: integer }
                   adminAccess:
                     type: object
                     properties:
@@ -10042,12 +9766,16 @@ paths:
   /api/v1/admin/config/auto-boot-server-audio:
     post:
       tags: [Admin - Config]
-      summary: Turn server audio on or off
+      summary: What is left of Server Audio's switch
+      deprecated: true
       description: >-
-        true boots the mstream-player engine with the server (fetching the
-        sha256-pinned build on first use where one is published for this
-        platform); false starts nothing. Applied immediately: the engine is
-        stopped, then started again only if the new value says so.
+        Server Audio was removed, and this was its on/off switch. The route
+        is kept for one caller: the terminal player's setup wizard
+        (mstream-player 0.16 and earlier) sends its "server audio" choice
+        here together with its other choices, whichever way the choice went.
+        `false` is answered as done and changes nothing; `true` is refused,
+        in words the wizard shows its user: switching the choice off is how
+        that user gets on. The route goes once the players that send it have.
       requestBody:
         required: true
         content:
@@ -10059,61 +9787,11 @@ paths:
                 autoBootServerAudio: { type: boolean }
       responses:
         "200": { $ref: "#/components/responses/EmptySuccess" }
-        "405": { $ref: "#/components/responses/AdminLocked" }
-
-  /api/v1/admin/config/rust-player-port:
-    post:
-      tags: [Admin - Config]
-      summary: Set the Rust audio server port
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [rustPlayerPort]
-              properties:
-                rustPlayerPort: { type: integer, minimum: 1, maximum: 65535 }
-      responses:
-        "200": { $ref: "#/components/responses/EmptySuccess" }
-        "405": { $ref: "#/components/responses/AdminLocked" }
-
-  /api/v1/admin/server-audio/info:
-    get:
-      tags: [Admin - Config]
-      summary: Is the server-audio engine running?
-      responses:
-        "200":
-          description: Engine status.
+        "400":
+          description: "`autoBootServerAudio` was true (`Server Audio is no longer part of mStream. Turn it off to continue.`), or the body is not that one boolean: a request with no body is refused as an empty one is."
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  backend:
-                    type: string
-                    nullable: true
-                    enum: [rust, null]
-                    description: "`rust` while the mstream-player engine is running, null otherwise."
-                  player:
-                    type: string
-                    nullable: true
-                    description: "`mstream-player` while the engine is running, null otherwise."
-                  engine:
-                    type: string
-                    nullable: true
-                    enum: [headless, desktop, null]
-                    description: >-
-                      Which face answers: `headless` for the engine this server
-                      spawned, `desktop` for the open desktop player it adopted
-                      (the tray launcher's "Open mStream Player" on this machine,
-                      while autoBootServerAudio is on), null while none is up.
-                  binaryFetchable:
-                    type: boolean
-                    description: >-
-                      Whether a missing mstream-player binary can be downloaded for
-                      this platform. npm and source installs fetch it on the first
-                      autoBoot; musl hosts have no build and report false.
+              schema: { $ref: "#/components/schemas/Error" }
         "405": { $ref: "#/components/responses/AdminLocked" }
 
   /api/v1/admin/config/secret:

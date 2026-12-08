@@ -306,9 +306,6 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
  * @param {string}  [opts.execPath]                Runtime to spawn the server with
  *                                                 (default: this Node). The supervision
  *                                                 suite's bun legs pass 'bun'.
- * @param {number}  [opts.rustPlayerPort]          Override config.rustPlayerPort so tests
- *                                                 can point the server-playback proxy
- *                                                 at a stub.
  * @param {Object[]} [opts.users]                  Users to create after boot (PUT
  *   /api/v1/admin/users while the server is still in public-access mode).
  *   Each entry: { username, password, admin?, vpaths? }.
@@ -319,7 +316,6 @@ export async function startServer(opts = {}) {
     browseMode    = 'dirs',
     dlnaShareUserData,
     dlnaPort,
-    rustPlayerPort,
     waitForScan   = true,
     readyTimeoutMs = READY_TIMEOUT_MS,
     port: namedPort,
@@ -365,7 +361,6 @@ export async function startServer(opts = {}) {
       ...(dlnaShareUserData != null ? { shareUserData: dlnaShareUserData } : {}),
       ...(dPort != null ? { port: dPort } : {}),
     },
-    ...(rustPlayerPort != null ? { rustPlayerPort } : {}),
     folders: {
       testlib: { root: musicDir },
       ...Object.fromEntries(

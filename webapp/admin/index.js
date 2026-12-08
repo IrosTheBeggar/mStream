@@ -44,9 +44,6 @@ const ADMINDATA = (() => {
   // server settings
   module.serverParams = {};
   module.serverParamsUpdated = { ts: 0 };
-  // server audio: whether the mstream-player engine is running
-  module.serverAudioInfo = { backend: null, player: null };
-  module.serverAudioInfoUpdated = { ts: 0 };
   // transcoding
   module.transcodeParams = {};
   module.transcodeParamsUpdated = { ts: 0 };
@@ -248,18 +245,6 @@ const ADMINDATA = (() => {
       console.error('failed to load server config', err);
     }
     module.serverParamsUpdated.ts = Date.now();
-  }
-
-  module.getServerAudioInfo = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET',
-        url: `${API.url()}/api/v1/admin/server-audio/info`
-      });
-      module.serverAudioInfo.backend = res.data.backend;
-      module.serverAudioInfo.player = res.data.player;
-      module.serverAudioInfoUpdated.ts = Date.now();
-    } catch (_err) {}
   }
 
   module.getTranscodeParams = async () => {
@@ -547,7 +532,6 @@ ADMINDATA.getFolders();
 ADMINDATA.getUsers();
 ADMINDATA.getDbParams();
 ADMINDATA.getServerParams();
-ADMINDATA.getServerAudioInfo();
 ADMINDATA.getDlnaParams();
 ADMINDATA.getIroh();
 ADMINDATA.getTorrentParams();
@@ -1069,10 +1053,6 @@ const usersView = Vue.component('users-view', {
       makeAdmin: Object.keys(ADMINDATA.users).length === 0 ? true : false,
       allowMkdir: true,
       allowUpload: true,
-      // Opt-in per user. Admins bypass the gate anyway; everyone else
-      // starts without /api/v1/server-playback access and gets it only
-      // when the operator ticks the box explicitly.
-      allowServerAudio: false,
       submitPending: false,
       selectInstance: null,
       // Master-detail state: which user the detail panel shows ('' =
@@ -1161,10 +1141,6 @@ const usersView = Vue.component('users-view', {
                             <input type="checkbox" :checked="users[selectedUser].allowUpload !== false" v-on:change="saveAccess('allowUpload', $event.target.checked)"/>
                             <span>{{ t('admin.modal.uploadFiles') }}</span>
                           </label></div>
-                          <div class="pad-checkbox"><label>
-                            <input type="checkbox" :checked="users[selectedUser].allowServerAudio !== false" v-on:change="saveAccess('allowServerAudio', $event.target.checked)"/>
-                            <span>Allow Server Audio</span>
-                          </label></div>
                         </div>
                       </div>
                       <div style="margin-top: auto; border-top: 1px solid #e0e0e0; padding-top: 12px; font-size: 12px;">
@@ -1206,10 +1182,6 @@ const usersView = Vue.component('users-view', {
                       <div class="pad-checkbox"><label>
                         <input type="checkbox" v-model="allowUpload"/>
                         <span>{{ t('admin.users.allowUpload') }}</span>
-                      </label></div>
-                      <div class="pad-checkbox"><label>
-                        <input type="checkbox" v-model="allowServerAudio"/>
-                        <span>Allow Server Audio</span>
                       </label></div>
                     </div>
                     <!-- <div class="col s12 m6">
@@ -1322,9 +1294,10 @@ const usersView = Vue.component('users-view', {
           this.libsSaving = false;
         }
       },
-      // One checkbox flip saves the whole access set (the API takes all
-      // four together, same as the old access modal). Mirrors the
-      // modal's defaults: a missing allow* field means true.
+      // One checkbox flip saves the whole access set (the API takes the
+      // set as one, same as the old access modal). Mirrors the modal's
+      // defaults for what this page shows: a missing allowMkdir or
+      // allowUpload means true.
       saveAccess: async function(field, value) {
         const u = this.users[this.selectedUser];
         const payload = {
@@ -1332,7 +1305,12 @@ const usersView = Vue.component('users-view', {
           admin: u.admin === true,
           allowMkdir: u.allowMkdir !== false,
           allowUpload: u.allowUpload !== false,
-          allowServerAudio: u.allowServerAudio !== false
+          // Not on this page: it was Server Audio's permission, and Server
+          // Audio is gone. The server keeps the flag (it is to become the
+          // permission for a speaker that is not the account's own) and
+          // reads one that a request does not name as "off", so what the
+          // server held when this page loaded is sent back as it is.
+          allowServerAudio: u.allowServerAudio === true
         };
         payload[field] = value;
         try {
@@ -1416,8 +1394,7 @@ const usersView = Vue.component('users-view', {
             vpaths: Array.from(selected).map(el => el.value),
             admin: this.makeAdmin,
             allowMkdir: this.allowMkdir,
-            allowUpload: this.allowUpload,
-            allowServerAudio: this.allowServerAudio
+            allowUpload: this.allowUpload
           };
           await API.axios({
             method: 'PUT',
@@ -1425,7 +1402,7 @@ const usersView = Vue.component('users-view', {
             data: data
           });
 
-          Vue.set(ADMINDATA.users, this.newUsername, { vpaths: data.vpaths, admin: data.admin, allowMkdir: data.allowMkdir, allowUpload: data.allowUpload, allowServerAudio: data.allowServerAudio });
+          Vue.set(ADMINDATA.users, this.newUsername, { vpaths: data.vpaths, admin: data.admin, allowMkdir: data.allowMkdir, allowUpload: data.allowUpload, allowServerAudio: false });
           const addedName = this.newUsername;
           this.newUsername = '';
           this.newPassword = '';
@@ -1470,17 +1447,8 @@ const advancedView = Vue.component('advanced-view', {
     return {
       params: ADMINDATA.serverParams,
       paramsTS: ADMINDATA.serverParamsUpdated,
-      audioInfo: ADMINDATA.serverAudioInfo,
-      audioInfoTS: ADMINDATA.serverAudioInfoUpdated,
       dbCacheSizeDraft: null
     };
-  },
-  computed: {
-    activePlayerLabel: function() {
-      if (!this.audioInfo.backend) { return 'None'; }
-      if (this.audioInfo.backend === 'rust') { return 'mstream-player'; }
-      return this.audioInfo.player || 'Unknown';
-    }
   },
   template: `
     <div v-if="paramsTS.ts === 0" class="row">
@@ -1558,35 +1526,6 @@ const advancedView = Vue.component('advanced-view', {
                       <td><b>{{ t('admin.settings.trustProxy') }}</b> {{ params.trustProxy === true ? t('admin.settings.enabled') : t('admin.settings.disabled') }}</td>
                       <td>
                         [<a v-on:click="toggleTrustProxy()">{{ t('admin.settings.edit') }}</a>]
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          <div class="col s12">
-            <div class="card">
-              <div class="card-content">
-                <span class="card-title">{{ t('admin.settings.serverAudio') }}</span>
-                <table>
-                  <tbody>
-                    <tr>
-                      <td><b>{{ t('admin.settings.autoBoot') }}</b> {{ params.autoBootServerAudio ? t('admin.settings.enabled') : t('admin.settings.disabled') }}</td>
-                      <td>
-                        [<a v-on:click="toggleAutoBootServerAudio()">{{ t('admin.settings.edit') }}</a>]
-                      </td>
-                    </tr>
-                    <tr>
-                      <td><b>{{ t('admin.settings.rustPlayerPort') }}</b> {{params.rustPlayerPort}}</td>
-                      <td>
-                        [<a v-on:click="openModal('edit-rust-player-port-modal')">{{ t('admin.settings.edit') }}</a>]
-                      </td>
-                    </tr>
-                    <tr>
-                      <td><b>Active player:</b> {{ activePlayerLabel }}</td>
-                      <td>
-                        [<a v-on:click="refreshServerAudioInfo()">refresh</a>]
                       </td>
                     </tr>
                   </tbody>
@@ -1863,9 +1802,6 @@ const advancedView = Vue.component('advanced-view', {
         ]
       });
     },
-    refreshServerAudioInfo: function() {
-      ADMINDATA.getServerAudioInfo();
-    },
     toggleDbSynchronous: async function() {
       const next = (this.params.dbSynchronous === 'NORMAL') ? 'FULL' : 'NORMAL';
       try {
@@ -1982,49 +1918,6 @@ const advancedView = Vue.component('advanced-view', {
         ]
       });
     },
-    toggleAutoBootServerAudio: function() {
-      iziToast.question({
-        timeout: 20000,
-        close: false,
-        overlayClose: true,
-        overlay: true,
-        displayMode: 'once',
-        id: 'question',
-        zindex: 99999,
-        layout: 2,
-        maxWidth: 600,
-        title: `<b>${this.params.autoBootServerAudio ? t('admin.settings.disableAutoBoot') : t('admin.settings.enableAutoBoot')}</b>`,
-        message: t('admin.settings.autoBootHint'),
-        position: 'center',
-        buttons: [
-          [`<button><b>${this.params.autoBootServerAudio ? t('admin.settings.disableButton') : t('admin.settings.enableButton')}</b></button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-            API.axios({
-              method: 'POST',
-              url: `${API.url()}/api/v1/admin/config/auto-boot-server-audio`,
-              data: { autoBootServerAudio: !this.params.autoBootServerAudio }
-            }).then(() => {
-              Vue.set(ADMINDATA.serverParams, 'autoBootServerAudio', !this.params.autoBootServerAudio);
-              setTimeout(() => ADMINDATA.getServerAudioInfo(), 500);
-              iziToast.success({
-                title: t('admin.settings.updated'),
-                position: 'topCenter',
-                timeout: 3500
-              });
-            }).catch(() => {
-              iziToast.error({
-                title: t('admin.settings.failed'),
-                position: 'topCenter',
-                timeout: 3500
-              });
-            });
-          }, true],
-          [`<button>${t('admin.folders.goBack')}</button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-          }],
-        ]
-      });
-    }
   }
 });
 
@@ -11078,67 +10971,6 @@ const nullModal = Vue.component('null-modal', {
   template: '<div>NULL MODAL ERROR: How did you get here?</div>'
 });
 
-const editRustPlayerPortModal = Vue.component('edit-rust-player-port-modal', {
-  data() {
-    return {
-      params: ADMINDATA.serverParams,
-      submitPending: false,
-      currentPort: ADMINDATA.serverParams.rustPlayerPort
-    };
-  },
-  template: `
-    <form @submit.prevent="updatePort">
-      <div class="modal-content">
-        <h4>{{ t('admin.modal.changeRustPort') }}</h4>
-        <div class="input-field">
-          <input v-model="currentPort" id="edit-rust-port" required type="number" min="1" max="65535">
-          <label for="edit-rust-port">{{ t('admin.modal.rustPort') }}</label>
-        </div>
-        <blockquote>
-          {{ t('admin.modal.nextBoot') }}
-        </blockquote>
-      </div>
-      <div class="modal-footer">
-        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
-        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
-          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
-        </button>
-      </div>
-    </form>`,
-  mounted: function () {
-    M.updateTextFields();
-  },
-  methods: {
-    updatePort: async function() {
-      try {
-        this.submitPending = true;
-        await API.axios({
-          method: 'POST',
-          url: `${API.url()}/api/v1/admin/config/rust-player-port`,
-          data: { rustPlayerPort: Number(this.currentPort) }
-        });
-
-        Vue.set(ADMINDATA.serverParams, 'rustPlayerPort', Number(this.currentPort));
-
-        M.Modal.getInstance(document.getElementById('admin-modal')).close();
-        iziToast.success({
-          title: t('admin.settings.updated'),
-          position: 'topCenter',
-          timeout: 3500
-        });
-      } catch(err) {
-        iziToast.error({
-          title: t('admin.modal.portFailed'),
-          position: 'topCenter',
-          timeout: 3500
-        });
-      }
-
-      this.submitPending = false;
-    }
-  }
-});
-
 const editLogBufferSizeModal = Vue.component('edit-log-buffer-size-modal', {
   data() {
     return {
@@ -11873,7 +11705,6 @@ const modVM = new Vue({
     'federation-edit-limits-modal': federationEditLimitsModal,
     'federation-request-accept-modal': federationRequestAcceptModal,
     'federation-request-compose-modal': federationRequestComposeModal,
-    'edit-rust-player-port-modal': editRustPlayerPortModal,
     'edit-album-art-services-modal': editAlbumArtServicesModal,
     'edit-log-buffer-size-modal': editLogBufferSizeModal,
     'backup-history-modal': backupHistoryModal,

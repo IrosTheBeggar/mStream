@@ -54,9 +54,11 @@ const NO_YTDLP = fileURLToPath(new URL('./no-yt-dlp-for-test-servers', import.me
 // log for those.
 //
 // MSTREAM_SIDECAR_BASE, MSTREAM_PLAYER_BASE. With no sidecar or player binary
-// on disk, a suite that turns on discoveryP2p or server audio would have the
-// server fetch the manifest-pinned build from the real release mid-test. The
-// stack degrades exactly as it does for a missing binary instead.
+// on disk, a suite that turns on discoveryP2p would have the server fetch
+// the manifest-pinned build from the real release mid-test. The stack
+// degrades exactly as it does for a missing binary instead. (Nothing in the
+// server fetches the player since Server Audio went; its base is pointed
+// away all the same, for whatever asks for it next.)
 //
 // MSTREAM_RELEASE_BASE. Not an installer, and the same kind of thing: a
 // server still up 30 s after boot asks the release feed for mStream's own

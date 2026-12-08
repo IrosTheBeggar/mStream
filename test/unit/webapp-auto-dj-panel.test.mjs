@@ -254,7 +254,7 @@ const FNS = ['escapeHtml', 'moodLevel', 'moodFilterBody', 'moodPanelHtml', 'auto
 //   sources  the genres answer's { tag, model } (absent by default: a
 //            server older than the kinds)
 //   djOn     MSTREAMPLAYER.playerStats.autoDJ
-//   noHooks  a player without onAutoDj / fillBareSeeds (server-audio mode)
+//   noHooks  a player without onAutoDj / fillBareSeeds (m.js asks before it calls them)
 function makeSandbox({ server = {}, lastfm = true, genres = ['Rock', 'Jazz'], sources, djOn = false, noHooks = false } = {}) {
   const dom = makeDom();
   const opened = [];
@@ -961,8 +961,8 @@ describe('the Auto DJ panel: Start/Stop', () => {
     assert.equal(sb.dom.renders(), 1);
     // drawn with the DJ on
     assert.match(draw(sb, { djOn: true }), /<button type="button" class="autodj-toggle on" id="autodj-main-btn">autoDJ\.btnStop<\/button>/);
-    // server-audio mode's player has no hooks: the panel still draws and
-    // its own press still flips the label
+    // a player with no hooks: the panel still draws and its own press
+    // still flips the label
     const plain = makeSandbox({ noHooks: true });
     await plain.S.autoDjPanel();
     plain.dom.els.get('autodj-main-btn').onclick();
@@ -977,7 +977,7 @@ describe('the Auto DJ panel: init and the nav', () => {
     assert.ok(!/clearPlaylist\(\)/.test(init), 'no bare clear left in init');
   });
 
-  test('the Auto DJ nav item is #nav-auto-dj and keeps the onclick server-audio mode hides it by', () => {
+  test('the Auto DJ nav item is #nav-auto-dj and keeps the onclick a group\'s page hides it by', () => {
     const items = [...INDEX.matchAll(/<div ([^>]*onclick="changeView\(autoDjPanel, this\);"[^>]*)>/g)];
     assert.equal(items.length, 1);
     assert.match(items[0][1], /^id="nav-auto-dj" class="local-only side-nav-item my-waves"/);

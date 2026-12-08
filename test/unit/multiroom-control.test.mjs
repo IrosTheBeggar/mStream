@@ -66,7 +66,7 @@ const PAUL = { id: 1, username: 'paul', admin: false, vpaths: ['Music'] };
 const ANNA = { id: 2, username: 'anna', admin: false, vpaths: ['Music'] };
 const ROOT = { id: 3, username: 'root', admin: true, vpaths: ['Music'] };
 // An account that holds the per-user permission the plan names for speakers that are
-// nobody's (today's "server audio" flag). There are no such speakers yet: it gives nothing.
+// nobody's (the flag that was Server Audio's). There are no such speakers yet: it gives nothing.
 const DJ = { id: 4, username: 'dj', admin: false, allow_server_audio: 1, vpaths: ['Music'] };
 // A guest with no invite to any group. Nothing makes one (a guest is made by the wall from an
 // invite: src/api/multiroom-guest.js); should one ever arrive, it is a guest of no group.
@@ -366,7 +366,7 @@ describe('multiroom control: groups', LIMIT, () => {
       assert.deepEqual([commands({ username: 'x', admin }, group), mayPlace({ username: 'x', admin }, speaker)], [false, false], JSON.stringify(admin));
     }
     for (const flag of [1, true]) {
-      assert.equal(mayPlace({ username: 'x', admin: false, allow_server_audio: flag }, speaker), false, 'the server-audio flag places nobody\'s speaker');
+      assert.equal(mayPlace({ username: 'x', admin: false, allow_server_audio: flag }, speaker), false, 'the flag that was Server Audio\'s places nobody\'s speaker');
     }
   });
 });

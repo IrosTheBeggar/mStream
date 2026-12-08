@@ -1214,20 +1214,6 @@ export async function setSSL(cert, key) {
   mStreamServer.reboot();
 }
 
-export async function editAutoBootServerAudio(val) {
-  const loadConfig = await loadFile(config.configFile);
-  loadConfig.autoBootServerAudio = val;
-  await saveFile(loadConfig, config.configFile);
-  config.program.autoBootServerAudio = val;
-}
-
-export async function editRustPlayerPort(val) {
-  const loadConfig = await loadFile(config.configFile);
-  loadConfig.rustPlayerPort = val;
-  await saveFile(loadConfig, config.configFile);
-  config.program.rustPlayerPort = val;
-}
-
 // ── Torrent (UX-layer settings; no daemon connection yet) ───────────────────
 // `client` is the active backend identifier; v1 supports 'disabled' and
 // 'transmission'. `enabledFor` is the access policy: 'all' or 'whitelist'.

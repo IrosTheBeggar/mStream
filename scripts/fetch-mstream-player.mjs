@@ -1,15 +1,16 @@
-// Pre-fetch the mstream-player binary for THIS platform from the release
-// assets pinned by the committed manifest — the offline/airgap/image-build
-// companion to the automatic fetch the server does when autoBootServerAudio
-// is enabled and no binary is present.
+// Fetch the mstream-player binary for THIS platform from the release assets
+// pinned by the committed manifest. The server does not fetch it by itself
+// any more (Server Audio did, on first use, and Server Audio is gone): on an
+// install that is not a binary bundle this is how the player gets there,
+// for the terminal setup wizard and the Quick Connect page.
 //
 // Usage: npm run fetch-mstream-player
 //   (or: node scripts/fetch-mstream-player.mjs)
 //
 // When to use it:
+//   - on an npm or source install that wants the terminal setup wizard
 //   - baking a Docker image that must never download at runtime
-//     (RUN npm run fetch-mstream-player at build time — though note server
-//     audio needs a sound device, which containers rarely have)
+//     (RUN npm run fetch-mstream-player at build time)
 //   - preparing an air-gapped install: run it on a connected machine of the
 //     SAME platform/libc, then carry bin/mstream-player/ across; or point
 //     MSTREAM_PLAYER_BASE at an internal mirror serving the same asset

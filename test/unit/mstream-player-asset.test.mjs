@@ -11,7 +11,7 @@
  *     refused with one line and a non-zero exit unless --allow-prerelease
  *   - bundles take the desktop entry when pinned, else the terminal one,
  *     and stage it under the TERMINAL name either way
- *   - the runtime fetch reads the terminal key only, so desktop keys are
+ *   - the fetch reads the terminal key only, so desktop keys are
  *     inert for npm/source/Docker installs
  *
  * Hermetic: the updater runs against a loopback server standing in for both
@@ -174,9 +174,9 @@ describe('choosePlayerAsset', () => {
 });
 
 describe('the bundler-side strings', () => {
-  test('FileDescription: mStream Player for desktop, mStream Server Audio for terminal', () => {
+  test('FileDescription: mStream Player for desktop, mStream Terminal Player for terminal', () => {
     assert.equal(playerFileDescription('desktop'), 'mStream Player');
-    assert.equal(playerFileDescription('terminal'), 'mStream Server Audio');
+    assert.equal(playerFileDescription('terminal'), 'mStream Terminal Player');
   });
 
   test('the staged line names the family, the source asset and the staged name', () => {
@@ -191,7 +191,7 @@ describe('the bundler-side strings', () => {
   });
 });
 
-describe('the runtime fetch reads the terminal key only', () => {
+describe('the fetch reads the terminal key only', () => {
   let dir;
   before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-player-asset-')); });
   after(() => { fs.rmSync(dir, { recursive: true, force: true }); });

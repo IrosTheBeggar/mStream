@@ -311,7 +311,7 @@ describe('pinned-binary core', () => {
     });
     assert.deepEqual(unpublished.warn, [
       `[p2p-sidecar] no prebuilt binary is published for this platform (${sk}) — the discovery network stays unavailable until one is (bin/p2p-sidecar/README.md has the manual options)`,
-      `[mstream-player] no prebuilt player is published for this platform (${pk}) — server audio is unavailable here (bin/mstream-player/README.md has the manual options)`,
+      `[mstream-player] no prebuilt player is published for this platform (${pk}) — the terminal player is unavailable here (bin/mstream-player/README.md has the manual options)`,
     ]);
 
     // 2. Something on disk has to be replaced — each family says why in its own words.

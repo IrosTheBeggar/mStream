@@ -18,11 +18,11 @@
 # port:
 #   1. player 9.9.9 (has the GUI), a TERMINAL build (its --version answers
 #      one line): the recorded argv is exactly
-#      `gui --instance-lock <data home>/desktop-player.lock --serve-port 3333
+#      `gui --instance-lock <data home>/desktop-player.lock
 #      --bundled-server http://localhost:<port>` (the lock the launcher
-#      hands it; the server's player port, on which its GUI hosts the
-#      control face the server adopts), and launcher.log says which
-#      terminal opened it.
+#      hands it, and nothing else: the launcher used to pass a port for
+#      the player to host Server Audio's control face on, and Server Audio
+#      is gone), and launcher.log says which terminal opened it.
 #   2. player 0.7.0 (predates it): no argv file; the log names the version
 #      gate at boot and the suppressed browser fallback at ServerUp.
 #   3. a player already holds the instance lock: focus, nothing opened.
@@ -251,7 +251,7 @@ echo "== leg 1: player 9.9.9 has the GUI - the desktop player opens =="
 run_leg gui 9.9.9 3874
 wait_for_log "server is up" 45 || { echo "FAIL leg 1: server never came up"; tail -20 "$LOG" 2>/dev/null; exit 1; }
 i=0; while [ $i -lt 30 ] && [ ! -s "$ARGV" ]; do i=$((i + 1)); sleep 1; done
-if [ -s "$ARGV" ] && [ "$(cat "$ARGV")" = "gui --instance-lock $DATA/desktop-player.lock --serve-port 3333 --bundled-server http://localhost:3874" ]; then
+if [ -s "$ARGV" ] && [ "$(cat "$ARGV")" = "gui --instance-lock $DATA/desktop-player.lock --bundled-server http://localhost:3874" ]; then
     echo "PASS the player was started as: $(cat "$ARGV")"
 else
     echo "FAIL player argv: '$(cat "$ARGV" 2>/dev/null)'"; tail -20 "$LOG" 2>/dev/null; fail=1
@@ -329,7 +329,7 @@ else
     echo "FAIL the probe never named a desktop build"; tail -20 "$LOG"; fail=1
 fi
 i=0; while [ $i -lt 30 ] && [ ! -s "$WARGV" ]; do i=$((i + 1)); sleep 1; done
-if [ -s "$WARGV" ] && [ "$(cat "$WARGV")" = "gui --window --instance-lock $DATA/desktop-player.lock --serve-port 3333 --bundled-server http://localhost:3877" ]; then
+if [ -s "$WARGV" ] && [ "$(cat "$WARGV")" = "gui --window --instance-lock $DATA/desktop-player.lock --bundled-server http://localhost:3877" ]; then
     echo "PASS the player was started as: $(cat "$WARGV")"
 else
     echo "FAIL window argv: '$(cat "$WARGV" 2>/dev/null)'"; tail -20 "$LOG" 2>/dev/null; fail=1
@@ -360,7 +360,7 @@ else
     echo "FAIL no exit-3 fallback line"; tail -20 "$LOG"; fail=1
 fi
 i=0; while [ $i -lt 30 ] && [ ! -s "$ARGV" ]; do i=$((i + 1)); sleep 1; done
-if [ -s "$ARGV" ] && [ "$(cat "$ARGV")" = "gui --instance-lock $DATA/desktop-player.lock --serve-port 3333 --bundled-server http://localhost:3878" ]; then
+if [ -s "$ARGV" ] && [ "$(cat "$ARGV")" = "gui --instance-lock $DATA/desktop-player.lock --bundled-server http://localhost:3878" ]; then
     echo "PASS the terminal route ran: $(cat "$ARGV")"
 else
     echo "FAIL terminal argv after the fallback: '$(cat "$ARGV" 2>/dev/null)'"; tail -20 "$LOG" 2>/dev/null; fail=1

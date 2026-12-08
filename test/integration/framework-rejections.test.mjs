@@ -85,7 +85,7 @@ describe('a request body express.json() refuses — sent with NO credentials', (
   });
 
   test('the same on any route: it never gets as far as one', async () => {
-    for (const route of ['/api/v1/server-playback/seek', '/api/v1/playlist/save', '/api/v1/auth/login', '/no/such/route']) {
+    for (const route of ['/api/v1/multiroom/groups/default/seek', '/api/v1/playlist/save', '/api/v1/auth/login', '/no/such/route']) {
       const r = await post(route, '{"position": ');
       assert.equal(r.status, 400, `${route}: ${r.text}`);
       assert.deepEqual(r.body, { error: 'Malformed request body' }, route);

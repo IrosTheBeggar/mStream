@@ -63,8 +63,7 @@ const MSTREAMPLAYER = (() => {
   // and survives a closed tab. A peer track is reported as a peer play (its
   // id + a snapshot of the metadata). The 30-second scrobble-by-filepath
   // timer this replaced is gone: the page is served by the server it
-  // reports to, and every server with this page has the Stats API. Server-
-  // side playback (mstream.server-audio.js) keeps its own legacy scrobble.
+  // reports to, and every server with this page has the Stats API.
   let playSession = null;
   // The queue song object the open session is for (title, art, the
   // `federation` marker): the Auto DJ's Skipped ring is fed from it.

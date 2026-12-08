@@ -1,16 +1,19 @@
 # mstream-player binaries
 
-The server-audio engine (formerly the in-tree `rust-server-audio` crate)
-lives in its own repo —
+The mStream player lives in its own repo —
 [IrosTheBeggar/mstream-terminal-player](https://github.com/IrosTheBeggar/mstream-terminal-player)
-— and is **fetched on first use, not committed to git**. It is one binary
-with two faces: an interactive terminal player, and the headless jukebox
-engine mStream spawns (`mstream-player --port N`, the legacy
-rust-server-audio contract). When `autoBootServerAudio` is enabled and no
-binary is present, the server downloads this platform's build from the
-pinned release into this directory, verifies its SHA256 against the
-committed manifest, and probes that it executes (`--version`) before
-installing it (`src/util/mstream-player-bootstrap.js`).
+— and is **not committed to git**. It is one binary with several faces: an
+interactive terminal player, a desktop player, and the terminal setup
+wizard and Quick Connect page that the server and the launcher point at.
+
+It was also the engine of Server Audio (`mstream-player --port N`), and
+the server fetched it on first use for that. Server Audio is gone, and the
+automatic fetch with it. The release bundles carry the player (below); any
+other install gets it with `npm run fetch-mstream-player`, which downloads
+this platform's build from the pinned release into this directory,
+verifies its SHA256 against the committed manifest, and probes that it
+executes (`--version`) before installing it
+(`src/util/mstream-player-bootstrap.js`).
 
 - `manifest.json` — pins the glibc Linux, macOS, and Windows builds; both
   families (below) once a release carries the desktop one
@@ -28,14 +31,13 @@ writes somewhere other than this directory (neither belongs in a pin PR).
 
 Binary naming convention: `mstream-player-{platform}-{arch}[.exe]`,
 matching Node's `process.platform` / `process.arch`. There is no musl
-build (server audio needs a sound device — not an Alpine-container
-feature), so on musl hosts server audio is unavailable: this engine is
-its only backend.
+build (the player needs a sound device — not an Alpine-container
+feature), so musl hosts have no player.
 
 Release bundles are different: they ship the player staged next to the
 server at build time (and VersionInfo-stamped on Windows), so bundle
-installs never hit this fetch path. It exists for npm, source-checkout,
-and Docker installs.
+installs never need this fetch. It exists for npm, source-checkout, and
+Docker installs.
 
 ## Two families
 
@@ -46,21 +48,20 @@ file name (the committed pin lists only what its release had):
 - **terminal** — `mstream-player-{platform}-{arch}[.exe]`, every platform.
 - **desktop** — `mstream-player-desktop-{platform}-{arch}-raw[.exe]` (macOS,
   x64 Linux, Windows; no arm Linux). A strict CLI superset of the terminal
-  binary — every explicit argument means the same, `--port N` is still the
-  server-audio engine — that also opens the player in its own window when
-  started with no arguments, and prints `features: window` as the second
-  line of `--version`.
+  binary — every explicit argument means the same — that also opens the
+  player in its own window when started with no arguments, and prints
+  `features: window` as the second line of `--version`.
 
 The **binary bundles** (`scripts/build-bun.mjs`: mStream.app, the Windows
 and Linux zips) stage the **desktop** binary when the pin has one for the
 target, else the terminal one, and always under the **terminal file
 name** (`bin/mstream-player/mstream-player-{platform}-{arch}[.exe]`), so
-the launcher, the server's resolver and the bundle checks find it where
-they always have. The bundler logs which family it staged; on Windows its
-FileDescription is `mStream Player` (desktop) or `mStream Server Audio`
+the launcher, the server and the bundle checks find it where they always
+have. The bundler logs which family it staged; on Windows its
+FileDescription is `mStream Player` (desktop) or `mStream Terminal Player`
 (terminal). **Every other install** — npm, a source checkout, Docker — keeps
-the **terminal** binary: the runtime fetch looks up the terminal key only
-and never touches the desktop pins. The package assets of a release (deb,
+the **terminal** binary: the fetch looks up the terminal key only and never
+touches the desktop pins. The package assets of a release (deb,
 rpm, the web tarball, the desktop `.app.zip` / `.zip` / `.tar.gz`, the
 Windows launcher stub) are never pinned.
 
@@ -68,15 +69,10 @@ Windows launcher stub) are never pinned.
 
 The fetch never second-guesses a binary a human put here:
 
-- **Dev builds win outright**: clone the player repo into this checkout as
-  `mstream-terminal-player/` (the directory is gitignored) and
-  `cargo build --release` — the server prefers
-  `mstream-terminal-player/target/release/` over anything in this
-  directory.
 - **Manual placement**: drop a `mstream-player-{platform}-{arch}[.exe]`
-  into this directory and it is used as-is (never auto-updated — only
-  binaries the fetcher installed itself, recorded in `.fetched.json`, are
-  refreshed when the manifest moves).
+  into this directory and it is used as-is (never replaced — only
+  binaries the fetch installed itself, recorded in `.fetched.json`, are
+  refreshed, the next time the fetch is run after the manifest has moved).
 - **Pre-fetch for Docker images / air-gapped installs**:
   `npm run fetch-mstream-player` downloads and verifies this platform's
   binary ahead of time (zero runtime egress afterwards).

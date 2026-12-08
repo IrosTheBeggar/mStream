@@ -21,8 +21,38 @@ removed.
   libraries, playlists, user metadata, and shared playlists into the
   new schema; **track metadata is re-scanned** (the scanner is much
   faster in 6.5).
+- **Jukebox mode and Server Audio are removed.** Multiroom groups take
+  their place (`multiroom.enabled`; `docs/multiroom-plan.md`): the server
+  owns the queue of a group and plays it to the group's speakers in sync.
+  - **Jukebox.** A browser plays a group (the Speakers panel of the web
+    app, or `/group`), and whoever has the group's invite link controls
+    it from a phone, with no account. Gone: the Jukebox item of the
+    sidebar, `/api/v1/jukebox/*`, the WebSocket the playing tab held
+    open, and the old `/remote/<code>` page with its 8-character codes
+    (`/remote/<code>` is the guest's page of a group now, and its codes
+    have 12). A token of an old Jukebox session is refused everywhere.
+  - **Server Audio.** Gone: the `/server-remote` page,
+    `/api/v1/server-playback/*`, `GET /api/v1/admin/server-audio/info`,
+    `POST /api/v1/admin/config/rust-player-port`, the Server Audio card
+    of the admin panel and the settings `autoBootServerAudio` and
+    `rustPlayerPort` (dropped from the config file at the first boot,
+    with one line in the log). The server no longer starts the
+    mstream-player engine, nor fetches the player on first use
+    (`npm run fetch-mstream-player` still does, by hand), and the open
+    desktop player is no longer taken over as the engine: the launcher
+    has stopped passing it `--serve-port`. Playing through the sound
+    card of the machine the server runs on is not in this version; it
+    is to return as a speaker of a group.
+  - **Kept, for older clients.** `POST
+    /api/v1/admin/config/auto-boot-server-audio` still answers, because
+    the terminal player's setup wizard (0.16 and earlier) sends it:
+    `false` is accepted and does nothing, `true` is refused. The
+    per-user Server Audio permission stays in the database and in the
+    admin users API (`allowServerAudio`); nothing asks for it today.
 - **Server audio: the CLI player backends are gone; `autoBootServerAudio`
-  is now a plain on/off switch.** mpv, VLC, MPlayer and MPD are no longer
+  is now a plain on/off switch.** *(Superseded: Server Audio itself was
+  removed later, in the entry above, and with it this switch. What follows
+  is the history of the step before.)* mpv, VLC, MPlayer and MPD are no longer
   used for server-side playback — the mstream-player engine is the only
   backend. `autoBootServerAudio: false` (the default) used to mean "skip
   the engine and use an installed CLI player", so a default-config server
