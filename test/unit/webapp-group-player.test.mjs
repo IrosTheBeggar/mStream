@@ -298,7 +298,7 @@ describe('group player: the browser player\'s interface', LIMIT, () => {
   test('the page hides what a group does not do, and has a visualizer that does nothing', () => {
     const page = bootPage();
     assert.equal(page.styles.length, 1);
-    for (const hidden of ['[onclick*="setupJukeboxPanel"]', '[onclick*="autoDjPanel"]', '[onclick*="setupTranscodePanel"]', 'svg.auto-dj', '#main-overlay', '.rpg', '[onclick*="openPlaybackModal"]', '[onclick*="openLivePlaylistModal"]', '#livePlaylist']) {
+    for (const hidden of ['[onclick*="setupServerAudioPanel"]', '[onclick*="autoDjPanel"]', '[onclick*="setupTranscodePanel"]', 'svg.auto-dj', '#main-overlay', '.rpg', '[onclick*="openPlaybackModal"]', '[onclick*="openLivePlaylistModal"]', '#livePlaylist']) {
       assert.ok(page.styles[0].textContent.includes(hidden), hidden);
     }
     // Every rule of it hides, and says so over whatever the web app's own style sheets say of the same thing.

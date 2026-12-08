@@ -4297,7 +4297,7 @@ function ytdlOpenPanel(opts) {
 
 // The folder the explorer shows, when it is on screen and this server's:
 // '/Music/Daft Punk/', else null. programState alone can't say: Auto DJ,
-// Transcode, Apps, Sonic Path, Jukebox and Config leave it on the explorer
+// Transcode, Apps, Sonic Path, Server Audio and Config leave it on the explorer
 // with the folder they left — but every one of them hides the bar. An
 // open .m3u (onFilePlaylistClick) is a playlist's songs, no folder.
 function ytdlExplorerFolder() {
@@ -4848,8 +4848,8 @@ async function redoDiscoveryPeers() {
 
 // A 403. The entry goes with it (the nav and the panel's link), as the
 // Sonic Path's does. The route says 403 both when discovery went off and
-// to an account with no history here (a federation key, a guest, a
-// jukebox): a fresh ping tells the two apart before the page names one.
+// to an account with no history here (a federation key, a guest): a
+// fresh ping tells the two apart before the page names one.
 async function discoveryOff() {
   const v = discoveryView;
   v.main = { disabled: true };
@@ -9434,60 +9434,18 @@ async function autoDjPanel(opts) {
   }
 }
 
-////////////// Jukebox
-function setupJukeboxPanel() {
-  setBrowserRootPanel(t('panel.jukeboxMode'), false);
+////////////// Server Audio
+// The way to the server-audio player (/server-remote). What is left of the
+// panel that also held the Jukebox, and it goes when Server Audio does.
+// (Its three texts keep the names they had there.)
+function setupServerAudioPanel() {
+  setBrowserRootPanel(t('jukebox.serverAudio'), false);
 
-  let newHtml;
-  if (JUKEBOX.stats.live !== false && JUKEBOX.connection !== false) {
-    newHtml = createJukeboxPanel();
-  } else {
-    newHtml = `
+  document.getElementById('filelist').innerHTML = `
       <div class="pad-6">
-        <h5>${t('jukebox.title')}</h5>
-        <p style="color:#aaa;">${t('jukebox.description')}</p>
-        <input class="btn green" value="${t('jukebox.connect')}" type="button" onclick="connectToJukeBox(this)">
-        <div style="margin-top:28px; padding-top:20px; border-top:1px solid #444;">
-          <h5>${t('jukebox.serverAudio')}</h5>
-          <p style="color:#aaa;">${t('jukebox.serverAudioDescription')}</p>
-          <a class="btn blue" href="/server-remote" target="_blank">${t('jukebox.openServerAudio')}</a>
-        </div>
+        <p style="color:#aaa;">${t('jukebox.serverAudioDescription')}</p>
+        <a class="btn blue" href="./server-remote" target="_blank">${t('jukebox.openServerAudio')}</a>
       </div>`;
-  }
-
-  // Add the content
-  document.getElementById('filelist').innerHTML = newHtml;
-}
-
-function createJukeboxPanel() {
-  if (JUKEBOX.stats.error !== false) {
-    return `<div class="pad-6">${t('error.genericError')}</div>`;
-  }
-
-  let address = '';
-  if(MSTREAMAPI.currentServer.host) {
-    address = `${MSTREAMAPI.currentServer.host}remote/${JUKEBOX.stats.adminCode}`;
-  }else {
-    address = `${window.location.protocol}//${window.location.host}/remote/${JUKEBOX.stats.adminCode}`;
-  }
-
-  // const address = `${window.location.protocol}//${window.location.host}/remote/${JUKEBOX.stats.adminCode}`;
-  return `<div class="autoselect pad-6">
-    <h4>Code: ${JUKEBOX.stats.adminCode}</h4>
-    <h4><a target="_blank" href="${address}">${address}</a><h4>
-    ${qrcodegen.QrCode.encodeText(address, qrcodegen.QrCode.Ecc.MEDIUM).toSvgString(2)}
-    </div>`;
-}
-
-function connectToJukeBox(el) {
-  el.disabled = true;
-  el.style.display = 'none';
-
-  document.getElementById('filelist').innerHTML += getLoadingSvg();
-
-  JUKEBOX.createWebsocket(MSTREAMAPI.currentServer.token, false, () => {
-    setupJukeboxPanel();
-  });
 }
 
 //////////////////////// Local Search
@@ -10055,7 +10013,7 @@ function writeReadOnlyNote() {
 
 // keepGate: `open` — the copy plug-in listed and on, this account allowed
 // to start jobs, a place to put the files (the collection destination view
-// names one; a jukebox session is refused all of it) — and `scopes`, the
+// names one; a guest is refused all of it) — and `scopes`, the
 // copy's scopes as the listing says (song · album · artist · artist-missing
 // · folder): an entry shows only when its own is there. `marks` whether
 // this server keeps plug-in jobs at all (ping's discoveryPlugins: its

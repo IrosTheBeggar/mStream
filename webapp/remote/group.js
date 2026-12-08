@@ -6,7 +6,7 @@
 // from then on this is a group as the page that plays it holds one
 // (alpha/multiroom-core.js createGroup): the state followed, the queue
 // mirrored, a click sent as a request. Beside it, the library of the account
-// that invited, read the way the old jukebox remote read it.
+// that invited, read the way the Jukebox's remote read it before this one.
 //
 // Two parts. createRemote() is the guest and its group. createBrowser() is
 // the library as the page walks through it: which list is shown, what Back

@@ -105,7 +105,6 @@ Em breve!
 
 * O servidor é leve e roda em sistemas de baixa potência, como um Raspberry Pi
 * Transcodificação para conexões lentas
-* Modo Jukebox: controle remotamente a reprodução de um navegador
 * Suporte a DLNA
 * Busca automática de capas de álbuns
 * Backups automáticos em qualquer unidade conectada ao seu servidor

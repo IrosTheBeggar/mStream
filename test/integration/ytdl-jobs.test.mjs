@@ -9,9 +9,11 @@
  *
  * What each failure says (reason exists | too-big | too-long | live |
  * unavailable | null) and that the words never carry a server path; the
- * folder checks; a jukebox session refused at the door. Three accounts: an
- * admin, dana and eli, all on the per-run inbox. Needs the bundled ffmpeg
- * (the tag pass); skipped without it.
+ * folder checks. Three accounts: an admin, dana and eli, all on the per-run
+ * inbox. Needs the bundled ffmpeg (the tag pass); skipped without it. (That
+ * a multiroom group's guest reaches none of it is in
+ * test/integration/multiroom-guest, and the route's own refusal of one in
+ * test/unit/discovery-refuse-guest.)
  */
 
 import { describe, test, before, after } from 'node:test';
@@ -342,27 +344,5 @@ describe('ytdl jobs · per account, with ids, reasons and the name check', { ski
     assert.ok(dana.length >= 8, `${dana.length} jobs`);
     assert.ok(dana.every((j) => j.status !== 'downloading'));
     assert.ok(dana.some((j) => j.status === 'complete') && dana.some((j) => j.status === 'error'));
-  });
-
-  test('a jukebox session token reaches none of it: the owner\'s jobs are not a remote-control guest\'s', async () => {
-    const { default: WebSocket } = await import('ws');
-    const juke = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${server.baseUrl.replace(/^http/, 'ws')}/?token=${danaToken}`);
-      ws.on('message', (m) => { const j = JSON.parse(String(m)); if (j.token) { resolve({ ws, token: j.token }); } });
-      ws.on('error', reject);
-    });
-    try {
-      for (const [method, route, body] of [
-        ['GET', JOBS],
-        ['GET', `/api/v1/ytdl/metadata?url=${encodeURIComponent(yt('one'))}`],
-        ['POST', YTDL, { directory: 'inbox', url: yt('one') }],
-      ]) {
-        const r = await api(juke.token, method, route, body);
-        assert.equal(r.status, 403, `${method} ${route} answered ${r.status}`);
-        assert.match(r.body.error, /jukebox session/);
-      }
-    } finally {
-      juke.ws.terminate();
-    }
   });
 });

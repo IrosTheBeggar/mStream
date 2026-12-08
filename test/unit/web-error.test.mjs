@@ -63,8 +63,8 @@ test('urlForLog hides the value of a token in the query, and nothing else of the
 });
 
 test('urlForLog hides the code of a remote\'s link, which is in the path, and nothing else of the address', () => {
-  // `/remote/<code>` lets in whoever has the code: a guest of a group (twelve characters), a jukebox's
-  // remote (eight). One that was mistyped is nearly the code, and is hidden as the code is.
+  // `/remote/<code>` lets in whoever has the code: a guest of a group (twelve characters). One that was
+  // mistyped is nearly the code, and is hidden as the code is, whatever its length.
   for (const [url, shown] of [
     ['/remote/abcdefghjkmn', '/remote/(hidden)'],
     ['/remote/ABCDEFGHJKMN', '/remote/(hidden)'],

@@ -12,7 +12,7 @@
  *   - what goes INTO the page: the group's id is written into a script, so
  *     only `default` or a group id may be. Anything else throws in the
  *     function and is a 404 from the route, before the page is read;
- *   - who gets the page: an account. Not a jukebox guest, a shared-playlist
+ *   - who gets the page: an account. Not a group's guest, a shared-playlist
  *     link, a federation credential or nobody at all (the same rule as every
  *     multiroom route, src/api/multiroom-control.js accountOf); and nobody
  *     while multiroom is off;
@@ -89,11 +89,13 @@ describe('rewriteIndexForGroup, against the real index.html', () => {
     assert.equal(rewriteIndexForGroup(indexHtml, 'default').includes('<script>var groupMode = { group: "default" };</script>'), true);
   });
 
-  test('the scripts with no part in it are dropped, and the QR code stays', () => {
-    for (const src of ['assets/js/mstream.jukebox.js', 'assets/js/t.js']) {
+  test('the script with no part in it is dropped, and the QR code stays', () => {
+    for (const src of ['assets/js/t.js']) {
       assert.ok(indexHtml.includes(src), `${src} must be in index.html for the strip to mean anything`);
       assert.ok(!out.includes(src), `${src} must be stripped`);
     }
+    // (The Jukebox's script used to be dropped here as well. It is in no page any more.)
+    assert.ok(!indexHtml.includes('mstream.jukebox.js'));
     // The Speakers panel draws the QR code of a group's invite, on this page as on the player's own.
     assert.ok(indexHtml.includes('<script defer src="assets/js/lib/qr.js"></script>'));
     assert.ok(out.includes('<script defer src="assets/js/lib/qr.js"></script>'), 'the QR code is on a group\'s page');
@@ -126,7 +128,7 @@ describe('rewriteIndexForGroup, against the real index.html', () => {
 
   test('everything else is as it was, and the files the page names are there', () => {
     // What this page hides is hidden by the group player's own style sheet: the markup stays.
-    for (const panel of ['autoDjPanel', 'setupTranscodePanel', 'setupJukeboxPanel']) {
+    for (const panel of ['autoDjPanel', 'setupTranscodePanel', 'setupServerAudioPanel']) {
       assert.ok(out.includes(`changeView(${panel}`), `${panel}'s sidebar item must survive the rewrite`);
     }
     assert.equal(rewriteIndexForGroup('<html></html>', 'default'), '<html></html>', 'no anchors, no change');
@@ -350,7 +352,7 @@ describe('GET /group', LIMIT, () => {
     await assert.rejects(ask({}), refused(403, 'Forbidden'));
     await assert.rejects(ask({ user: null }), refused(403, 'Forbidden'));
     await assert.rejects(ask({ user: { username: '' } }), refused(403, 'Forbidden'));
-    await assert.rejects(ask({ user: { username: 'paul', guest: true } }), refused(403, 'not available in a jukebox session'));
+    await assert.rejects(ask({ user: { username: 'paul', guest: true } }), refused(403, 'not available to a guest'));
     // A guest of a group controls it from its own page (/remote/<code>): the page the group is played from is an account's.
     const guest = { id: null, username: 'paul', guest: true, invite: { id: 'an-invite', group: GID }, admin: false };
     await assert.rejects(ask({ user: guest }), refused(403, 'not available to a guest'));

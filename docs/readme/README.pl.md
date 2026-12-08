@@ -105,7 +105,6 @@ Już wkrótce!
 
 * Serwer jest lekki i działa na słabszych urządzeniach, takich jak Raspberry Pi
 * Transkodowanie dla wolnych połączeń
-* Tryb Jukebox: zdalnie steruj odtwarzaniem w przeglądarce
 * Obsługa DLNA
 * Automatyczne wyszukiwanie okładek albumów
 * Automatyczne kopie zapasowe na dowolny dysk podłączony do serwera

@@ -13,14 +13,14 @@
 // 'all', or 'whitelist' with users.allow_discovery_jobs = 1 (the torrent
 // integration's pattern) — and an acquire plug-in's job, which lands a file
 // in a library, needs the caller's upload right as the REQUEST carries it
-// (the job runs later under the account's own rights, which may be wider:
-// a jukebox token is the account with its writes switched off). Reading and
-// cancelling are owner-only; an admin sees everyone's.
+// (the job runs later under the account's own rights, which may be wider
+// than what the request carried). Reading and cancelling are owner-only; an
+// admin sees everyone's.
 //
-// None of it is for a jukebox session: a remote-control guest holds the
-// owner's account with no writes, and every plug-in route here acts on the
-// account itself (auth.js buildGuestUser marks the user; refuseGuest
-// sits in front of every discovery plug-in route).
+// None of it is for a guest of a multiroom group: a guest carries its host's
+// name with no writes, and every plug-in route here acts on the account
+// itself (multiroom-guest.js marks the user; refuseGuest sits in front of
+// every discovery plug-in route).
 //
 // One account may hold discoveryJobs.maxQueuedPerUser jobs queued or
 // running at once (429 past it), and the runner takes turns between
@@ -78,14 +78,14 @@ export function checkUploadRight(user) {
   }
 }
 
-// Express middleware for a route prefix: a remote-control guest reaches no
-// discovery plug-in route at all. That is a jukebox session's token and a
-// multiroom guest's (auth.js marks both `guest`). The second never gets this
-// far, the wall holds it to a list of its own (multiroom-guest.js); it is
-// refused here all the same, should that list ever let one through.
+// Express middleware for a route prefix: a guest of a multiroom group reaches
+// no discovery plug-in route at all (multiroom-guest.js marks the user
+// `guest`). A guest never gets this far, the wall holds it to a list of its
+// own; it is refused here all the same, should that list ever let one
+// through.
 export function refuseGuest(req, res, next) {
   if (req.user && req.user.guest === true) {
-    throw new WebError(req.user.invite ? 'not available to a guest' : 'not available in a jukebox session', 403);
+    throw new WebError('not available to a guest', 403);
   }
   next();
 }

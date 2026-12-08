@@ -24,7 +24,7 @@
 // to them, sits in the caller's libraries; `have` and `missing` are about
 // the album names the asker sent (a peer's list of the artist's albums).
 //
-// A jukebox session is refused, like every discovery route that speaks for
+// A group's guest is refused, like every discovery route that speaks for
 // the account. A federation key never reaches it: the route is not on the
 // read allowlist (api/federation-auth.js), and a peer's library is not a
 // thing this server has.

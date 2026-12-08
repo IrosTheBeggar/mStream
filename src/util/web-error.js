@@ -76,9 +76,9 @@ export function classifyError(error) {
 // `%74oken` is `token` to the query parser, and so is `token[]`.)
 //
 // The code of a remote's link is the same kind of thing, and it is in the
-// path: `/remote/<code>` lets in whoever has the code (a group's guest, a
-// jukebox's remote). One that is nearly right is nearly a secret, so what
-// follows `/remote/` is hidden whatever it is.
+// path: `/remote/<code>` lets in whoever has the code (a group's guest).
+// One that is nearly right is nearly a secret, so what follows `/remote/`
+// is hidden whatever it is.
 const REMOTE_CODE = /^(\/+remote\/+)[^/?#]+/i;
 export function urlForLog(url) {
   const text = String(url).replace(REMOTE_CODE, '$1(hidden)');

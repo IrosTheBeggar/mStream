@@ -190,21 +190,23 @@ export function authenticate(decoded, req, overrides = {}) {
 // ── in front of the wall ────────────────────────────────────────────────────
 
 /**
- * The two routes a guest reaches with no token. Mounted before the jukebox's
- * own /remote/<code> (src/api/remote.js): a jukebox code is 8 characters and
- * an invite's is 12, and what is not an invite's goes on to the jukebox.
+ * The two routes a guest reaches with no token. /remote/<code> is this page's
+ * address and nothing else's: what gets here and is not shaped like an
+ * invite's code names no page, and is answered 404, in front of the wall.
+ * (The files the page is drawn from are in the web app's folder of that name,
+ * and are served before this route is asked: src/server.js. The remote of the
+ * Jukebox this server used to have lived at the same address, with codes of
+ * 8 characters; an invite's has 12.)
  */
 export function setupBeforeAuth(mstream, overrides = {}) {
   const deps = { ...defaultDeps, ...overrides };
 
-  mstream.get('/remote/:code', async (req, res, next) => {
+  mstream.get('/remote/:code', async (req, res) => {
     // A code is lower case. One that was typed, or put through a keyboard
     // that begins a word with a capital, is the same code: it is sent to its
-    // own address, not on to the jukebox's route, which would answer with
-    // an error and write the address (the code, but for a letter's case)
-    // into the log. (A jukebox's code is 8 characters, never 12.)
+    // own address, and not answered with an error.
     const code = typeof req.params.code === 'string' && isInviteCode(req.params.code.toLowerCase()) ? req.params.code.toLowerCase() : null;
-    if (code === null) { return next(); }
+    if (code === null) { throw new WebError('Not Found', 404); }
     // The page names its scripts and styles relative to where it is. Under
     // another spelling of this address (`/remote/<code>/`, `/REMOTE/<code>`,
     // which the router takes for the same) they would not be found.

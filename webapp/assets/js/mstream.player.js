@@ -1347,7 +1347,7 @@ const MSTREAMPLAYER = (() => {
     }
   }
 
-  // The user's Next (the player bar, hotkeys, the jukebox, the media keys).
+  // The user's Next (the player bar, hotkeys, the media keys).
   // A quick skip of a DJ pick is judged before the move; a learned one owes
   // a re-roll of the DJ rows queued ahead without its negative.
   mstreamModule.nextSong = function () {

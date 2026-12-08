@@ -172,7 +172,7 @@ const MSTREAMAPI = (() => {
   // in one call — the page sends two in parallel (library+network,
   // peers; alpha/discovery-page.js buildRequests). Same degrade contract as
   // the calls above: {disabled:true} on 403 (discovery off, or an account
-  // that has no history here: a federation key, a guest, a jukebox), null on
+  // that has no history here: a federation key, a guest), null on
   // any other failure. Reveal via ping's `discovery && discoveryTaste >= 1`.
   mstreamModule.discoveryTaste = (body) => {
     return discoveryReq('api/v1/discovery/taste', body || {});

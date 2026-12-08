@@ -786,13 +786,13 @@ const MSTREAMPLAYER = (() => {
   // ── what this page does not show ──────────────────────────────────────
   //
   // Hidden by a style sheet put in while the page is still being read, so
-  // that nothing flashes: the sidebar's Jukebox, Auto DJ and Transcode, the
+  // that nothing flashes: the sidebar's Server Audio, Auto DJ and Transcode, the
   // player bar's Auto DJ switch, the visualizer, ReplayGain, playback speed
   // and the live playlist. The server only swaps the scripts
   // (src/api/multiroom-page.js).
   const hideCSS = document.createElement('style');
   hideCSS.textContent =
-    '[onclick*="setupJukeboxPanel"],' +
+    '[onclick*="setupServerAudioPanel"],' +
     '[onclick*="autoDjPanel"],' +
     '[onclick*="setupTranscodePanel"]' +
     '{ display: none !important; }' +

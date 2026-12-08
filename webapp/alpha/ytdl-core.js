@@ -1411,7 +1411,7 @@
         if (a.reason === 'exists' || a.fileName) { return failure('exists', a.fileName, { reason: 'exists', text: wordsOf(a) }); }
         break;
       case 403:
-        // Uploads off: the server's gate, the account's, a jukebox session.
+        // Uploads off: the server's gate, or the account's.
         return failure('uploadsOff', null, { text: wordsOf(a) });
       case 404:
         return notFound(a, o.directory, 'start');

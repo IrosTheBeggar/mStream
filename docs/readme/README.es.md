@@ -105,7 +105,6 @@ La aplicación de escritorio es de [código abierto](https://github.com/IrosTheB
 
 * El servidor es ligero y funciona en sistemas de baja potencia como una Raspberry Pi
 * Transcodificación para conexiones lentas
-* Modo Jukebox: controla de forma remota la reproducción de un navegador
 * Compatibilidad con DLNA
 * Búsqueda automática de carátulas de álbumes
 * Copias de seguridad automáticas en cualquier unidad conectada a tu servidor

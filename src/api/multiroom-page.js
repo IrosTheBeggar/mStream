@@ -52,10 +52,9 @@ export function rewriteIndexForGroup(page, gid) {
       '<script src="assets/js/mstream.player.js"></script>',
       `<script>var groupMode = { group: ${JSON.stringify(gid)} };</script>\n  <script defer src="assets/js/lib/sendspin.js"></script>\n  <script src="assets/js/mstream.group-player.js"></script>`
     )
-    // Scripts with no part in it: the jukebox remote, and the visualizer's
-    // loader (the group player stands in for VIZ). (The QR code stays: the
-    // Speakers panel draws one for a group's invite.)
-    .replace('<script src="assets/js/mstream.jukebox.js"></script>', '')
+    // A script with no part in it: the visualizer's loader (the group player
+    // stands in for VIZ). (The QR code stays: the Speakers panel draws one
+    // for a group's invite.)
     .replace('<script src="assets/js/t.js"></script>', '')
     // Where the visualizer's button was: which group this page plays. The
     // group player fills it in, and pressing it opens the Speakers panel. A

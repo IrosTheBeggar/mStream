@@ -1458,10 +1458,10 @@ describe('failures: the add', () => {
     [said(500, 'YT-DLP is not installed'), ['ytdlpMissing', null]],
     // The stale-flag fallback.
     [said(500, 'FFmpeg is not available yet'), ['ffmpegNotReady', null]],
-    // Uploads off: the two gates, the federation wall, a jukebox session.
+    // Uploads off: the two gates, the federation wall, a guest.
     [said(403, 'Uploading Disabled'), ['uploadsOff', null]],
     [said(403, 'Forbidden'), ['uploadsOff', null]],
-    [said(403, 'not available in a jukebox session'), ['uploadsOff', null]],
+    [said(403, 'not available to a guest'), ['uploadsOff', null]],
     [bare(403), ['uploadsOff', null]],
     // A 404 naming the library (vpath.js), the name pulled out.
     [said(404, "Library 'Music' not found"), ['libraryGone', 'Music']],
@@ -1725,7 +1725,7 @@ describe('failures in words, and their ways on', () => {
     assert.deepEqual(look(noAnswer(), true), { key: 'ytdl.server.unreachable', params: { server: 'Home server' } });
     assert.deepEqual(look(bare(404)), { key: 'ytdl.err.noRoute' });
     assert.deepEqual(look(said(400, '"url" is required')), { key: 'ytdl.err.badRequest' });
-    assert.deepEqual(look(said(403, 'not available in a jukebox session')), { key: 'ytdl.err.said', params: { text: 'not available in a jukebox session' } });
+    assert.deepEqual(look(said(403, 'not available to a guest')), { key: 'ytdl.err.said', params: { text: 'not available to a guest' } });
     assert.deepEqual(look(bare(503)), { key: 'ytdl.err.server' });
     assert.deepEqual(Y.failureLabel(Y.classifyLookup(aborted()), { surface: 'panel' }), { key: 'ytdl.lookup.timedOut' }, 'a lookup failure reads as one anywhere');
   });

@@ -315,16 +315,6 @@ async function postPlays(srv, token, filePaths) {
   assert.equal(r.body.accepted.length, plays.length, JSON.stringify(r.body));
 }
 
-// A jukebox session token for `token`'s account (the taste suite's way).
-async function jukeboxSession(srv, token) {
-  const { default: WebSocket } = await import('ws');
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${srv.baseUrl.replace(/^http/, 'ws')}/?token=${token}`);
-    ws.on('message', (m) => { const j = JSON.parse(String(m)); if (j.token) { resolve({ ws, token: j.token }); } });
-    ws.on('error', reject);
-  });
-}
-
 // What a kill does: no shutdown, no flush. On Windows a kill reaches only
 // the direct child, which is all there is here (F runs no scan or
 // enrichment children once booted).
@@ -488,7 +478,7 @@ describe('peer recs: the peers route', () => {
     assert.deepEqual(member.peers.map((p) => p.endpointId), [K, OLD, M]);
   });
 
-  test('6. 403 with p2p off, for a federation key and for a jukebox session; 401 without a token', async () => {
+  test('6. 403 with p2p off and for a federation key; 401 without a token', async () => {
     const off = await call(C, 'GET', PEERS);
     assert.equal(off.status, 403);
     assert.match(off.body.error, /discovery P2P is disabled/);
@@ -497,15 +487,9 @@ describe('peer recs: the peers route', () => {
     const key = await call(A, 'GET', PEERS, undefined, null, { 'x-federation-key': fedKey });
     assert.equal(key.status, 403, JSON.stringify(key.body));
     assert.equal(key.body.error, 'Forbidden');
-
-    const juke = await jukeboxSession(A, tok.mia);
-    try {
-      const r = await call(A, 'GET', PEERS, undefined, juke.token);
-      assert.equal(r.status, 403, JSON.stringify(r.body));
-      assert.match(r.body.error, /jukebox session/);
-    } finally {
-      juke.ws.close();
-    }
+    // (A multiroom group's guest is held to a list of its own in the same
+    // way: test/integration/multiroom-guest. The route's own refusal of one
+    // is in test/unit/discovery-refuse-guest.)
 
     assert.equal((await call(A, 'GET', PEERS)).status, 401);
   });

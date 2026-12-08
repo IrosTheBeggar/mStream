@@ -14,9 +14,10 @@
  *   - with accounts, a logged-in browser gets all the way (handshake,
  *     activation, clock requests, state, a message as large as they come) for
  *     both cipher suites, and the engine is told whose speaker it is
- *   - no token, a token that does not verify and a remote-control guest's
- *     token are refused before a WebSocket exists, and the remote-control
- *     WebSocket still answers on the same port
+ *   - no token, a token that does not verify and a token of the Jukebox this
+ *     server used to have are refused before a WebSocket exists
+ *   - /sendspin is the one WebSocket on the port: an upgrade for any other
+ *     address is answered 404, with or without a login
  *   - a refused upgrade keeps no socket on the server, even when the peer
  *     holds on to its own end
  *   - the relay pings its speakers: one that answers stays, one that does not
@@ -37,6 +38,8 @@
 import { describe, before, after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import jwt from 'jsonwebtoken';
 import WebSocket from 'ws';
 import { startServer } from '../helpers/server.mjs';
@@ -99,18 +102,15 @@ function upgradeAndHoldOn(server, path) {
   });
 }
 
-// The remote-control WebSocket (src/api/remote.js), which shares the port:
-// the first message of an accepted connection, or the status of a refusal.
-function jukebox(server, query = '') {
-  return new Promise((resolve) => {
-    const ws = new WebSocket(`${server.baseUrl.replace(/^http/, 'ws')}/${query}`);
-    ws.once('message', (m) => resolve({ ws, first: JSON.parse(String(m)) }));
-    ws.once('error', (err) => {
-      const m = /Unexpected server response: (\d+)/.exec(err.message);
-      resolve({ status: m ? Number(m[1]) : err.message });
-    });
-  });
+// What this server signs its tokens with, read back from the config it wrote.
+async function secretOf(server) {
+  return JSON.parse(await fs.readFile(path.join(server.tmpDir, 'config.json'), 'utf8')).secret;
 }
+
+// Addresses that are not /sendspin, as a WebSocket client might ask for them:
+// the root (where the Jukebox's socket was), with and without a login; routes
+// of the HTTP API; and what only looks like the speakers' address.
+const elsewhere = (token) => ['/', `/?token=${token}`, '/remote', '/api/v1/ping', `/api/v1/multiroom/state?token=${token}`, '/sendspinx', '/x/sendspin'];
 
 async function removeUser(server, user, adminToken) {
   const r = await fetch(`${server.baseUrl}/api/v1/admin/users`, {
@@ -203,6 +203,10 @@ function scenario(execPath, label) {
     assert.equal(await outcome(connectClient(sendspin(off))), 404);
     assert.equal(await outcome(connectClient(sendspin(off, '?token=anything'))), 404);
     assert.deepEqual(await upgradeAndHoldOn(off, '/sendspin'), { status: 404, released: true }, 'and the refused socket is not kept');
+    // Nor does any other: this server has no WebSocket at all.
+    for (const address of elsewhere('anything')) {
+      assert.deepEqual(await upgradeAndHoldOn(off, address), { status: 404, released: true }, address);
+    }
   });
 
   describe('a server without accounts', () => {
@@ -279,23 +283,32 @@ function scenario(execPath, label) {
       await client.close();
     });
 
-    test('no token, a token that does not verify and a remote-control guest are refused; the remote-control socket still answers', async () => {
+    test('no token, a token that does not verify and a token of the removed Jukebox are refused', async () => {
       assert.equal(await outcome(connectClient(sendspin(server))), 401);
       assert.equal(await outcome(connectClient(sendspin(server, '?token=not-a-jwt'))), 401);
       assert.deepEqual(await upgradeAndHoldOn(server, '/sendspin'), { status: 401, released: true }, 'and a refused socket is not kept');
 
-      const juke = await jukebox(server, `?token=${ownerToken}`);
-      assert.ok(juke.ws, `the remote-control socket refused its owner: ${juke.status}`);
-      open.push(juke.ws);
-      assert.match(juke.first.code, /^[\w-]{8}$/);
-      assert.equal(jwt.decode(juke.first.token).jukebox, true);
-      assert.equal(await outcome(connectClient(sendspin(server, `?token=${juke.first.token}`))), 401);
-      assert.equal((await jukebox(server)).status, 401, 'and it still asks for a login of its own');
+      // A token of the Jukebox this server used to have named an account, and
+      // was no login. One that is still out there was signed with the
+      // server's own secret, as this one is.
+      const old = jwt.sign({ username: OWNER.username, jukebox: true }, await secretOf(server));
+      assert.equal(await outcome(connectClient(sendspin(server, `?token=${old}`))), 401);
 
-      const logs = await untilLogged(server, ownerToken, /\[multiroom\] relay: refused a speaker from \S+: a remote-control guest token/);
+      // (That line is how this test knows the token was refused for what it is, and not for a secret read wrongly.)
+      const logs = await untilLogged(server, ownerToken, /\[multiroom\] relay: refused a speaker from \S+: a token of the removed Jukebox/);
       assert.match(logs, /\[multiroom\] relay: refused a speaker from \S+: no token/);
       assert.match(logs, /\[multiroom\] relay: refused a speaker from \S+: a token that does not verify/);
-      assert.ok(!logs.includes(juke.first.token) && !logs.includes('not-a-jwt'), 'what was tried is not logged');
+      assert.ok(!logs.includes(old) && !logs.includes('not-a-jwt'), 'what was tried is not logged');
+    });
+
+    test('/sendspin is the one WebSocket on the port: an upgrade for any other address is a 404, login or no login', async () => {
+      for (const address of elsewhere(ownerToken)) {
+        assert.deepEqual(await upgradeAndHoldOn(server, address), { status: 404, released: true }, address);
+        // And as a WebSocket client is told: no connection, and the status.
+        assert.equal(await outcome(connectClient(`${server.baseUrl.replace(/^http/, 'ws')}${address}`)), 404, address);
+      }
+      // Asked for without an upgrade, each is what it was: the port's HTTP side is not this listener's.
+      assert.equal((await fetch(`${server.baseUrl}/api/v1/ping`, { headers: { 'x-access-token': ownerToken } })).status, 200);
     });
 
     test('the relay pings its speakers: one that answers stays, one that does not is dropped', async () => {
@@ -348,13 +361,13 @@ function scenario(execPath, label) {
       assert.deepEqual(activate.active_roles, ['player@v1']);
       assert.equal(again.protocol.serverId, serverId, 'the engine that came up after the reboot has the key of the one before');
 
-      // The remote-control socket came back too. Each endpoint has exactly one
-      // upgrade handler: with a second left over from before the reboot, ws
-      // refuses to take the same socket twice and neither connection opens.
-      const juke = await jukebox(server, `?token=${ownerToken}`);
-      assert.ok(juke.ws, `the remote-control socket refused its owner after the reboot: ${juke.status}`);
-      open.push(juke.ws);
+      // The endpoint has exactly one upgrade handler: with a second left over
+      // from before the reboot, ws refuses to take the same socket twice and
+      // the connection above does not open (the log would say that an upgrade
+      // failed: it is read below). And what is not the endpoint's is refused
+      // as it was before the reboot.
       assert.equal(await outcome(connectClient(sendspin(server))), 401);
+      assert.deepEqual(await upgradeAndHoldOn(server, `/?token=${ownerToken}`), { status: 404, released: true });
 
       const logs = await untilLogged(server, ownerToken, `"${name}" for "${OWNER.username}"`);
       assert.doesNotMatch(logs, /an upgrade failed/);
