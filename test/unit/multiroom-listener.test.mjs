@@ -13,6 +13,8 @@
  *   - it tells the groups what happens to each speaker, with the group its
  *     address asked for, and a mistake in the groups costs a log line, not
  *     the engine
+ *   - a controller's command is handed to the groups, and what the groups
+ *     say of a group reaches the client as server/state
  *   - a message longer than a Noise message closes the connection
  *   - there is a limit on connections, and close() drops them all and frees
  *     the port, without waiting for a speaker that does not answer
@@ -451,5 +453,60 @@ describe('multiroom listener: telling the groups', BLOCK, () => {
     assert.equal(errors.length, 5, logs.join('\n'));
     assert.match(errors[0], /could not be given a group: Error: join went wrong/);
     assert.match(errors[4], /the groups could not be told it had gone: Error: gone went wrong/);
+  });
+
+  const remoteHello = () => playerHello({ supported_roles: ['player@v1', 'controller@v1', 'metadata@v1'] });
+  const offering = (commands) => ({ commands, volume: 40, muted: false, repeat: 'off', shuffle: false, seekMaxMs: null });
+
+  test('a controller\'s command is handed to the groups with what it holds, and one it was not offered is not', async () => {
+    const { calls, speakers } = recorder({ group: { id: 'g'.repeat(43), name: 'Kitchen', playbackState: 'stopped' } });
+    const activated = speakers.activated;
+    speakers.activated = (connection) => {
+      activated(connection);
+      connection.setServerState({ controller: offering(['play', 'volume']), metadata: { now: { track: null }, later: null } });
+    };
+    speakers.command = (connection, asked) => { calls.push(['command', connection.id, asked]); };
+    const { connect } = await listen({ speakers });
+    const client = await connect('paul');
+    const hello = await client.activate(remoteHello());
+    assert.deepEqual(hello.activate.active_roles, ['player@v1', 'controller@v1', 'metadata@v1']);
+    const state = await client.next('server/state');
+    assert.deepEqual(state.controller.supported_commands, ['play', 'volume']);
+    assert.deepEqual(Object.keys(state.metadata), ['timestamp']);
+
+    client.send('client/command', { controller: { command: 'next' } });
+    client.send('client/command', { controller: { command: 'volume', volume: 55 } });
+    client.send('client/command', { controller: { command: 'play' } });
+    await client.timeBurst(1);   // answered in order: the three before it have been handled
+    const id = calls[0][1];
+    assert.deepEqual(calls.filter(([what]) => what === 'command'), [['command', id, { command: 'volume', volume: 55 }], ['command', id, { command: 'play' }]]);
+  });
+
+  test('a mistake in carrying a command out costs a log line, and the speaker is still looked after', async () => {
+    const { speakers } = recorder({ group: { id: 'g'.repeat(43), name: 'Kitchen', playbackState: 'stopped' } });
+    speakers.activated = (connection) => { connection.setServerState({ controller: offering(['play']) }); };
+    speakers.command = () => { throw new Error('the group could not do that'); };
+    const { connect, logs, listener } = await listen({ speakers });
+    const client = await connect('paul');
+    await client.activate(remoteHello());
+    await client.next('server/state');
+    client.send('client/command', { controller: { command: 'play' } });
+    assert.equal((await client.timeBurst(2)).length, 2, 'and it is still answered');
+    assert.equal(listener.size, 1);
+    const errors = logs.filter((line) => /^error: speaker #\d+: its play command failed: Error: the group could not do that/.test(line));
+    assert.equal(errors.length, 1, logs.join('\n'));
+  });
+
+  test('with no groups to say anything, a client with the two roles is told what holds of none, and its commands go nowhere', async () => {
+    const { connect, listener, logs } = await listen();
+    const client = await connect('paul');
+    await client.activate(remoteHello());
+    const state = await client.next('server/state');
+    assert.deepEqual(state.controller, { supported_commands: [], volume: 100, muted: false, repeat: 'off', shuffle: false });
+    assert.deepEqual(Object.keys(state.metadata), ['timestamp']);
+    client.send('client/command', { controller: { command: 'play' } });
+    assert.equal((await client.timeBurst(1)).length, 1);
+    assert.equal(listener.size, 1);
+    assert.deepEqual(logs.filter((line) => line.startsWith('error')), []);
   });
 });

@@ -204,6 +204,13 @@ function configOf(format, header) {
  *                         time after whatever put it on the timeline: after a
  *                         start, after it joined. Whoever shows which speakers
  *                         play has to hear of that moment too
+ *     timeline()          what timeline() gives has changed, other than by
+ *                         time passing (optional): the pin has been set, so
+ *                         it is known when the first frame will be heard; or
+ *                         the first audio of the track that follows has been
+ *                         decoded, so that track is on the timeline; or a
+ *                         start that is being prepared will begin with the
+ *                         next track, the one it was sent to having no audio
  *   createDecoder, createEncoder, timers   for the unit tests
  *
  * Returns:
@@ -213,6 +220,8 @@ function configOf(format, header) {
  *   queueChanged()           the queue has changed: something may follow now
  *   add(speaker), remove(speaker), changed(speaker)
  *   position()               { item, frame } being played now, or null
+ *   timeline()               the tracks from the playing one on, and the
+ *                            server time each is heard at
  *   heard()                  how many frames of that track have played since
  *                            the playhead entered it
  *   committed()              the ids of the tracks already on the timeline,
@@ -272,6 +281,43 @@ export function createScheduler({
     }
     const into = Math.max(0, head - seg.start);
     return { item: seg.item, frame: seg.trackStart + (seg.end === null ? into : Math.min(into, seg.end - seg.start)) };
+  }
+
+  /**
+   * What is on the timeline from the track that plays on, and when each
+   * track on it is heard: for whoever shows the group's speakers what they
+   * play.
+   *   null                                       nothing is being played
+   *   { pinned: false, tracks: [{ item, frame }] }
+   *                                              a start, a seek or a skip is
+   *                                              being prepared: the track it
+   *                                              will begin with, and where in it
+   *   { pinned: true, tracks: [{ item, frame, atUs }, ...] }
+   *                                              each track from the playing
+   *                                              one on: `frame` of it leaves
+   *                                              the speakers at server time
+   *                                              `atUs`, and the track goes on
+   *                                              from there
+   * The first of the tracks may be over by a tick and the next begun (the
+   * list is from the track the last tick found playing): whoever asks picks
+   * by the time. A track is on the list once audio of it has been decoded,
+   * and not before: one that cannot be played is never on it, and one that
+   * turned out to hold no audio is not either. Nobody hears those.
+   */
+  function timeline() {
+    if (phase === 'idle' || program.length === 0) { return null; }
+    if (originUs === null) {
+      // Where position() says it is: past a track that could not be played, on the one that is prepared in its place.
+      const where = position();
+      return { pinned: false, tracks: [{ item: where.item, frame: where.frame }] };
+    }
+    const tracks = [];
+    for (let i = playing; i < program.length; i++) {
+      const seg = program[i];
+      if (!seg.read || (seg.end !== null && seg.end === seg.start)) { continue; }
+      tracks.push({ item: seg.item, frame: seg.trackStart, atUs: originUs + usOf(seg.start) });
+    }
+    return { pinned: true, tracks };
   }
 
   /** How many frames of the track the playhead is in have played since it was entered: none before it has been. */
@@ -748,6 +794,10 @@ export function createScheduler({
     tickTimer = timers.setInterval(tick, TICK_MS);
     tickTimer?.unref?.();
     tick();
+    // From here it is known when the first frame will be heard. (Said last:
+    // a pin can be set from inside a call of the group's own, and nothing of
+    // the scheduler's is left half done if what the group does with it fails.)
+    if (phase === 'playing') { hooks.timeline?.(); }
   }
 
   function prepare(first) {
@@ -909,10 +959,15 @@ export function createScheduler({
           continue;
         }
         openSegment(next.item, next.frame ?? 0, pcm.head);
+        // While a start is prepared and nothing has been decoded for it, this
+        // is the track it will begin with: the one before it held no audio (a
+        // seek to its very end, a file that could not be played).
+        if (phase === 'preparing' && pcm.head === 0) { hooks.timeline?.(); }
         continue;
       }
       const seg = decoding;
       const reading = decoder;
+      const first = !seg.read;
       let block;
       try {
         block = await within(reading.read(SLICE_FRAMES), seg.read ? STALL_MS : START_STALL_MS, 'ffmpeg has not given any audio', timers);
@@ -931,6 +986,11 @@ export function createScheduler({
       pcm.blocks.push({ start: pcm.head, buf: block });
       pcm.head += block.length / FRAME_BYTES;
       for (const lane of lanes) { feedLane(lane); }
+      // The first audio of a track that follows the playing one: the track is
+      // on the timeline now, and when it will be heard is known. (While a
+      // start is prepared there is no such time yet. The pin says it, and
+      // this very block may be what sets the pin, a line further down.)
+      if (first && phase === 'playing') { hooks.timeline?.(); }
       checkPrepared();
     }
   }
@@ -1202,6 +1262,7 @@ export function createScheduler({
     remove,
     changed,
     position,
+    timeline,
     heard: () => heard(),
     committed: () => program.slice(playing).map((seg) => seg.item.id),
     catchUp,

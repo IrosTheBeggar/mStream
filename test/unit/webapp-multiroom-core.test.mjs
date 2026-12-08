@@ -1531,6 +1531,100 @@ describe('multiroom core: this device as a speaker', () => {
   });
 });
 
+describe('multiroom core: this device\'s own controls, while it is a speaker', () => {
+  // What the engine sends a client with the two roles (src/multiroom/roles/), as the Sendspin client holds it.
+  const metadata = (extra = {}) => ({ timestamp: 5_000_000, title: 'One', artist: 'Someone', album: 'Something', progress: { track_progress: 61000, track_duration: 200000, playback_speed: 1000 }, ...extra });
+  const controller = (commands = ['play', 'pause', 'stop', 'next', 'previous', 'volume', 'mute', 'repeat_off', 'repeat_one', 'repeat_all', 'shuffle', 'unshuffle', 'seek', 'seek_relative']) => ({
+    supported_commands: commands, volume: 40, muted: false, repeat: 'off', shuffle: false, seek_max_ms: 200000,
+  });
+  const ALL_ACTIONS = { play: true, pause: true, previoustrack: true, nexttrack: true, seekto: true };
+  const NO_ACTIONS = { play: false, pause: false, previoustrack: false, nexttrack: false, seekto: false };
+
+  test('a track that plays: its texts, that it plays, every key the group offers, and where in it playback is', () => {
+    assert.deepEqual(core.mediaView({ metadata: metadata(), controller: controller() }, { positionMs: 61500, durationMs: 200000, playbackSpeed: 1 }), {
+      title: 'One', artist: 'Someone', album: 'Something',
+      playing: true,
+      actions: ALL_ACTIONS,
+      position: { duration: 200, position: 61.5, playbackRate: 1 },
+    });
+  });
+
+  test('nothing is on, or nothing has been said yet: nothing to show', () => {
+    for (const state of [undefined, null, {}, { controller: controller() }, { metadata: null }, { metadata: { timestamp: 1 } }, { metadata: 'One' }]) {
+      assert.equal(core.mediaView(state, null), null, JSON.stringify(state));
+    }
+  });
+
+  test('a track with no tags is still a track: the texts are empty', () => {
+    const view = core.mediaView({ metadata: { timestamp: 1, progress: { track_progress: 0, track_duration: 0, playback_speed: 0 } } }, null);
+    assert.deepEqual([view.title, view.artist, view.album], ['', '', '']);
+    assert.deepEqual(core.mediaView({ metadata: metadata({ title: 5, artist: null }) }, null).title, '', 'and what is not text is not shown as text');
+  });
+
+  test('it plays when the group says the track moves, and rests when it says it stands: also while a seek is being prepared', () => {
+    const speed = (playback_speed) => core.mediaView({ metadata: metadata({ progress: { track_progress: 0, track_duration: 200000, playback_speed } }) }, null).playing;
+    assert.equal(speed(1000), true);
+    assert.equal(speed(1500), true);
+    assert.equal(speed(0), false);
+    for (const none of [undefined, null, 'fast', Number.NaN, -1000]) { assert.equal(speed(none), false, String(none)); }
+  });
+
+  test('a key is offered only when the group offers its command', () => {
+    const keys = (commands) => core.mediaView({ metadata: metadata(), controller: controller(commands) }, null).actions;
+    assert.deepEqual(keys([]), NO_ACTIONS, 'a speaker of another account in the group: it shows the track and has no keys');
+    assert.deepEqual(keys(['play', 'pause']), { ...NO_ACTIONS, play: true, pause: true });
+    assert.deepEqual(keys(['next', 'previous']), { ...NO_ACTIONS, nexttrack: true, previoustrack: true });
+    assert.deepEqual(keys(['seek']), { ...NO_ACTIONS, seekto: true });
+    assert.deepEqual(keys(['volume', 'mute', 'shuffle', 'switch', 'stop', 'seek_relative']), NO_ACTIONS, 'what there is no key for here');
+    assert.deepEqual(core.mediaView({ metadata: metadata() }, null).actions, NO_ACTIONS, 'no controller state at all');
+    assert.deepEqual(core.mediaView({ metadata: metadata(), controller: { supported_commands: 'play' } }, null).actions, NO_ACTIONS);
+  });
+
+  test('the keys that seek by a step are left to the browser: an iPhone given those shows them where previous and next would be', () => {
+    assert.deepEqual(Object.keys(core.MEDIA_ACTIONS), ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto']);
+    for (const action of ['seekbackward', 'seekforward']) {
+      assert.equal(action in core.mediaView({ metadata: metadata(), controller: controller() }, null).actions, false);
+      assert.equal(core.mediaCommand(action, { seekOffset: 10 }), null);
+    }
+  });
+
+  test('where playback is: seconds, never past the end or before the start, and nothing when the length is not known', () => {
+    const at = (progress) => core.mediaView({ metadata: metadata() }, progress).position;
+    assert.deepEqual(at({ positionMs: 0, durationMs: 180000 }), { duration: 180, position: 0, playbackRate: 1 });
+    assert.deepEqual(at({ positionMs: 181000, durationMs: 180000 }), { duration: 180, position: 180, playbackRate: 1 }, 'a Media Session refuses a place past the end');
+    assert.deepEqual(at({ positionMs: -40, durationMs: 180000 }), { duration: 180, position: 0, playbackRate: 1 });
+    assert.equal(at({ positionMs: 5000, durationMs: 180000, playbackSpeed: 0 }).playbackRate, 1, 'a speed of nothing is refused too: that it rests is said apart');
+    for (const none of [null, undefined, {}, { positionMs: 5000, durationMs: 0 }, { positionMs: 5000 }, { positionMs: Number.NaN, durationMs: 180000 }, { positionMs: 5000, durationMs: Infinity }]) {
+      assert.equal(at(none), null, JSON.stringify(none));
+    }
+  });
+
+  test('a key becomes the command it stands for, as the Sendspin client takes it', () => {
+    assert.deepEqual(core.mediaCommand('play'), ['play']);
+    assert.deepEqual(core.mediaCommand('pause', {}), ['pause']);
+    assert.deepEqual(core.mediaCommand('previoustrack'), ['previous']);
+    assert.deepEqual(core.mediaCommand('nexttrack', { action: 'nexttrack' }), ['next']);
+    assert.deepEqual(core.mediaCommand('seekto', { seekTime: 61.5 }), ['seek', { position_ms: 61500 }]);
+    assert.deepEqual(core.mediaCommand('seekto', { seekTime: 0 }), ['seek', { position_ms: 0 }]);
+    assert.deepEqual(core.mediaCommand('seekto', { seekTime: 1.23456 }), ['seek', { position_ms: 1235 }], 'whole milliseconds');
+    assert.deepEqual(core.mediaCommand('play', { seekTime: 5 }), ['play'], 'what comes with a key that needs nothing is not looked at');
+  });
+
+  test('a key that is none of ours, or a seek to no place, is no command', () => {
+    for (const action of ['stop', 'skipad', 'togglemicrophone', 'toString', 'constructor', '', undefined, null]) { assert.equal(core.mediaCommand(action, {}), null, String(action)); }
+    for (const details of [undefined, null, {}, 5, 'there', { seekTime: Number.NaN }, { seekTime: '5' }, { seekTime: -1 }, { seekTime: Infinity }]) {
+      assert.equal(core.mediaCommand('seekto', details), null, JSON.stringify(details));
+    }
+  });
+
+  test('every key has a command the engine knows, and every one of them is one the spec has', () => {
+    const { COMMANDS } = require('../../src/multiroom/roles/controller.js');
+    assert.deepEqual(Object.keys(core.MEDIA_ACTIONS), Object.keys(ALL_ACTIONS));
+    for (const command of Object.values(core.MEDIA_ACTIONS)) { assert.ok(COMMANDS.includes(command), command); }
+    assert.throws(() => { core.MEDIA_ACTIONS.stop = 'stop'; }, TypeError, 'the list cannot be added to');
+  });
+});
+
 describe('multiroom core: what the Speakers panel draws', () => {
   const state = {
     groups: [

@@ -822,6 +822,72 @@
     return system === '' ? browser : `${browser} (${system})`;
   }
 
+  // ── this device's own controls, while it is one of the group's speakers ──
+  //
+  // A device that plays shows what it plays where its system shows that: the
+  // lock screen, the notification, a headset's buttons. A browser calls that
+  // the Media Session. The group tells its speakers what is heard and what
+  // may be commanded over their own connection (the Sendspin metadata and
+  // controller roles), timed to the audio, and takes a command back the same
+  // way: that is what the two functions below turn into what a Media Session
+  // takes, and back.
+
+  // What a Media Session calls each thing a device can ask for, and the
+  // controller command it stands for. The two keys that seek by a step
+  // (seekbackward, seekforward) are left to the browser on purpose: an iPhone
+  // that is given those shows them where "previous" and "next" would be.
+  const MEDIA_ACTIONS = Object.freeze({ play: 'play', pause: 'pause', previoustrack: 'previous', nexttrack: 'next', seekto: 'seek' });
+
+  /**
+   * What this device shows of the group it plays.
+   *   serverState   what the Sendspin client holds of the server's state:
+   *                 { metadata, controller }, either of which may be missing
+   *   progress      where in the track playback is now, by the client's own
+   *                 count: { positionMs, durationMs } or null
+   * Returns null when nothing is on (no track, or the client has been told
+   * nothing yet), else
+   *   { title, artist, album,   '' where the track has none
+   *     playing,                the group says the track moves: false while
+   *                             it rests, also for the moment a start or a
+   *                             seek is being prepared
+   *     actions,                { play, pause, previoustrack, nexttrack,
+   *                               seekto }: true for what the group lets
+   *                             this device ask
+   *     position }              { duration, position, playbackRate } in
+   *                             seconds, or null when the track's length is
+   *                             not known
+   */
+  function mediaView(serverState, progress) {
+    const metadata = serverState && serverState.metadata;
+    if (!metadata || typeof metadata !== 'object' || !metadata.progress) { return null; }
+    const controller = serverState.controller;
+    const offered = controller && Array.isArray(controller.supported_commands) ? controller.supported_commands : [];
+    const actions = {};
+    for (const action of Object.keys(MEDIA_ACTIONS)) { actions[action] = offered.includes(MEDIA_ACTIONS[action]); }
+    const text = (value) => (typeof value === 'string' ? value : '');
+    let position = null;
+    if (progress && Number.isFinite(progress.durationMs) && progress.durationMs > 0 && Number.isFinite(progress.positionMs)) {
+      const duration = progress.durationMs / 1000;
+      // A Media Session refuses a place past the end, and a speed of nothing: that a track rests is said by `playing`.
+      position = { duration, position: Math.min(Math.max(progress.positionMs / 1000, 0), duration), playbackRate: 1 };
+    }
+    return { title: text(metadata.title), artist: text(metadata.artist), album: text(metadata.album), playing: Number(metadata.progress.playback_speed) > 0, actions, position };
+  }
+
+  /**
+   * The controller command a Media Session action stands for, as
+   * [command, params] (what the Sendspin client's sendCommand takes), or null
+   * for an action that is none of ours, or a seek to no place.
+   *   details   what the browser hands the action's handler: `seekTime` for
+   *             seekto, in seconds
+   */
+  function mediaCommand(action, details) {
+    if (!Object.prototype.hasOwnProperty.call(MEDIA_ACTIONS, action)) { return null; }
+    if (action !== 'seekto') { return [MEDIA_ACTIONS[action]]; }
+    const seekTime = details && typeof details === 'object' ? details.seekTime : undefined;
+    return Number.isFinite(seekTime) && seekTime >= 0 ? ['seek', { position_ms: Math.round(seekTime * 1000) }] : null;
+  }
+
   // ── what the Speakers panel draws ─────────────────────────────────────────
 
   /**
@@ -927,5 +993,6 @@
     fetchQueue, escapePath, pathOfSong, songFromItem, reconcile, movedItem,
     createLatest, createGroup,
     speakerUrl, inviteLink, isLoopback, userOfToken, deviceName, panelView,
+    MEDIA_ACTIONS, mediaView, mediaCommand,
   };
 }));

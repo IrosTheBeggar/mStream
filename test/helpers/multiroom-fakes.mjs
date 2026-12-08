@@ -26,6 +26,8 @@
 
 import { createEncoder as realEncoder } from '../../src/multiroom/pipeline/encoders.js';
 import { isMaster, formatKey, chunkFrames, bytesPerFrame } from '../../src/multiroom/pipeline/formats.js';
+import { stateObject as controllerObject } from '../../src/multiroom/roles/controller.js';
+import { createFollower } from '../../src/multiroom/roles/metadata.js';
 
 export const PCM = Object.freeze({ codec: 'pcm', sampleRate: 44100, channels: 2, bitDepth: 16 });
 export const FLAC = Object.freeze({ codec: 'flac', sampleRate: 44100, channels: 2, bitDepth: 16 });
@@ -346,6 +348,13 @@ export function fakeSpeaker(id, { formats = [PCM], capacity = 1e9, state = {}, o
  * `commands` lists the volume and mute commands it was sent.
  *   player      false for a client that is not a speaker: it has no player
  *               role, and playback may not be declared on its connection
+ *   controller, metadata   true for a client with that role. What it is then
+ *               told of its group (server/state) is in `log` as
+ *               ['state', { controller?, metadata? }], one entry for each
+ *               message a real connection would send: like a real one it is
+ *               sent only what it does not hold already, and it keeps count
+ *               of that with the real role modules. `offered` is the list of
+ *               commands in the controller state it was last sent
  *   available, hasState   what its client/state says, and whether it has sent one
  *   obey()      it does what its commands said and has reported it: a real
  *               speaker's volume is what it last reported, not what it was
@@ -353,14 +362,45 @@ export function fakeSpeaker(id, { formats = [PCM], capacity = 1e9, state = {}, o
  *               listener would)
  *   close()     its socket has closed: nothing is declared on it any more
  */
-export function fakeConnection(clientId, { user = 'paul', name = clientId, player = true, ...speakerOptions } = {}) {
+export function fakeConnection(clientId, { user = 'paul', name = clientId, player = true, controller = false, metadata = false, ...speakerOptions } = {}) {
   const connection = fakeSpeaker(clientId, speakerOptions);
   const closeSocket = connection.close;
+  const follower = createFollower();
+  let controllerSent = null;
   Object.assign(connection, {
     clientId,
     user,
     name,
     isPlayer: player,
+    isController: controller,
+    showsMetadata: metadata,
+    offered: [],
+    setServerState({ controller: controls = null, metadata: shown = null, at } = {}) {
+      if (!connection.open) { return false; }
+      // As the real one: everything is worked out before anything is counted as sent.
+      let object = null;
+      if (controls !== null && connection.isController) {
+        object = controllerObject(controls);
+        if (JSON.stringify(object) === controllerSent) { object = null; }
+      }
+      const shows = shown !== null && connection.showsMetadata ? follower.update(shown, at) : [];
+      const payload = {};
+      if (object !== null) {
+        controllerSent = JSON.stringify(object);
+        payload.controller = object;
+        connection.offered = object.supported_commands;
+      }
+      if (shows.length > 0) { payload.metadata = shows[0]; }
+      if (Object.keys(payload).length > 0) { connection.log.push(['state', payload]); }
+      for (const later of shows.slice(1)) { connection.log.push(['state', { metadata: later }]); }
+      return true;
+    },
+    /** What it was told of its group since the last call: the server/state payloads, in order. */
+    states() {
+      const told = connection.log.filter(([kind]) => kind === 'state').map(([, payload]) => payload);
+      connection.log = connection.log.filter(([kind]) => kind !== 'state');
+      return told;
+    },
     playbackCapable: player,
     available: true,
     hasState: true,

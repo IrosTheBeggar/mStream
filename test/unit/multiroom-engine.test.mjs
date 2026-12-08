@@ -13,6 +13,9 @@
  *     answered with the reason, and where ffmpeg is travels with the requests
  *   - a speaker is given the group its address asks for, and what a group
  *     does reaches the main server as events
+ *   - a client with the controller and metadata roles is told of its group
+ *     and commands it over its own connection, when the group is its own
+ *     account's
  *   - its input closing is its cue to stop: what plays is paused, state is
  *     flushed and exit(0) is called, exactly once however many ways the stop
  *     is signalled
@@ -35,7 +38,7 @@ import { PassThrough } from 'node:stream';
 import { readPayload, runEngine, PROTOCOL } from '../../src/multiroom/engine.js';
 import { createLineDecoder, encodeLine } from '../../src/multiroom/ipc.js';
 import { SENDSPIN_PATH, SECRET_HEADER, USER_HEADER, GROUP_HEADER } from '../../src/multiroom/relay-protocol.js';
-import { connectClient, playerState, within } from '../helpers/multiroom-client.mjs';
+import { connectClient, playerHello, playerState, within } from '../helpers/multiroom-client.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // How long a whole describe block may take. A wait that never ends then fails
@@ -352,6 +355,66 @@ describe('multiroom engine: speakers', BLOCK, () => {
     assert.notEqual(alone.group.group_id, group);
     assert.equal(alone.group.group_name, 'Test speaker');
     await speaker.close();
+    await other.close();
+    e.engine.shutdown('test over');
+    await e.exitedOnce;
+  });
+
+  test('a client with the controller and metadata roles is told of its group and commands it over its own connection; another account\'s is only told', async () => {
+    const e = await boot();
+    const group = (await e.ask('group.default', { user: 'anna' })).result.group;
+    // Nothing plays in this test: the file is never opened.
+    const track = { file: path.resolve(dir, 'one.flac'), path: 'Library/one.flac', title: 'One', artist: 'Someone', album: 'Something', durationMs: 200000, art: 'one.jpg', by: 'anna' };
+    await e.ask('queue.add', { group, items: [track] });
+    const roles = ['player@v1', 'controller@v1', 'metadata@v1'];
+    const latest = (client, role) => client.messages.filter((m) => m.type === 'server/state' && m.payload[role] !== undefined).at(-1)?.payload[role];
+
+    const remote = await connectSpeaker(e.messages[0], 'anna', group);
+    assert.deepEqual((await remote.activate(playerHello({ supported_roles: roles }))).activate.active_roles, roles);
+    const first = await remote.next('server/state');
+    assert.deepEqual(first.controller, {
+      supported_commands: ['play', 'pause', 'stop', 'next', 'previous', 'repeat_off', 'repeat_one', 'repeat_all', 'shuffle', 'unshuffle', 'seek', 'seek_relative'],
+      volume: 100, muted: false, repeat: 'off', shuffle: false, seek_max_ms: 200000,
+    }, 'before it has said what state it is in, there is no volume to set');
+    assert.deepEqual({ ...first.metadata, timestamp: 0 }, { timestamp: 0, title: 'One', artist: 'Someone', album: 'Something', progress: { track_progress: 0, track_duration: 200000, playback_speed: 0 } });
+
+    remote.send('client/state', playerState({ volume: 60 }));
+    await remote.timeBurst(1);   // answered in order: its state has been applied, and what follows from it has been said
+    assert.deepEqual([latest(remote, 'controller').volume, latest(remote, 'controller').supported_commands.includes('volume')], [60, true]);
+
+    remote.send('client/command', { controller: { command: 'repeat_all' } });
+    remote.send('client/command', { controller: { command: 'seek', position_ms: 61000 } });
+    remote.send('client/command', { controller: { command: 'volume', volume: 30 } });
+    remote.send('client/command', { controller: { command: 'switch' } });   // offered to nobody
+    await remote.timeBurst(1);
+    const now = (await e.ask('state.get')).result.state.groups[0];
+    assert.deepEqual([now.repeat, now.state, now.positionMs], ['all', 'paused', 61000]);
+    assert.deepEqual(await remote.next('server/command'), { player: { command: 'volume', volume: 30 } }, 'the group\'s volume is its speakers\'');
+    assert.equal(latest(remote, 'controller').repeat, 'all');
+    assert.deepEqual(latest(remote, 'metadata').progress, { track_progress: 61000, track_duration: 200000, playback_speed: 0 });
+    assert.equal(remote.messages.some((m) => m.type === 'server/state' && JSON.stringify(m.payload).includes(dir)), false, 'where the file is never leaves the engine');
+
+    // Another account's speaker, put into the group by whoever may: it is told what plays, and commands nothing.
+    const other = await connectSpeaker(e.messages[0], 'paul');
+    await other.activate(playerHello({ supported_roles: roles }));
+    other.send('client/state', playerState());
+    await other.timeBurst(1);
+    assert.deepEqual(latest(other, 'controller').supported_commands, ['volume', 'mute'], 'alone, it commands itself');
+    assert.deepEqual(Object.keys(latest(other, 'metadata')), ['timestamp']);
+    await e.ask('group.speakers', { group, add: [other.protocol.clientId] });
+    await other.timeBurst(1);
+    assert.deepEqual(latest(other, 'controller').supported_commands, []);
+    assert.equal(latest(other, 'controller').repeat, 'all');
+    assert.equal(latest(other, 'metadata').title, 'One');
+    other.send('client/command', { controller: { command: 'repeat_off' } });
+    other.send('client/command', { controller: { command: 'play' } });
+    await other.timeBurst(1);
+    const after = (await e.ask('state.get')).result.state.groups[0];
+    assert.deepEqual([after.repeat, after.state], ['all', 'paused']);
+    assert.equal((await e.ask('speakers')).result.speakers.find((s) => s.user === 'anna').messages.commands, 3, 'the three it was offered');
+    assert.equal((await e.ask('speakers')).result.speakers.find((s) => s.user === 'paul').messages.commands, 0);
+
+    await remote.close();
     await other.close();
     e.engine.shutdown('test over');
     await e.exitedOnce;

@@ -12,7 +12,8 @@
 // socket's messages to it. It keeps the list of who is connected, which is
 // what the engine reports to the main server, and tells the groups
 // (groups.js) what happens to each: that it said hello, that it reported its
-// state, that it asked to leave, that it has gone.
+// state, that it asked to leave, that it sent a command for its group, that
+// it has gone.
 
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -59,9 +60,10 @@ function toBuffer(data) {
  *                                      join(connection, requestedGroup) says
  *                                      which group a client is in, and
  *                                      activated, changed, left and gone are
- *                                      told what became of it. Without it
- *                                      every client sits alone in a stopped
- *                                      group
+ *                                      told what became of it; command is
+ *                                      handed what a controller asks for.
+ *                                      Without it every client sits alone in
+ *                                      a stopped group
  * Resolves with
  *   { port, secret, size, snapshot(), close() }
  *     port, secret   what the relay needs to reach this listener
@@ -118,6 +120,20 @@ export async function startListener({
     }
   }
 
+  /**
+   * Hand the groups a controller's command. Like tell(), it is called from a
+   * socket's own event. (A listener with no groups never gets here: a
+   * connection passes on only what it was offered, and it is the groups that
+   * offer.)
+   */
+  function command(connection, asked) {
+    try {
+      speakers.command(connection, asked);
+    } catch (err) {
+      log('error', `speaker #${connection.id}: its ${asked.command} command failed: ${err?.stack || err}`);
+    }
+  }
+
   function adopt(ws, { user, group }) {
     const connection = createConnection({
       transport: {
@@ -152,6 +168,7 @@ export async function startListener({
         onChange();
       },
       onLeave: (leaving) => tell('left', leaving),
+      onCommand: command,
       onClosed: (gone) => {
         live.delete(gone.id);
         tell('gone', gone);

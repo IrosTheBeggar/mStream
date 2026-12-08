@@ -42,6 +42,10 @@
  *     stops being sent it while the playback goes on: once for a stream, not
  *     for every chunk, not for another format on the same stream, and not
  *     for a stop the group asked for itself
+ *   - what is heard when: the tracks from the playing one on, each with the
+ *     server time its first frame leaves the speakers, which is the time
+ *     stamp of the chunk that holds that frame; no time while a start or a
+ *     seek is prepared; and the group is told when a time becomes known
  */
 
 import { describe, test as nodeTest } from 'node:test';
@@ -2188,5 +2192,290 @@ describe('multiroom scheduler: speakers that change', { timeout: 60_000 }, () =>
     assert.equal(env.scheduler.snapshot().underruns, 1);
     assert.deepEqual(speaker.kinds(), ['start']);
     assert.equal(next.ts, env.scheduler.originUs + us(readFrame(next.data).index), 'still on the timeline');
+  });
+});
+
+describe('multiroom scheduler: what is heard when (the timeline)', { timeout: 60_000 }, () => {
+  const TWO = { '/a': { frames: 8 * SECOND + 1234, marker: 1 }, '/b': { frames: 6 * SECOND, marker: 2 } };
+  const boundary = 8 * SECOND + 1234;
+  /** A scheduler that notes every time it says its timeline has changed, with what the timeline was at that moment. */
+  function watched(options) {
+    const told = [];
+    const env = setup({ ...options, hooks: { timeline: () => told.push(env.scheduler.timeline()), ...options.hooks } });
+    return { env, told };
+  }
+  /** The time stamp of the chunk that holds this frame of this track, and where in the chunk the frame is. */
+  function chunkWith(speaker, marker, index) {
+    for (const chunk of speaker.audio) {
+      for (let frame = 0; frame < chunk.data.length / 4; frame++) {
+        const at = readFrame(chunk.data, frame);
+        if (at.marker === marker && at.index === index) { return { ts: chunk.ts, frame }; }
+      }
+    }
+    return null;
+  }
+
+  test('nothing is played: there is no timeline', () => {
+    const { env, told } = watched({ tracks: ONE, order: ['/a'] });
+    assert.equal(env.scheduler.timeline(), null);
+    assert.deepEqual(told, []);
+  });
+
+  test('while a start is prepared it says where it will begin, and not yet when', async () => {
+    const { env, told } = watched({ tracks: ONE, order: ['/a'], hold: true });
+    env.scheduler.add(fakeSpeaker('flac', { formats: [FLAC] }));
+    env.scheduler.start({ item: env.items['/a'], frame: 3 * SECOND });
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/a'], frame: 3 * SECOND }] });
+    await settle();
+    assert.equal(env.scheduler.phase, 'preparing');
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/a'], frame: 3 * SECOND }] });
+    assert.deepEqual(told, [], 'nothing is known yet that was not known when it was asked to start');
+  });
+
+  test('once it is pinned it says when the first frame is heard, and tells the group so, once', async () => {
+    const { env, told } = watched({ tracks: ONE, order: ['/a'] });
+    const speaker = fakeSpeaker('kitchen');
+    env.scheduler.add(speaker);
+    env.scheduler.start({ item: env.items['/a'], frame: 2 * SECOND });
+    await settle();
+    const origin = env.scheduler.originUs;
+    assert.deepEqual(env.scheduler.timeline(), { pinned: true, tracks: [{ item: env.items['/a'], frame: 2 * SECOND, atUs: origin }] });
+    assert.deepEqual(told, [{ pinned: true, tracks: [{ item: env.items['/a'], frame: 2 * SECOND, atUs: origin }] }]);
+    assert.ok(origin > env.clock.us, 'a moment that is still to come when it is told');
+    // That is the moment the speaker is to play that very frame at.
+    assert.deepEqual(chunkWith(speaker, 1, 2 * SECOND), { ts: origin, frame: 0 });
+    await run(env, 3000);
+    assert.equal(told.length, 1, 'time passing is not a change');
+    assert.deepEqual(env.scheduler.timeline().tracks, [{ item: env.items['/a'], frame: 2 * SECOND, atUs: origin }], 'and the track is said the same way however long it has played');
+  });
+
+  test('the next track is on it a few seconds before it is heard, with the time its first frame is heard', async () => {
+    const { env, told } = watched({ tracks: TWO, order: ['/a', '/b'] });
+    const speaker = fakeSpeaker('kitchen');
+    env.scheduler.add(speaker);
+    env.scheduler.start(env.first);
+    await settle();
+    const origin = env.scheduler.originUs;
+    await run(env, 2000);
+    assert.equal(env.scheduler.timeline().tracks.length, 1, 'six seconds before the end the queue can still change');
+    assert.equal(told.length, 1);
+    await run(env, 2000);
+    const change = origin + us(boundary);
+    assert.deepEqual(env.scheduler.timeline(), { pinned: true, tracks: [
+      { item: env.items['/a'], frame: 0, atUs: origin },
+      { item: env.items['/b'], frame: 0, atUs: change },
+    ] });
+    assert.equal(told.length, 2, 'the group is told when the track is put on the timeline');
+    assert.deepEqual(told[1].tracks.map((track) => track.item.id), ['/a', '/b']);
+    const ahead = (change - env.asked[0].atUs) / 1000;
+    assert.ok(ahead > 0 && ahead <= COMMIT_MS, `it is known ${ahead} ms before it is heard`);
+
+    // The speaker is to play the first frame of the second track at exactly that time.
+    await run(env, 3000);
+    const first = chunkWith(speaker, 2, 0);
+    assert.equal(first.ts + us(first.frame), change);
+  });
+
+  test('the track that has played is off it once a tick has seen it end, and the list is by time meanwhile', async () => {
+    const { env } = watched({ tracks: TWO, order: ['/a', '/b'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    const origin = env.scheduler.originUs;
+    const change = origin + us(boundary);
+    await run(env, 8000);
+    // Past the change, with no tick in between: the list still begins with the track the last tick found playing.
+    env.clock.us = change + 5000;
+    const stale = env.scheduler.timeline().tracks;
+    assert.deepEqual(stale.map((track) => [track.item.id, track.atUs]), [['/a', origin], ['/b', change]]);
+    assert.equal(stale.filter((track) => track.atUs <= env.clock.us).at(-1).item.id, '/b', 'whoever asks picks by the time');
+    env.scheduler.tick();
+    assert.deepEqual(env.scheduler.timeline().tracks, [{ item: env.items['/b'], frame: 0, atUs: change }]);
+  });
+
+  test('a track that could not be played is not on it: what follows it is, at the time the gap would have begun', async () => {
+    const tracks = { '/a': { frames: 8 * SECOND, marker: 1 }, '/broken': { fail: 'start' }, '/c': { frames: 6 * SECOND, marker: 3 } };
+    const { env, told } = watched({ tracks, order: ['/a', '/broken', '/c'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    const origin = env.scheduler.originUs;
+    await run(env, 4000);
+    assert.deepEqual(env.scheduler.timeline().tracks.map((track) => [track.item.id, track.atUs]), [['/a', origin], ['/c', origin + us(8 * SECOND)]]);
+    assert.deepEqual(env.happened('failed').map(([, id]) => id), ['/broken']);
+    assert.deepEqual(told.at(-1).tracks.map((track) => track.item.id), ['/a', '/c']);
+  });
+
+  test('a file that decodes to nothing is not on it either: it has been read, and there is nothing of it to hear', async () => {
+    const tracks = { '/a': { frames: 8 * SECOND, marker: 1 }, '/empty': { frames: 0, marker: 7 }, '/c': { frames: 6 * SECOND, marker: 3 } };
+    const { env, told } = watched({ tracks, order: ['/a', '/empty', '/c'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    const origin = env.scheduler.originUs;
+    await run(env, 4000);
+    assert.deepEqual(env.happened('failed'), [['failed', '/empty', 'there is no audio in this file']]);
+    assert.deepEqual(env.scheduler.timeline().tracks.map((track) => [track.item.id, track.atUs]), [['/a', origin], ['/c', origin + us(8 * SECOND)]]);
+    for (const line of told) { assert.equal(line.tracks.some((track) => track.item.id === '/empty'), false, 'at no moment was it said to be on the timeline'); }
+  });
+
+  test('a start whose first track cannot be played: while the next is prepared it is that one the timeline begins with, as the place says', async () => {
+    const tracks = { '/broken': { fail: 'start' }, '/a': { frames: 8 * SECOND, marker: 1 } };
+    const { env, told } = watched({ tracks, order: ['/broken', '/a'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.library.held = true;        // every decoder answers only when it is told to
+    env.scheduler.start(env.first);
+    await settle();
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/broken'], frame: 0 }] }, 'not known to be broken yet');
+    env.library.release();          // it answers: it cannot be decoded
+    env.library.held = true;        // and the one opened in its place is slow to answer
+    await settle();
+    assert.equal(env.scheduler.phase, 'preparing');
+    assert.deepEqual(env.scheduler.position(), { item: env.items['/a'], frame: 0 });
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/a'], frame: 0 }] });
+    assert.deepEqual(told, [{ pinned: false, tracks: [{ item: env.items['/a'], frame: 0 }] }], 'the group is told that the start will begin with another track');
+    env.library.release();
+    await settle();
+    assert.deepEqual(env.scheduler.timeline(), { pinned: true, tracks: [{ item: env.items['/a'], frame: 0, atUs: env.scheduler.originUs }] });
+    assert.equal(told.length, 2, 'and once more, when the time was known');
+  });
+
+  test('a seek to the very end of a track: the start will begin with the next one, and the group is told so though nothing failed', async () => {
+    const { env, told } = watched({ tracks: TWO, order: ['/a', '/b'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    await run(env, 1000);
+    env.library.held = true;        // every decoder answers only when it is told to
+    env.scheduler.jump({ item: env.items['/a'], frame: boundary });
+    await settle();
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/a'], frame: boundary }] }, 'where it was sent');
+    assert.equal(told.length, 1, 'the group asked for the seek: it is not told of it');
+    env.library.release();          // it answers: the track has nothing from there on, which is no failure
+    env.library.held = true;        // and the track that follows is slow to answer
+    await settle();
+    assert.equal(env.scheduler.phase, 'preparing');
+    assert.deepEqual(env.happened('failed'), []);
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/b'], frame: 0 }] });
+    assert.deepEqual(told.slice(1), [{ pinned: false, tracks: [{ item: env.items['/b'], frame: 0 }] }], 'what is shown of the place has changed, and nothing else would say so before the audio is there');
+    env.library.release();
+    await settle();
+    assert.deepEqual(env.scheduler.timeline(), { pinned: true, tracks: [{ item: env.items['/b'], frame: 0, atUs: env.scheduler.originUs }] });
+    assert.equal(told.length, 3);
+  });
+
+  test('a track that follows one with audio in it, taken while a start is still prepared, changes nothing of where the start begins: nothing is told', async () => {
+    // "/short" is decoded whole before the first chunk is there, and "/b" is opened behind it.
+    const tracks = { '/short': { frames: SECOND, marker: 5 }, '/b': { frames: 6 * SECOND, marker: 2 } };
+    const { env, told } = watched({ tracks, order: ['/short', '/b'], hold: true });
+    env.scheduler.add(fakeSpeaker('flac', { formats: [FLAC] }));
+    env.scheduler.start(env.first);
+    await settle();
+    assert.equal(env.scheduler.phase, 'preparing');
+    assert.deepEqual(env.scheduler.committed(), ['/short', '/b'], 'both are taken');
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/short'], frame: 0 }] });
+    assert.deepEqual(told, []);
+  });
+
+  test('a track that begins in its middle says so', async () => {
+    const { env } = watched({ tracks: TWO, order: ['/a', { file: '/b', frame: 2 * SECOND }] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    await run(env, 4000);
+    assert.deepEqual(env.scheduler.timeline().tracks[1], { item: env.items['/b'], frame: 2 * SECOND, atUs: env.scheduler.originUs + us(boundary) });
+  });
+
+  test('a seek: no time again while it is prepared, then the new one', async () => {
+    const { env, told } = watched({ tracks: TWO, order: ['/a', '/b'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    const before = env.scheduler.originUs;
+    await run(env, 3000);
+    env.scheduler.jump({ item: env.items['/a'], frame: SECOND });
+    assert.deepEqual(env.scheduler.timeline(), { pinned: false, tracks: [{ item: env.items['/a'], frame: SECOND }] });
+    assert.equal(told.length, 1, 'the group asked for the seek: it is not told of it');
+    await settle();
+    const origin = env.scheduler.originUs;
+    assert.ok(origin > before);
+    assert.deepEqual(env.scheduler.timeline(), { pinned: true, tracks: [{ item: env.items['/a'], frame: SECOND, atUs: origin }] });
+    assert.equal(told.length, 2);
+    assert.deepEqual(told[1], { pinned: true, tracks: [{ item: env.items['/a'], frame: SECOND, atUs: origin }] });
+  });
+
+  test('a seek to the last seconds of a track: what follows is on the timeline as soon as the place is', async () => {
+    const { env, told } = watched({ tracks: TWO, order: ['/a', '/b'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    await run(env, 1000);
+    env.scheduler.jump({ item: env.items['/a'], frame: 6 * SECOND });
+    await settle();
+    const origin = env.scheduler.originUs;
+    assert.deepEqual(env.scheduler.timeline().tracks, [
+      { item: env.items['/a'], frame: 6 * SECOND, atUs: origin },
+      { item: env.items['/b'], frame: 0, atUs: origin + us(boundary - 6 * SECOND) },
+    ]);
+    assert.deepEqual(told.slice(1).map((line) => line.tracks.length), [1, 2], 'told of the place, and then of what follows it');
+  });
+
+  test('a track queued after the last one was taken for the end is on it once its first audio is there', async () => {
+    const { env, told } = watched({ tracks: TWO, order: ['/a'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    const origin = env.scheduler.originUs;
+    await run(env, 5000);
+    assert.equal(env.asked.length, 1, 'the queue was asked, and had nothing');
+    assert.equal(env.scheduler.timeline().tracks.length, 1);
+    env.following.push('/b');
+    env.scheduler.queueChanged();
+    assert.equal(env.scheduler.timeline().tracks.length, 1, 'taken from the queue, and nothing of it decoded yet');
+    assert.equal(told.length, 1);
+    await settle();
+    assert.deepEqual(env.scheduler.timeline().tracks.map((track) => [track.item.id, track.atUs]), [['/a', origin], ['/b', origin + us(boundary)]]);
+    assert.equal(told.length, 2);
+  });
+
+  test('a track is on it when its first audio has been decoded, not when it is taken from the queue', async () => {
+    const { env, told } = watched({ tracks: TWO, order: ['/a', '/b'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    await run(env, 3000);
+    // From here the decoder of whatever is opened next answers only when it is told to.
+    env.library.held = true;
+    await run(env, 1000);
+    assert.equal(env.asked.length, 1, 'the next track has been taken from the queue');
+    assert.deepEqual(env.scheduler.committed(), ['/a', '/b']);
+    assert.deepEqual(env.scheduler.timeline().tracks.map((track) => track.item.id), ['/a'], 'and it may still turn out that it cannot be played');
+    assert.equal(told.length, 1);
+    env.library.held = false;
+    env.library.release();
+    await settle();
+    assert.deepEqual(env.scheduler.timeline().tracks.map((track) => track.item.id), ['/a', '/b']);
+    assert.equal(told.length, 2);
+  });
+
+  test('stopped, there is none again, and nothing more is told', async () => {
+    const { env, told } = watched({ tracks: ONE, order: ['/a'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    env.scheduler.stop();
+    assert.equal(env.scheduler.timeline(), null);
+    await settle();
+    assert.equal(told.length, 1);
+  });
+
+  test('a group that has no use for it is not asked to take it: the hook is optional', async () => {
+    const env = setup({ tracks: TWO, order: ['/a', '/b'] });
+    env.scheduler.add(fakeSpeaker('kitchen'));
+    env.scheduler.start(env.first);
+    await settle();
+    await run(env, 9000);
+    assert.equal(env.scheduler.phase, 'playing');
+    assert.deepEqual(env.happened('ended'), []);
   });
 });

@@ -25,6 +25,10 @@
  *     group/update on change, stream/start, audio chunks, stream/clear and
  *     stream/end, and commands for its player role, each only where the spec
  *     allows it
+ *   - the controller and metadata roles: a client that lists them has them;
+ *     it is told its group's state promptly, once, and then only what has
+ *     changed; a command is passed on only when the state it was last sent
+ *     offers it, and what a command holds is checked either way
  */
 
 import { describe, test } from 'node:test';
@@ -34,6 +38,7 @@ import { createConnection, MAX_HELLO_BYTES, MAX_HELLO_DEPTH, MAX_CLIENT_MESSAGE_
 import { generateKeypair } from '../../src/multiroom/noise.js';
 import * as wire from '../../src/multiroom/wire.js';
 import { createClientProtocol, playerHello, playerState, SUITES } from '../helpers/multiroom-client.mjs';
+import { SETTLE_US } from '../../src/multiroom/roles/metadata.js';
 
 const SERVER = generateKeypair();
 const SERVER_ID = SERVER.publicKey.toString('base64url');
@@ -284,11 +289,11 @@ describe('multiroom connection: client/hello and activation', () => {
 
   test('roles: the first version it lists that this server has; the rest are noted, not errors', () => {
     const h = open();
-    const { activate } = h.activate(playerHello({ supported_roles: ['player@v2', 'metadata@v1', 'player@v1', 'controller@v1', '_acme_light@v1'] }));
+    const { activate } = h.activate(playerHello({ supported_roles: ['player@v2', 'artwork@v1', 'player@v1', 'visualizer@v1', '_acme_light@v1'] }));
     assert.deepEqual(activate.payload.active_roles, ['player@v1']);
     const asked = h.logs.find((l) => l.includes('asks for roles this server does not have'));
-    assert.match(asked, /"player@v2", "metadata@v1", "controller@v1"$/, 'a role of its own (leading underscore) says nothing about this server being behind');
-    assert.deepEqual(h.connection.snapshot().listedRoles, ['player@v2', 'metadata@v1', 'player@v1', 'controller@v1', '_acme_light@v1']);
+    assert.match(asked, /"player@v2", "artwork@v1", "visualizer@v1"$/, 'a role of its own (leading underscore) says nothing about this server being behind');
+    assert.deepEqual(h.connection.snapshot().listedRoles, ['player@v2', 'artwork@v1', 'player@v1', 'visualizer@v1', '_acme_light@v1']);
   });
 
   test('roles this server lacks are noted once each: later versions too, an application\'s own versions never', () => {
@@ -1118,5 +1123,386 @@ describe('multiroom connection: what its group and its scheduler tell it', () =>
     waiting = 0;
     assert.equal(h.connection.buffered(), 0);
     assert.equal(h.connection.snapshot().unsentBytes, 0);
+  });
+});
+
+describe('multiroom connection: the controller and metadata roles', () => {
+  const ALL = ['player@v1', 'controller@v1', 'metadata@v1'];
+  const hello = (roles = ALL, extra = {}) => playerHello({ supported_roles: roles, ...extra });
+  /** A remote: it commands and shows, and plays nothing. */
+  const remoteHello = (roles = ['controller@v1', 'metadata@v1']) => {
+    const { 'player@v1_support': _support, ...rest } = playerHello({ supported_roles: roles });
+    return rest;
+  };
+  // What a client is told when nobody has said anything of its group runs once the work in hand is done.
+  const settled = () => new Promise((resolve) => { setImmediate(resolve); });
+  const controls = (extra = {}) => ({ commands: ['play', 'pause', 'next', 'volume', 'mute', 'seek'], volume: 40, muted: false, repeat: 'off', shuffle: false, seekMaxMs: 200000, ...extra });
+  const track = (title = 'One') => ({ title, artist: 'Someone', album: 'Something', durationMs: 200000 });
+  const resting = (title, positionMs = 0) => ({ now: { track: track(title), positionMs, playing: false }, later: null });
+  /** Active, with both roles, and told what its group's state is. Returns the harness, and the commands that were passed on. */
+  function commander(state = controls()) {
+    const commands = [];
+    const h = open({ onCommand: (connection, command) => commands.push([connection.id, command]) });
+    h.activate(hello());
+    h.connection.setServerState({ controller: state });
+    h.take();
+    return { h, commands };
+  }
+
+  test('a client that lists them has them, in its own order, and nothing is noted as missing', () => {
+    const h = open();
+    const { activate } = h.activate(hello(['metadata@v1', 'player@v1', 'controller@v1']));
+    assert.deepEqual(activate.payload.active_roles, ['metadata@v1', 'player@v1', 'controller@v1']);
+    assert.deepEqual(h.connection.snapshot().roles, ['metadata@v1', 'player@v1', 'controller@v1']);
+    assert.equal(h.logs.some((l) => l.includes('asks for roles this server does not have')), false);
+    assert.equal(h.connection.isController, true);
+    assert.equal(h.connection.showsMetadata, true);
+    assert.equal(h.connection.isPlayer, true);
+  });
+
+  test('a speaker that lists neither has neither', () => {
+    const h = open();
+    h.activate();
+    assert.equal(h.connection.isController, false);
+    assert.equal(h.connection.showsMetadata, false);
+  });
+
+  test('one version of each: a later one is noted, and the one this server has is taken', () => {
+    const h = open();
+    const { activate } = h.activate(hello(['controller@v2', 'controller@v1', 'metadata@v1', 'metadata@v1', 'player@v1']));
+    assert.deepEqual(activate.payload.active_roles, ['controller@v1', 'metadata@v1', 'player@v1']);
+    assert.match(h.logs.join('\n'), /asks for roles this server does not have: "controller@v2"$/m);
+  });
+
+  test('a remote: a client with no player role can command and show all the same', () => {
+    const h = open();
+    const { activate } = h.activate(remoteHello());
+    assert.deepEqual(activate.payload, { activities: [], active_roles: ['controller@v1', 'metadata@v1'] });
+    assert.equal(h.connection.isPlayer, false);
+    assert.equal(h.connection.isController, true);
+    assert.equal(h.connection.setPlayback(true), true, 'the connection may play, though this client has nothing to play with');
+  });
+
+  test('a client that is left idle has no roles, these two included, and is told nothing', async () => {
+    const h = open({ approved: false });
+    assert.deepEqual(h.activate(hello()).activate.payload.active_roles, []);
+    assert.equal(h.connection.isController, false);
+    assert.equal(h.connection.setServerState({ controller: controls(), metadata: resting('One') }), true);
+    await settled();
+    assert.deepEqual(h.take(), []);
+  });
+
+  test('nobody having said anything of its group, it is told promptly what holds of none: nothing to command, nothing on', async () => {
+    const h = open();
+    h.activate(hello());
+    assert.deepEqual(h.sent, [], 'not before whoever knows its group has had the chance to say');
+    await settled();
+    const before = h.peek();
+    const told = h.take();
+    assert.equal(told.length, 1, 'one message for both roles');
+    assert.equal(told[0].type, 'server/state');
+    assert.deepEqual(told[0].payload.controller, { supported_commands: [], volume: 100, muted: false, repeat: 'off', shuffle: false });
+    assert.deepEqual(Object.keys(told[0].payload.metadata), ['timestamp']);
+    assert.ok(told[0].payload.metadata.timestamp <= before, 'stamped with a moment that has passed');
+    await settled();
+    assert.deepEqual(h.take(), [], 'once');
+  });
+
+  test('whoever knows its group says so first, and that is all it is told', async () => {
+    const h = open();
+    h.activate(hello());
+    const at = h.peek();
+    assert.equal(h.connection.setServerState({ controller: controls(), metadata: resting('One', 3000), at }), true);
+    assert.deepEqual(h.take(), [{
+      type: 'server/state',
+      payload: {
+        controller: { supported_commands: ['play', 'pause', 'next', 'volume', 'mute', 'seek'], volume: 40, muted: false, repeat: 'off', shuffle: false, seek_max_ms: 200000 },
+        // (A state that rests is stamped a moment before the moment it was told for: roles/metadata.js.)
+        metadata: { timestamp: at - SETTLE_US, title: 'One', artist: 'Someone', album: 'Something', progress: { track_progress: 3000, track_duration: 200000, playback_speed: 0 } },
+      },
+    }]);
+    await settled();
+    assert.deepEqual(h.take(), [], 'what holds of no group is not said after what holds of its own');
+  });
+
+  test('told of one role only, it is told what holds of none for the other', async () => {
+    const h = open();
+    h.activate(hello());
+    h.connection.setServerState({ controller: controls() });
+    assert.deepEqual(Object.keys(h.take()[0].payload), ['controller']);
+    await settled();
+    const [rest, ...more] = h.take();
+    assert.deepEqual(more, []);
+    assert.deepEqual(Object.keys(rest.payload), ['metadata']);
+    assert.deepEqual(Object.keys(rest.payload.metadata), ['timestamp']);
+  });
+
+  test('each role is told what is its own, and a client with neither is told nothing', async () => {
+    const onlyController = open();
+    onlyController.activate(hello(['player@v1', 'controller@v1']));
+    onlyController.connection.setServerState({ controller: controls(), metadata: resting('One') });
+    assert.deepEqual(Object.keys(onlyController.take()[0].payload), ['controller']);
+
+    const onlyMetadata = open();
+    onlyMetadata.activate(hello(['player@v1', 'metadata@v1']));
+    onlyMetadata.connection.setServerState({ controller: controls(), metadata: resting('One') });
+    assert.deepEqual(Object.keys(onlyMetadata.take()[0].payload), ['metadata']);
+
+    const neither = open();
+    neither.activate();
+    assert.equal(neither.connection.setServerState({ controller: controls(), metadata: resting('One') }), true);
+    await settled();
+    assert.deepEqual(neither.take(), []);
+    for (const h of [onlyController, onlyMetadata]) {
+      await settled();
+      assert.deepEqual(h.take(), [], 'and nothing of a role it does not have afterwards either');
+    }
+  });
+
+  test('it is sent only what it does not hold already', () => {
+    const h = open();
+    h.activate(hello());
+    h.connection.setServerState({ controller: controls(), metadata: resting('One') });
+    h.take();
+    h.connection.setServerState({ controller: controls(), metadata: resting('One') });
+    h.connection.setServerState({ controller: controls({ commands: ['seek', 'mute', 'volume', 'next', 'pause', 'play'] }), metadata: resting('One') });
+    assert.deepEqual(h.take(), [], 'the same again, and the same in another order');
+
+    h.connection.setServerState({ controller: controls({ volume: 41 }), metadata: resting('One') });
+    const [volume] = h.take();
+    assert.deepEqual(Object.keys(volume.payload), ['controller'], 'the role whose state changed, whole, and not the other');
+    assert.equal(volume.payload.controller.volume, 41);
+    assert.equal(volume.payload.controller.seek_max_ms, 200000);
+
+    h.connection.setServerState({ controller: controls({ volume: 41 }), metadata: resting('Two') });
+    const [title] = h.take();
+    assert.deepEqual(Object.keys(title.payload), ['metadata']);
+    assert.equal(title.payload.metadata.title, 'Two');
+
+    h.connection.setServerState({ controller: null, metadata: null });
+    h.connection.setServerState({});
+    h.connection.setServerState();
+    assert.deepEqual(h.take(), [], 'null leaves a role as it was');
+  });
+
+  test('what holds now and what is to follow are two messages, in that order', () => {
+    const h = open();
+    h.activate(hello(['player@v1', 'metadata@v1']));
+    const at = h.peek();
+    h.connection.setServerState({
+      metadata: { now: { track: track('One'), positionMs: 0, playing: false }, later: { track: track('One'), positionMs: 0, playing: true, timestampUs: at + 400000 } },
+      at,
+    });
+    const sent = h.take();
+    assert.deepEqual(sent.map((m) => m.type), ['server/state', 'server/state']);
+    assert.deepEqual(sent.map((m) => Object.keys(m.payload)), [['metadata'], ['metadata']]);
+    assert.deepEqual(sent.map((m) => m.payload.metadata.timestamp), [at - SETTLE_US, at + 400000]);
+    assert.deepEqual(sent.map((m) => m.payload.metadata.progress.playback_speed), [0, 1000]);
+  });
+
+  test('with no moment given, "now" is the moment it is told', () => {
+    const h = open();
+    h.activate(hello(['player@v1', 'metadata@v1']));
+    const before = h.peek();
+    h.connection.setServerState({ metadata: resting('One') });
+    const stamp = h.take()[0].payload.metadata.timestamp;
+    assert.ok(stamp > before - SETTLE_US && stamp <= h.peek() - SETTLE_US, 'the moment it was told, less the moment a state that rests is stamped back by');
+  });
+
+  test('nothing is said before the first server/activate, whoever asks', () => {
+    let early = null;
+    let connection = null;
+    const h = open({
+      joinGroup: (joining) => {
+        connection = joining;
+        early = joining.setServerState({ controller: controls(), metadata: resting('One') });
+        return GROUP;
+      },
+    });
+    const { activate, group } = h.activate(hello());
+    assert.equal(early, false);
+    assert.equal(activate.type, 'server/activate');
+    assert.equal(group.type, 'group/update');
+    assert.deepEqual(h.sent, [], 'and what was asked too early was not kept for later');
+    assert.equal(connection.setServerState({ controller: controls() }), true, 'from then on it may be');
+  });
+
+  test('nothing is said to a connection that is closing or has closed', async () => {
+    const closing = open();
+    closing.activate(hello());
+    closing.connection.close('the engine is stopping', 1001);
+    assert.equal(closing.connection.setServerState({ controller: controls(), metadata: resting('One') }), false);
+    await settled();
+    assert.deepEqual(closing.take(), []);
+
+    const gone = open();
+    gone.activate(hello());
+    gone.connection.closed();
+    assert.equal(gone.connection.setServerState({ controller: controls() }), false);
+    await settled();
+    assert.deepEqual(gone.take(), [], 'not what holds of no group either: it went before that could be said');
+  });
+
+  test('a state that cannot be one is a mistake of whoever made it: it is thrown back, and nothing is sent', () => {
+    const h = open();
+    h.activate(hello());
+    assert.throws(() => h.connection.setServerState({ controller: controls({ repeat: 'twice' }) }), TypeError);
+    assert.throws(() => h.connection.setServerState({ metadata: { now: { track: track(), positionMs: 0, playing: true, timestampUs: h.peek() + 5_000_000 }, later: null } }), TypeError);
+    assert.deepEqual(h.take(), []);
+    assert.equal(h.dropped, false);
+  });
+
+  test('nothing is counted as sent that was not: one role\'s state that cannot be made takes the other\'s with it, and both are said the next time', async () => {
+    const commands = [];
+    const h = open({ onCommand: (_connection, command) => commands.push(command) });
+    h.activate(hello());
+    const future = { now: { track: track(), positionMs: 0, playing: true, timestampUs: h.peek() + 5_000_000 }, later: null };
+    // A good controller state together with a metadata state that cannot be one: neither goes out.
+    assert.throws(() => h.connection.setServerState({ controller: controls(), metadata: future }), TypeError);
+    assert.deepEqual(h.take(), []);
+    // So the commands of that controller state were never offered: one of them is not passed on.
+    h.send('client/command', { controller: { command: 'play' } });
+    assert.deepEqual(commands, []);
+    // And the same controller state, said again, is sent: it was not counted as held.
+    h.connection.setServerState({ controller: controls() });
+    assert.deepEqual(h.take().map((m) => Object.keys(m.payload)), [['controller']]);
+    h.send('client/command', { controller: { command: 'play' } });
+    assert.deepEqual(commands, [{ command: 'play' }]);
+    // The other way round: a controller state that cannot be one keeps a good metadata state back with it.
+    assert.throws(() => h.connection.setServerState({ controller: controls({ volume: 150 }), metadata: resting('One') }), TypeError);
+    assert.deepEqual(h.take(), []);
+    h.connection.setServerState({ metadata: resting('One') });
+    assert.deepEqual(h.take().map((m) => Object.keys(m.payload)), [['metadata']], 'the metadata state was not counted as held either');
+    await settled();
+    assert.deepEqual(h.take(), [], 'and nothing of no group is said over what was said');
+  });
+
+  test('a client\'s state may hold what it likes for a role that has nothing to say there: it is not read', () => {
+    const h = open();
+    h.activate(hello());
+    // (A field named for nothing at all, too: the two roles have no name for an object in client/state.)
+    h.send('client/state', playerState({}, { controller: { command: 'play' }, metadata: 'what?', null: { volume: 300 }, undefined: 5 }));
+    assert.equal(h.dropped, false);
+    assert.deepEqual(h.events.filter((event) => event === 'state'), ['state']);
+    assert.equal(h.connection.player().state.volume, 60, 'and what its player says of itself is taken as ever');
+    assert.equal(h.logs.some((line) => line.startsWith('error')), false);
+  });
+
+  test('a command it was offered is passed on, with what it holds', () => {
+    const { h, commands } = commander();
+    h.send('client/command', { controller: { command: 'play' } });
+    h.send('client/command', { controller: { command: 'volume', volume: 55 } });
+    h.send('client/command', { controller: { command: 'mute', mute: true } });
+    h.send('client/command', { controller: { command: 'seek', position_ms: 61000 } });
+    assert.deepEqual(commands, [
+      [h.connection.id, { command: 'play' }],
+      [h.connection.id, { command: 'volume', volume: 55 }],
+      [h.connection.id, { command: 'mute', mute: true }],
+      [h.connection.id, { command: 'seek', positionMs: 61000 }],
+    ]);
+    assert.equal(h.connection.snapshot().messages.commands, 4);
+    assert.deepEqual(h.take(), [], 'a command has no answer');
+    assert.equal(h.dropped, false);
+  });
+
+  test('a command it was not offered is ignored, and the connection carries on', () => {
+    const { h, commands } = commander();
+    h.send('client/command', { controller: { command: 'stop' } });            // the spec's, and not offered here
+    h.send('client/command', { controller: { command: 'switch' } });
+    h.send('client/command', { controller: { command: 'seek_relative', offset_ms: 5000 } });
+    h.send('client/command', { controller: { command: 'dance' } });           // not the spec's at all
+    h.send('client/command', {});                                            // nothing for any role
+    h.send('client/command', { _acme_light: { command: 'on' } });             // an application's own
+    assert.deepEqual(commands, []);
+    assert.equal(h.connection.snapshot().messages.commands, 0);
+    assert.equal(h.dropped, false);
+    h.send('client/command', { controller: { command: 'next' } });
+    assert.equal(commands.length, 1, 'still listening');
+    assert.match(h.logs.join('\n'), /debug: speaker #\d+: a controller command it was not offered \(stop\); ignored/);
+  });
+
+  test('before it has been told any state it has been offered nothing', () => {
+    const commands = [];
+    const h = open({ onCommand: (_connection, command) => commands.push(command) });
+    h.activate(hello());
+    h.send('client/command', { controller: { command: 'play' } });
+    assert.deepEqual(commands, []);
+    assert.equal(h.dropped, false);
+  });
+
+  test('a command that was taken back while it was on its way is ignored; one that was added is taken', () => {
+    const { h, commands } = commander();
+    h.connection.setServerState({ controller: controls({ commands: ['pause', 'stop'] }) });
+    h.send('client/command', { controller: { command: 'play' } });
+    h.send('client/command', { controller: { command: 'seek', position_ms: 5 } });
+    assert.deepEqual(commands, []);
+    h.send('client/command', { controller: { command: 'stop' } });
+    assert.deepEqual(commands.map(([, command]) => command), [{ command: 'stop' }]);
+  });
+
+  test('a volume and a mute nobody can set, and a seek with nowhere to go, are not offered whatever the state listed', () => {
+    const { h, commands } = commander(controls({ volume: null, muted: null, seekMaxMs: null }));
+    h.send('client/command', { controller: { command: 'volume', volume: 50 } });
+    h.send('client/command', { controller: { command: 'mute', mute: true } });
+    h.send('client/command', { controller: { command: 'seek', position_ms: 0 } });
+    assert.deepEqual(commands, []);
+    h.send('client/command', { controller: { command: 'pause' } });
+    assert.equal(commands.length, 1);
+  });
+
+  for (const [what, controller] of [
+    ['a volume of 300', { command: 'volume', volume: 300 }],
+    ['a volume command with no volume', { command: 'volume' }],
+    ['a mute that is not yes or no', { command: 'mute', mute: 'yes' }],
+    ['a seek to no place', { command: 'seek' }],
+    ['a relative seek of half a millisecond', { command: 'seek_relative', offset_ms: 0.5 }],
+    ['a command that is not a word', { command: 7 }],
+    ['a controller object that is not one', 'play'],
+    ['a controller object that is a list', [{ command: 'play' }]],
+    ['a controller object that is null', null],
+  ]) {
+    test(`${what} is a protocol error, whether or not the command is offered: the connection closes without a word`, () => {
+      const offeredAll = commander(controls({ commands: ['play', 'volume', 'mute', 'seek', 'seek_relative'] }));
+      offeredAll.h.send('client/command', { controller });
+      assert.equal(offeredAll.h.dropped, true);
+      assert.deepEqual(offeredAll.h.take(), []);
+      assert.deepEqual(offeredAll.commands, []);
+
+      const offeredNone = commander(controls({ commands: [] }));
+      offeredNone.h.send('client/command', { controller });
+      assert.equal(offeredNone.h.dropped, true);
+      assert.deepEqual(offeredNone.commands, []);
+    });
+  }
+
+  test('a client without the controller role may put what it likes in client/command: it is not read', () => {
+    const commands = [];
+    const h = open({ onCommand: (_connection, command) => commands.push(command) });
+    h.activate(hello(['player@v1', 'metadata@v1']));
+    h.connection.setServerState({ controller: controls() });   // offered to nobody: it has no such role
+    h.take();
+    h.send('client/command', { controller: { command: 'play' } });
+    h.send('client/command', { controller: { command: 'volume', volume: 300 } });
+    h.send('client/command', { controller: 'nonsense' });
+    assert.equal(h.dropped, false);
+    assert.deepEqual(commands, []);
+    h.send('client/time', { client_transmitted: 1 });
+    assert.equal(h.take()[0].type, 'server/time', 'still answering');
+  });
+
+  test('a command before client/hello is out of place, like anything else there', () => {
+    const h = open();
+    h.handshake();
+    h.send('client/command', { controller: { command: 'play' } });
+    assert.equal(h.dropped, true);
+  });
+
+  test('the roles and the count of commands are in what the engine reports of a speaker', () => {
+    const { h } = commander();
+    h.send('client/command', { controller: { command: 'play' } });
+    const snapshot = h.connection.snapshot();
+    assert.deepEqual(snapshot.roles, ALL);
+    assert.equal(snapshot.messages.commands, 1);
+    assert.deepEqual(snapshot.ready, [], 'ready is about what a client has reported of itself: these two roles report nothing');
   });
 });

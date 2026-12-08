@@ -526,6 +526,96 @@ const MSTREAMPLAYER = (() => {
     };
   }
 
+  // ── this device's own controls, while it is a speaker ─────────────────
+  //
+  // A device that plays shows the track where its system shows what plays:
+  // the lock screen, the notification, a headset's buttons (the browser's
+  // Media Session). While this page is one of the group's speakers the
+  // group tells it what is heard, timed to the audio, and what it may
+  // command, over the speaker's own connection: it does that for every
+  // Sendspin client that asks. A media key's command goes back the same
+  // way. (core.mediaView and core.mediaCommand have the how. The page's own
+  // buttons stay on the HTTP API: they work on a page that is no speaker.)
+
+  let deviceShown = null;   // what was last put on the device: { texts, keys }. Nothing is set twice
+
+  const mediaSession = () => (typeof navigator !== 'undefined' && navigator.mediaSession ? navigator.mediaSession : null);
+
+  /** A media key was pressed: send what it stands for. */
+  function mediaKey(action, details) {
+    const asked = core.mediaCommand(action, details);
+    // (A key pressed in the moment this device stopped being a speaker is nobody's any more.)
+    if (asked === null || sendspin === null || mstreamModule.speaker.state === 'off') { return; }
+    try {
+      sendspin.sendCommand(asked[0], asked[1]);
+    } catch (_err) {
+      // The group does not offer that any more: its next word takes the key away.
+    }
+  }
+
+  /** Take off the device whatever this page put there. */
+  function clearDevice() {
+    const session = mediaSession();
+    if (session === null || deviceShown === null) { return; }
+    deviceShown = null;
+    for (const action of Object.keys(core.MEDIA_ACTIONS)) {
+      try { session.setActionHandler(action, null); } catch (_err) { /* an action this browser does not have */ }
+    }
+    session.metadata = null;
+    session.playbackState = 'none';
+  }
+
+  /**
+   * Put on the device what the group says of itself. `serverState` is what
+   * the Sendspin client holds of the server's state, as it hands it over
+   * whenever anything of it changes.
+   */
+  function showOnDevice(serverState) {
+    const session = mediaSession();
+    if (session === null) { return; }
+    // A word that comes when this device is no speaker (a client that lets go
+    // says so as it goes) is not shown. Whatever was shown has been taken off,
+    // or is about to be, by what made it stop.
+    if (sendspin === null || mstreamModule.speaker.state === 'off') { return; }
+    // The client holds nothing of what plays: its connection has dropped, or
+    // the group has yet to speak. What is shown stays. The audio it was sent
+    // plays on for a moment, and the group speaks again when the connection
+    // is back. (A group with nothing on says so, and that is taken off.)
+    if (!serverState || !serverState.metadata) { return; }
+    let progress = null;
+    try { progress = sendspin.trackProgress; } catch (_err) { /* nothing to count from yet */ }
+    const view = core.mediaView(serverState, progress);
+    if (view === null) {
+      clearDevice();
+      return;
+    }
+    const texts = JSON.stringify([view.title, view.artist, view.album]);
+    const keys = JSON.stringify(view.actions);
+    const was = deviceShown === null ? { texts: null, keys: null } : deviceShown;
+    if (texts !== was.texts && typeof MediaMetadata === 'function') {
+      session.metadata = new MediaMetadata({ title: view.title, artist: view.artist, album: view.album, artwork: [] });
+    }
+    if (keys !== was.keys) {
+      for (const action of Object.keys(view.actions)) {
+        const handler = view.actions[action] ? (details) => { mediaKey(action, details); } : null;
+        try { session.setActionHandler(action, handler); } catch (_err) { /* an action this browser does not have */ }
+      }
+    }
+    deviceShown = { texts, keys };
+    // Whether it plays or rests, as the group says. (The Sendspin client sets
+    // this too, when its stream starts and when it ends, which is not always
+    // when the group plays and rests: a seek keeps the stream while the audio
+    // is prepared, and a device that joins a group at rest has no stream to
+    // end. Left at that, a lock screen counts on through a track that rests.)
+    session.playbackState = view.playing ? 'playing' : 'paused';
+    // Where in the track it is, each time the group has said something: the device counts on from there.
+    if (typeof session.setPositionState === 'function') {
+      try {
+        if (view.position === null) { session.setPositionState(); } else { session.setPositionState(view.position); }
+      } catch (_err) { /* a place this browser will not take */ }
+    }
+  }
+
   mstreamModule.speaker = {
     // 'off', 'starting', 'on'. `id` is this device's speaker id once it has connected.
     state: 'off',
@@ -555,7 +645,10 @@ const MSTREAMPLAYER = (() => {
           suite: 'aesgcm',
           codecs: ['flac', 'pcm'],
           storage: speakerStorage(),
-          onStateChange: () => { speakerChanged(); },
+          onStateChange: (state) => {
+            speakerChanged();
+            showOnDevice(state && state.serverState);
+          },
           // The client finds its own way back when its connection drops. It
           // does the same after a connect that FAILED, and for ever: so it is
           // only left to it while this page says it is on. (Every path that
@@ -621,6 +714,7 @@ const MSTREAMPLAYER = (() => {
         if (stale()) { return false; }
         self.state = 'off';
         self.linked = false;
+        clearDevice();
         speakerChanged();
         say(core.label('speakers.noticeHere'), { error: err && typeof err.message === 'string' && err.message !== '' ? err.message : null });
         return false;
@@ -636,6 +730,8 @@ const MSTREAMPLAYER = (() => {
       self.linked = false;
       // Whatever it was doing: connected, connecting, or trying again by itself.
       letGo(sendspin);
+      // And the device no longer shows a track it does not play.
+      clearDevice();
       speakerChanged();
     },
 
@@ -678,6 +774,7 @@ const MSTREAMPLAYER = (() => {
     mstreamModule.speaker.state = 'off';
     mstreamModule.speaker.linked = false;
     try { player.destroy('shutdown'); } catch (_err) { /* nothing to release */ }
+    clearDevice();
     speakerChanged();
   }
 

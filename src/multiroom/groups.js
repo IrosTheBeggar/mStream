@@ -44,11 +44,37 @@
 // state, not in an event, not in an error. A track that could not be played
 // is shown with one of a few fixed reasons; ffmpeg's own words, which name
 // the file and where ffmpeg is, go to the server's log and nowhere else.
+//
+// WHAT A CLIENT IS TOLD OF ITS GROUP, AND WHAT IT MAY ASK OF IT. A client
+// with the metadata role is told what its group plays and where in the track
+// it is. One with the controller role is told where the group's volume,
+// mute, repeat and shuffle stand, and which commands it may send; and it may
+// send them. Both come and go over the client's own connection, past the main
+// server, which is where everything else about WHO MAY ASK is decided. So
+// this much of that is decided here, by the one thing the engine knows of a
+// connection, the account it was made for:
+//
+//   - A connection commands the group it sits in when that group is its own
+//     account's. That is the main server's rule for an account. (There an
+//     admin commands every group as well. Nobody is known to be an admin
+//     here: an admin's speaker in another account's group commands it
+//     through the main server, like the admin's own pages.)
+//   - Every connection in a group is told what the group plays: its speaker
+//     is playing it. One that may not command the group is offered no
+//     command, and is still told the volume and the modes.
+//   - A connection that sits alone commands itself: its own volume and mute.
+//   - Moving to another group ('switch') is offered to nobody yet.
+//
+// What a command does is what the same request of the main server's does:
+// each goes through `commands` below. A command the group refuses (an empty
+// queue, no ffmpeg yet) is dropped: the protocol has no answer for one.
 
 import crypto from 'node:crypto';
 import { createQueue, MAX_DURATION_MS } from './queue.js';
 import { createScheduler } from './scheduler.js';
 import { MASTER } from './pipeline/formats.js';
+import { stateObject as controllerObject } from './roles/controller.js';
+import { SETTLE_US } from './roles/metadata.js';
 
 // Groups made by hand, on the whole server.
 export const MAX_GROUPS = 64;
@@ -82,6 +108,8 @@ export const MAX_QUEUE_PAGE = 500;
 
 const RATE = MASTER.sampleRate;
 const GROUP_ID = /^[A-Za-z0-9_-]{43}$/;
+// How long a state for later is held back behind a track that has only just begun (roles/metadata.js).
+const SETTLE_MS = Math.ceil(SETTLE_US / 1000);
 
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
 const framesOfMs = (ms) => Math.round(ms * RATE / 1000);
@@ -188,11 +216,12 @@ export function spreadVolume(volumes, target) {
  *   emit         (event) → sent to the main server: `state`, `track-started`,
  *                `track-finished`
  *   ffmpegPath   () → the ffmpeg binary, or null while the server has none
- *   timers, wallClock, scheduler   for the unit tests
+ *   timers, wallClock, scheduler, defer   for the unit tests
  *
  * Returns:
  *   speakers     what the listener calls: join(connection, requestedGroup),
- *                activated(c), changed(c), left(c), gone(c)
+ *                activated(c), changed(c), left(c), gone(c), and
+ *                command(c, command) for a controller's command
  *   commands     { name: (params) → result }: what the main server may ask
  *   snapshot()   the state as the main server and its clients see it
  *   rev          goes up with every change
@@ -203,6 +232,7 @@ export function createGroups({
   clock, store, log = () => {}, emit = () => {}, ffmpegPath,
   timers = { setTimeout, clearTimeout, setInterval, clearInterval },
   wallClock = Date.now, scheduler: makeScheduler = createScheduler,
+  defer = queueMicrotask,
 }) {
   const groups = new Map();   // id → group
   const known = new Map();    // speaker id → { id, user, name, group, lastSeen }
@@ -211,6 +241,8 @@ export function createGroups({
   let stateTimer = null;
   let checkpointTimer = null;
   let stopped = false;
+  let briefing = false;       // the clients are about to be told of their groups (briefSoon)
+  let again = null;           // the timer of a telling that had to wait a moment (briefAgain)
 
   const fail = (message, reason = 'invalid') => { throw refusal(message, reason); };
   /**
@@ -270,6 +302,7 @@ export function createGroups({
   function changed({ save = true } = {}) {
     rev += 1;
     if (stopped) { return; }
+    briefSoon();
     if (save) { persist(); }
     if (stateTimer === null) {
       stateTimer = timers.setTimeout(guarded('telling the main server of a change', () => {
@@ -356,10 +389,27 @@ export function createGroups({
    * with a knob reports where the knob is, and is shown, but a group volume
    * that counted it could not be set to what was asked for.
    */
-  const settableIn = (g) => seatsIn(g).filter((seat) => {
+  const takesVolume = (seat) => {
     const state = seat.connection.player()?.state ?? null;
     return state !== null && state.volume !== null && state.commands.includes('volume');
-  });
+  };
+  const settableIn = (g) => seatsIn(g).filter(takesVolume);
+  /** The same for its mute: it can be muted from here, and says whether it is. */
+  const takesMute = (seat) => {
+    const state = seat.connection.player()?.state ?? null;
+    return state !== null && state.muted !== null && state.commands.includes('mute');
+  };
+  /**
+   * Set the volume of these seats as one, by the group volume rule. Where
+   * each one last said it was is what counts: a speaker that has been told
+   * and has not answered yet is told again. Returns how many there were.
+   */
+  function turnTo(able, target) {
+    const now = able.map((seat) => seat.connection.player().state.volume);
+    const next = spreadVolume(now, target);
+    able.forEach((seat, i) => { if (next[i] !== now[i]) { seat.connection.setVolume(next[i]); } });
+    return able.length;
+  }
 
   /** The group a seat is in, as its connection is told: its own, or the one it sits alone in. */
   const wireGroup = (seat) => (seat.group === null
@@ -571,6 +621,14 @@ export function createGroups({
         if (stale()) { return; }
         changed({ save: false });
       },
+      timeline() {
+        // When the audio that was prepared will be heard is known now, or
+        // which track follows the one that plays: what the clients that show
+        // the track are told. Nothing of the state the main server sees has
+        // changed.
+        if (stale()) { return; }
+        briefSoon();
+      },
       ended({ error }) {
         if (stale()) { return; }
         if (g.grace !== null) {
@@ -763,6 +821,197 @@ export function createGroups({
     changed();
   }
 
+  // ── what a client is told of its group, and may ask of it ────────────────
+  //
+  // The controller and metadata roles (roles/controller.js, roles/metadata.js).
+  // Who is told what, and who may ask, is at the top of this file.
+
+  const TRANSPORT = Object.freeze(['play', 'pause', 'stop', 'next', 'previous', 'seek', 'seek_relative']);
+  const MODES = Object.freeze(['repeat_off', 'repeat_one', 'repeat_all', 'shuffle', 'unshuffle']);
+  const NOTHING_ON = Object.freeze({ now: Object.freeze({ track: null }), later: null });
+
+  /** May this connection command the group it sits in? When the group is its own account's. */
+  const commandsFrom = (seat) => seat.group !== null && seat.group.owner === seat.connection.user;
+  /** The seats a controller's volume and mute are about, seen from this one: its group's, or itself when it sits alone. */
+  const around = (seat) => (seat.group === null ? [seat] : seatsIn(seat.group));
+  /** The track a group is on as its state shows it: the one that plays, or the one it rests on. */
+  const shownItem = (g) => (g.scheduler === null ? null : g.scheduler.position()?.item) ?? currentItem(g);
+
+  /**
+   * What a connection with the controller role is told (as
+   * roles/controller.js stateObject takes it): the commands it may send now,
+   * and where the volume, the mute, repeat and shuffle of its group stand.
+   * The volume is the one `group.volume` sets and the state shows: the mean
+   * of the players whose volume can be set. The mute is on when every player
+   * that can be muted is.
+   */
+  function controllerFor(seat, level = levelOf(around(seat))) {
+    const g = seat.group;
+    // Alone in the group it was told it is in, there is one thing to command: itself.
+    if (g === null) { return { commands: ['volume', 'mute'], ...level, repeat: 'off', shuffle: false, seekMaxMs: null }; }
+    const item = shownItem(g);
+    // Nothing to play, nothing to play with: an empty queue leaves the volume and the modes.
+    const commands = commandsFrom(seat) ? ['volume', 'mute', ...MODES, ...(item === null ? [] : TRANSPORT)] : [];
+    // (A length of nothing is a length that is not known: a seek has nowhere to go in it.)
+    return { commands, ...level, repeat: g.queue.repeat, shuffle: g.queue.shuffle, seekMaxMs: item !== null && item.durationMs > 0 ? item.durationMs : null };
+  }
+
+  /**
+   * The volume and the mute of these seats taken as one, as a controller is
+   * told them: { volume, muted }, each null when none of them can be set.
+   */
+  function levelOf(list) {
+    const volumes = list.filter(takesVolume).map((seat) => seat.connection.player().state.volume);
+    const mutes = list.filter(takesMute).map((seat) => seat.connection.player().state.muted);
+    return {
+      volume: volumes.length === 0 ? null : Math.round(volumes.reduce((sum, each) => sum + each, 0) / volumes.length),
+      muted: mutes.length === 0 ? null : mutes.every((each) => each === true),
+    };
+  }
+
+  /**
+   * What the connections of a group with the metadata role are told (as
+   * roles/metadata.js createFollower takes it): the track that is heard at
+   * `nowUs` and where in it playback is, and the one that will be heard from
+   * a moment still to come.
+   *
+   * While a start, a seek or a skip is being prepared, and until the first
+   * frame of it is heard, the group rests at the place it was sent to: that
+   * is where it is going, and the audio that may still be heard is on its
+   * way out. From the moment the scheduler knows when the first frame will be
+   * heard, that moment is announced. A track that follows another without a
+   * gap is announced when its first audio has been decoded, up to five
+   * seconds before its first note; one that follows a track shorter than
+   * that, a moment after the short one has begun (a client holds one state
+   * for later, and is given the time to take the one before it).
+   */
+  function metadataOf(g, nowUs) {
+    const trackOf = (item) => ({ title: item.title, artist: item.artist, album: item.album, durationMs: item.durationMs });
+    const resting = (item, frame) => (item === null ? { track: null } : { track: trackOf(item), positionMs: msOfFrames(frame), playing: false });
+    const heardFrom = (track) => ({ track: trackOf(track.item), positionMs: msOfFrames(track.frame), playing: true, timestampUs: track.atUs });
+    const line = g.state === 'playing' && g.scheduler !== null ? g.scheduler.timeline() : null;
+    if (line === null) { return { now: resting(currentItem(g), g.frame), later: null }; }
+    // The last of it has played and the scheduler has yet to say so: where it has got to.
+    if (line.tracks.length === 0) { return { now: resting(currentItem(g), frameNow(g)), later: null }; }
+    const [first] = line.tracks;
+    if (!line.pinned) { return { now: resting(first.item, first.frame), later: null }; }
+    let on = -1;
+    line.tracks.forEach((track, i) => { if (track.atUs <= nowUs) { on = i; } });
+    if (on === -1) { return { now: resting(first.item, first.frame), later: heardFrom(first) }; }
+    const next = line.tracks[on + 1];
+    return { now: heardFrom(line.tracks[on]), later: next === undefined ? null : heardFrom(next) };
+  }
+
+  /**
+   * Tell every client with one of the two roles how things stand with its
+   * group. Each is sent only what it does not hold already. What is the same
+   * for everyone in a group (its volume and mute, what it plays) is worked
+   * out once for the group, not once for every client in it.
+   */
+  function brief() {
+    const nowUs = clock.now();
+    const sitting = new Map();   // group → the seats in it
+    for (const seat of seats.values()) {
+      if (seat.group === null) { continue; }
+      if (!sitting.has(seat.group)) { sitting.set(seat.group, []); }
+      sitting.get(seat.group).push(seat);
+    }
+    const levels = new Map();    // group → its volume and mute
+    const shown = new Map();     // group → what its clients show
+    for (const seat of seats.values()) {
+      const { connection, group: g } = seat;
+      if (!connection.open || !(connection.isController || connection.showsMetadata)) { continue; }
+      try {
+        let controller = null;
+        if (connection.isController) {
+          if (g !== null && !levels.has(g)) { levels.set(g, levelOf(sitting.get(g))); }
+          controller = controllerFor(seat, g === null ? levelOf([seat]) : levels.get(g));
+        }
+        let metadata = null;
+        if (connection.showsMetadata) {
+          if (g !== null && !shown.has(g)) {
+            const state = metadataOf(g, nowUs);
+            shown.set(g, state);
+            // A track that has only just begun, with the next one on the timeline
+            // already: the next is announced when this one has settled (roles/metadata.js).
+            if (state.later !== null && state.now.playing === true && nowUs - state.now.timestampUs < SETTLE_US) { briefAgain(); }
+          }
+          metadata = g === null ? NOTHING_ON : shown.get(g);
+        }
+        connection.setServerState({ controller, metadata, at: nowUs });
+      } catch (err) {
+        // One client that cannot be told must not keep the others from hearing it.
+        log('error', `a client of ${connection.user} could not be told of its group: ${err?.stack || err}`);
+      }
+    }
+  }
+
+  /**
+   * Something a client may be told of has changed: tell them, once whatever
+   * is going on now is done. A command changes several things one after the
+   * other, and a connection that has just said hello has not been told its
+   * group yet: what is said here is said of how things stand at the end.
+   */
+  function briefSoon() {
+    if (briefing) { return; }
+    briefing = true;
+    defer(guarded('telling the clients of their groups', () => {
+      briefing = false;
+      if (!stopped) { brief(); }
+    }));
+  }
+
+  /** And once more a moment from now: something could not be said yet. (Only brief() asks, and it does not run once the engine has stopped.) */
+  function briefAgain() {
+    if (again !== null) { return; }
+    again = timers.setTimeout(guarded('telling the clients what follows', () => {
+      again = null;
+      briefSoon();
+    }), SETTLE_MS);
+    again?.unref?.();
+  }
+
+  /** Do what a controller's command says. Only called for a command this seat is offered right now. */
+  function obey(seat, { command, volume, mute, positionMs, offsetMs }, offer) {
+    const g = seat.group;
+    const group = g === null ? null : g.id;
+    switch (command) {
+      case 'volume':
+        turnTo(around(seat).filter(takesVolume), volume);
+        return;
+      case 'mute':
+        for (const other of around(seat).filter(takesMute)) {
+          if (other.connection.player().state.muted !== mute) { other.connection.setMute(mute); }
+        }
+        return;
+      case 'play': commands.play({ group }); return;
+      case 'pause': commands.pause({ group }); return;
+      case 'stop': commands.stop({ group }); return;
+      case 'next': commands.next({ group }); return;
+      case 'previous': commands.previous({ group }); return;
+      case 'repeat_off': commands.repeat({ group, mode: 'off' }); return;
+      case 'repeat_one': commands.repeat({ group, mode: 'one' }); return;
+      case 'repeat_all': commands.repeat({ group, mode: 'all' }); return;
+      case 'shuffle': commands.shuffle({ group, on: true }); return;
+      case 'unshuffle': commands.shuffle({ group, on: false }); return;
+      // A place is a place in the track this connection was told of. The
+      // group may be about to go on to another (the one before could not be
+      // played, and the next is still being prepared): then the seek names a
+      // track the group is not on, and is refused as any such seek is.
+      case 'seek':
+        // The spec's own rule for a place outside the track: the command is ignored.
+        if (positionMs < 0 || positionMs > offer.seek_max_ms) { return; }
+        commands.seek({ group, positionMs, item: shownItem(g).id });
+        return;
+      case 'seek_relative':
+        // No further than a track can be long. Where this one ends, the seek itself stops it.
+        commands.seek({ group, positionMs: clamp(msOfFrames(frameNow(g)) + offsetMs, 0, MAX_DURATION_MS), item: shownItem(g).id });
+        return;
+      default:
+        // (Offered to nobody: 'switch'.)
+    }
+  }
+
   // ── what the main server may ask ─────────────────────────────────────────
 
   function groupOf(params) {
@@ -791,9 +1040,9 @@ export function createGroups({
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_DURATION_MS) { fail('positionMs is a number of milliseconds'); }
     return value;
   }
-  /** A position in a track as a frame, kept inside the track where its length is known. */
+  /** A position in a track as a frame, kept inside the track where its length is known. (A length of nothing is one that is not known.) */
   function frameIn(item, positionMs) {
-    const ms = item.durationMs === null ? positionMs : Math.min(positionMs, item.durationMs);
+    const ms = item.durationMs > 0 ? Math.min(positionMs, item.durationMs) : positionMs;
     return framesOfMs(ms);
   }
   const volumeOf = (value) => (Number.isFinite(value) && value >= 0 && value <= 100 ? Math.round(value) : fail('volume is a number from 0 to 100'));
@@ -1028,12 +1277,7 @@ export function createGroups({
     'group.volume': (params) => {
       const g = groupOf(params);
       const target = volumeOf(params.volume);
-      const able = settableIn(g);
-      // Where each one last said it was: a speaker that has been told and has not answered yet is told again.
-      const now = able.map((seat) => seat.connection.player().state.volume);
-      const next = spreadVolume(now, target);
-      able.forEach((seat, i) => { if (next[i] !== now[i]) { seat.connection.setVolume(next[i]); } });
-      return { speakers: able.length };
+      return { speakers: turnTo(settableIn(g), target) };
     },
     'speaker.volume': (params) => {
       const entry = speakerOf(params);
@@ -1095,6 +1339,8 @@ export function createGroups({
     },
     /** It has been told its group. If that group is playing, it is in. */
     activated(connection) {
+      // And it is owed what a client with the controller or the metadata role is told, wherever it sits.
+      briefSoon();
       const seat = seats.get(connection);
       if (seat === undefined || seat.group === null) { return; }
       tell(seat);
@@ -1124,6 +1370,30 @@ export function createGroups({
       if (seat === undefined || seat.group === null) { return; }
       stepOut(seat);
       changed({ save: false });
+    },
+    /**
+     * A controller's command (client/command). The connection has let it
+     * through because the state it was last sent offered the command. That
+     * can be a moment old: the queue may have been emptied since, the
+     * connection taken out of the group, the track changed. So it is asked
+     * again of how things stand now, and a command that is not offered now
+     * is dropped, as the spec has it. One the group refuses is dropped too:
+     * there is nobody to tell.
+     */
+    command(connection, asked) {
+      const seat = seats.get(connection);
+      if (seat === undefined) { return; }
+      const offer = controllerObject(controllerFor(seat));
+      if (!offer.supported_commands.includes(asked.command)) {
+        log('debug', `a ${asked.command} from a client of ${connection.user} is not offered to it any more; dropped`);
+        return;
+      }
+      try {
+        obey(seat, asked, offer);
+      } catch (err) {
+        if (err?.refused !== true) { throw err; }
+        log('debug', `a ${asked.command} from a client of ${connection.user} was refused: ${err.message}`);
+      }
     },
     /** Its connection has closed. */
     gone(connection) {
@@ -1212,6 +1482,8 @@ export function createGroups({
     watchCheckpoints();
     timers.clearTimeout(stateTimer);
     stateTimer = null;
+    timers.clearTimeout(again);
+    again = null;
   }
 
   load();
