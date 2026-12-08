@@ -96,9 +96,15 @@ test('every file and folder of the webapp has a plain path', () => {
   // A caller the admin panel is closed to is given the webapp for plain
   // paths alone, so a file whose name needs anything else would be lost to
   // them. Rename it, or widen the rule knowingly.
+  //
+  // Names that begin with a dot are left out: the folder is not served by
+  // such a name to anyone (express.static's default), so none is lost, and
+  // one left behind by a file manager or an editor is not the webapp's.
+  // Should the folder ever be told to serve them, count them here as well.
   const paths = [];
   (function walk(dir, url) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) { continue; }
       if (entry.isDirectory()) {
         paths.push(`${url}${entry.name}/`);
         walk(path.join(dir, entry.name), `${url}${entry.name}/`);

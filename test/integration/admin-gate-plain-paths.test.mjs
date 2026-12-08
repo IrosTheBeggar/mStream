@@ -39,11 +39,15 @@ const WEBAPP = fileURLToPath(new URL('../../webapp', import.meta.url));
 const DISABLED = '<p>Admin Page Disabled</p>';
 const RESTRICTED = '<p>Admin Panel is restricted to the local network</p>';
 
-// Every file of the webapp: [its path on the server, its first bytes].
+// Every file of the webapp: [its path on the server, its first bytes]. Names
+// that begin with a dot are left out, files and folders alike: the folder is
+// not served by such a name to anyone (express.static's default), and one
+// left behind by a file manager or an editor is not the webapp's.
 const HEAD_BYTES = 256;
 const FILES = [];
 (function walk(dir, url) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) { continue; }
     if (entry.isDirectory()) {
       walk(path.join(dir, entry.name), `${url}${entry.name}/`);
     } else {
