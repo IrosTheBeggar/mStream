@@ -8,6 +8,8 @@
 // fetch() against the loopback port then speaks normal HTTP to the peer —
 // keep-alive, range requests for the future pull-backup worker, everything —
 // and fedFetch() stamps the peer's x-federation-key header on each request.
+// The port is whatever the OS has, except one fetch refuses to use
+// (util/fetch-ports.js): a bridge on such a port would fail every request.
 //
 // Lifecycle: bridges build on first use, tear down after 5 idle minutes
 // (no open sockets), and self-heal — a dead peer connection surfaces as a
@@ -19,6 +21,7 @@ import winston from 'winston';
 import { bridge } from './iroh-common.js';
 import * as federation from './federation.js';
 import * as fedDb from '../db/federation.js';
+import { listenOnFetchablePort } from '../util/fetch-ports.js';
 
 const IDLE_TEARDOWN_MS = 5 * 60 * 1000;
 const HEALTH_TIMEOUT_MS = 15 * 1000;
@@ -81,11 +84,22 @@ async function buildBridge(peer) {
     });
   });
 
-  await new Promise((resolve, reject) => {
-    entry.server.once('error', reject);
-    entry.server.listen(0, '127.0.0.1', resolve);
+  // fedFetch() calls this listener with fetch, so it must not sit on a port
+  // fetch refuses: such a port is handed back and the OS asked again.
+  try {
+    entry.port = await listenOnFetchablePort(entry.server, '127.0.0.1');
+  } catch (err) {
+    // No listener, no bridge. Nothing else would close what was made for
+    // it: the connection dialed, and the server, should it be listening.
+    try { entry.server.close(); } catch (_err) { /* not listening */ }
+    hangUp(conn);
+    throw err;
+  }
+  // The listener's own errors from here on (a failed accept). A socket's are
+  // heard per socket, above.
+  entry.server.on('error', (err) => {
+    winston.warn(`[federation] peer bridge ${peer.id} listener error: ${err.message}`);
   });
-  entry.port = entry.server.address().port;
   entry.baseUrl = `http://127.0.0.1:${entry.port}`;
   armIdleTimer(entry, peer.id);
 
@@ -142,7 +156,11 @@ export function closePeerBridge(peerId) {
   bridges.delete(peerId);
   clearTimeout(entry.idleTimer);
   try { entry.server.close(); } catch (_err) { /* already down */ }
-  try { entry.conn.close(0n, Array.from(Buffer.from('bye'))); } catch (_err) { /* already gone */ }
+  hangUp(entry.conn);
+}
+
+function hangUp(conn) {
+  try { conn.close(0n, Array.from(Buffer.from('bye'))); } catch (_err) { /* already gone */ }
 }
 
 export function stopAll() {

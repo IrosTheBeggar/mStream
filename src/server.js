@@ -79,6 +79,8 @@ import { isAdminAllowed } from './util/admin-network.js';
 import { listenBridge, localSocketPath } from './util/bridge-listener.js';
 import { setBridgeTarget, setBridgeFallback } from './state/iroh-common.js';
 import { settleWithin } from './util/async.js';
+import { collapseOuterSlashes, hasExtraOuterSlashes } from './util/collapse-slashes.js';
+import { isPlainPath } from './util/plain-path.js';
 import { writeJsonAtomic, completedWrites } from './util/atomic-json.js';
 import * as adminUtil from './util/admin.js';
 import * as updateCheck from './util/update-check.js';
@@ -510,17 +512,16 @@ export async function serveIt(configFile, { relisten = null } = {}) {
 
   // remove trailing slashes, needed for relative URLs on the webapp
   mstream.get('{*path}', (req, res, next) => {
-    // check if theres more than one slash at the end of the URL
-    if (req.path.endsWith('//')) {
-      // find all trailing slashes at the end of the url
-      const matchEnd = req.path.match(/(\/)+$/g);
-      const queryString =
-        req.url.match(/(\?.*)/g) === null ? '' : req.url.match(/(\?.*)/g);
-      // redirect to a more sane URL
-      return res.redirect(
-        302,
-        req.path.slice(0, (matchEnd[0].length - 1) * -1) + queryString
-      );
+    // check if theres more than one slash at the end of the URL, or at the
+    // start of it: the routes and folders below are matched against a path
+    // that begins with one
+    if (hasExtraOuterSlashes(req.path)) {
+      // the query string goes along as it came
+      const queryStart = req.url.indexOf('?');
+      const queryString = queryStart === -1 ? '' : req.url.slice(queryStart);
+      // redirect to a more sane URL: the same path without the extra
+      // slashes, and always a path on this server (util/collapse-slashes.js)
+      return res.redirect(302, collapseOuterSlashes(req.path) + queryString);
     }
     next();
   });
@@ -621,8 +622,20 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     }
   });
 
-  // Give access to public folder.
-  mstream.use('/', express.static(config.program.webAppDirectory));
+  // Give access to public folder. The admin gates above are matched against
+  // the path as it was written, and express.static reads the folder by the
+  // path decoded and resolved; for a plainly written path the two are the
+  // same (util/plain-path.js). So a caller the admin panel is closed to is
+  // given the folder for plain paths alone, and any other path of theirs
+  // goes on to the routes below. Asked quietly: most such paths are a music
+  // file's, on its way to /media, and nothing is being refused here.
+  const serveWebapp = express.static(config.program.webAppDirectory);
+  mstream.use('/', (req, res, next) => {
+    if (!isPlainPath(req.path) && (config.program.lockAdmin === true || !isAdminAllowed(req, { quiet: true }))) {
+      return next();
+    }
+    serveWebapp(req, res, next);
+  });
 
   // Public APIs
   // A guest of a multiroom group has no login: its page (/remote/<code>) and
@@ -829,8 +842,10 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     rebootInFlight = false;   // a reboot's re-serve is complete
     // A successful listen acknowledges this boot: the headless boot
     // watchdog's attempt counter (armed pre-boot in cli-boot-wrapper.js)
-    // starts over. Cheap no-op everywhere the guard never ran.
-    bootWatchdog.markBootOk();
+    // starts over. Only when this server is the managed install whose boots
+    // are counted: the counter sits in the data home, which every instance
+    // of this user shares, and it is not another instance's to clear.
+    if (updateCheck.isBootRecordOwner()) { bootWatchdog.markBootOk(); }
     winston.info(`Access mStream locally: ${protocol}://localhost:${config.program.port}`);
 
     // First-boot invitation, keyed to the one-time setupComplete marker

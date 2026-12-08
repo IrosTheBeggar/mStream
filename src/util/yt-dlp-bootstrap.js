@@ -52,7 +52,11 @@
  *   - The probe is `--version`, which yt-dlp answers with its release date
  *     ("2026.08.19"); for a live update it doubles as the downgrade guard —
  *     a build that reports an older version than the one installed, or one
- *     below the pin, never replaces anything.
+ *     below the pin, never replaces anything. A `--version` that ends
+ *     without an answer (the server's own copy on a busy host, a fresh
+ *     download under a first-exec scan) is asked once more with a longer
+ *     wait (askVersion) before that copy is passed over or that download
+ *     refused: no answer is not a wrong answer.
  *   - discoveryPlugins.youtube.autoUpdate: false freezes the managed copy
  *     (air-gapped hosts, a release that regressed); the system copy is then
  *     measured against the pin alone.
@@ -84,6 +88,12 @@ const BOOT_CHECK_DELAY_MS = Math.max(1000, Number(process.env.MSTREAM_YTDLP_CHEC
 // How long a decision about which copy runs stands before the disk is asked
 // again (a pip upgrade, a managed refresh).
 const LOCATE_TTL_MS = 10 * 60 * 1000;
+// What a second `--version` gets when the first ended without an answer:
+// four times the first try's 8 s. It is not asked on the heels of the first:
+// an ending that came at once (no memory to start it) would come again in
+// the same instant.
+export const VERSION_RETRY_TIMEOUT_MS = 32_000;
+const VERSION_RETRY_PAUSE_MS = 500;
 const SUMS_FILE = 'SHA2-256SUMS';
 const SUMS_MAX_BYTES = 64 * 1024;
 // A live download comes from a release the manifest does not describe, so
@@ -162,6 +172,23 @@ export function daysBehind(version, newest) {
 export function isMuchOlder(version, newest, days = SYSTEM_STALE_DAYS) {
   const behind = daysBehind(version, newest);
   return behind === null || behind > days;
+}
+
+// `--version`, asked a second time when the first try ended without an
+// answer (yt-dlp.js marks those errors `noAnswer`: out of time, no memory to
+// start it, ended from outside). Both callers act on "this copy cannot be
+// run" — one by downloading another, one by refusing an update — and a busy
+// host is no reason for either. An answer that is an error is not asked
+// again. `ask` and `pauseMs` are injectable for the unit tests.
+export async function askVersion(bin, { ask = ytdlp.version, pauseMs = VERSION_RETRY_PAUSE_MS } = {}) {
+  try {
+    return await ask(bin);
+  } catch (err) {
+    if (!err || err.noAnswer !== true) { throw err; }
+    winston.warn(`${TAG} ${bin.cmd} gave no answer to --version (${err.message}) — asking once more, with ${VERSION_RETRY_TIMEOUT_MS / 1000} s`);
+    await new Promise((resolve) => { setTimeout(resolve, pauseMs); });
+    return ask(bin, { timeoutMs: VERSION_RETRY_TIMEOUT_MS });
+  }
 }
 
 // yt-dlp's SHA2-256SUMS: one "<sha256>  <file>" per line.
@@ -283,14 +310,22 @@ export async function refresh({ latest = null, probe = null, installDir = manage
   }
 
   // The probe learns the version, and refuses a build that would move the
-  // copy backwards — below what is installed, or below the pin.
+  // copy backwards — below what is installed, or below the pin. A build that
+  // gave no answer at all, twice, is refused as that and not as a wrong one.
   let seen = null;
+  let unanswered = null;
   const versionProbe = probe || (async (staged) => {
-    try { return await ytdlp.version({ cmd: staged, prefix: [] }); } catch (err) { winston.warn(`${TAG} the downloaded build did not answer --version: ${err.message}`); return null; }
+    try {
+      return await askVersion({ cmd: staged, prefix: [] });
+    } catch (err) {
+      winston.warn(`${TAG} the downloaded build did not answer --version: ${err.message}`);
+      if (err && err.noAnswer === true) { unanswered = err.message; }
+      return null;
+    }
   });
   const guard = async (staged) => {
     const v = await versionProbe(staged);
-    if (!v || !parseVersion(v)) { return false; }
+    if (!v || !parseVersion(v)) { return unanswered ? { ok: false, noAnswer: true, why: unanswered } : false; }
     if (installed && compareVersions(v, installed) < 0) {
       winston.warn(`${TAG} the newest release reports version ${v}, older than the installed ${installed} — refusing the downgrade`);
       return false;
@@ -326,11 +361,12 @@ export function invalidate() {
 }
 
 // The yt-dlp on PATH, if any: { cmd, version } (version null with `error`
-// when it exists but cannot be run). Injectable for the tests.
+// when it exists but cannot be run, or gave no answer twice). Injectable for
+// the tests.
 async function findSystemCopy() {
   try { await commandExists(DEFAULT_BINARY); } catch (_err) { return null; }
   try {
-    return { cmd: DEFAULT_BINARY, version: await ytdlp.version({ cmd: DEFAULT_BINARY, prefix: [] }) };
+    return { cmd: DEFAULT_BINARY, version: await askVersion({ cmd: DEFAULT_BINARY, prefix: [] }) };
   } catch (err) {
     return { cmd: DEFAULT_BINARY, version: null, error: err.message };
   }

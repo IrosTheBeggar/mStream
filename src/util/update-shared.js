@@ -47,6 +47,9 @@ export function parseBundleName(name) {
 // version >= them boots. Three writers, never concurrent: the launcher's
 // watchdog and the headless boot guard write only while no server runs, and
 // the server prunes/clears only about itself while it IS the one running.
+// "The server" is the managed install's: the data home is shared with every
+// other instance this user runs, and those read the holds but never prune
+// them (ownsBootRecords in update-check.js).
 
 export const HOLD_FILE = 'update-hold.json';
 export const MAX_HELD = 8;

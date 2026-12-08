@@ -276,7 +276,7 @@ function bootF({ users, waitForScan }) {
 // model from embedding_model_id.
 function seedVectors(dbDir, hashes = {}) {
   const mdb = new DatabaseSync(path.join(dbDir, 'mstream.db'), { readOnly: true });
-  const ddb = new DatabaseSync(path.join(dbDir, 'discovery.db'));
+  const ddb = new DatabaseSync(path.join(dbDir, 'discovery.db'), { timeout: 5000 });
   try {
     const byTitle = mdb.prepare(`
       SELECT COALESCE(t.audio_hash, t.file_hash) AS hash, a.name AS artist, t.duration

@@ -25,7 +25,7 @@ let dbPath;
 let vpath;
 
 function withDb(fn) {
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(dbPath, { timeout: 5000 });
   try { return fn(db); } finally { db.close(); }
 }
 

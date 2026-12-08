@@ -22,25 +22,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort, listenOnFreePort } from '../helpers/free-port.mjs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { isFederationRouteAllowed } from '../../src/api/federation-auth.js';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const iso = (ms) => new Date(ms).toISOString();
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref(); srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
-  });
-}
 
 async function waitForReady(baseUrl, timeoutMs = 90_000) {
   const start = Date.now();
@@ -80,12 +73,12 @@ function startFakeLastfm() {
         : { nowplaying: {} }));
     });
   });
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
-    port: server.address().port,
+  return listenOnFreePort(server).then((port) => ({
+    port,
     calls,
     scrobbles: () => calls.filter((c) => c.params.method === 'track.scrobble'),
     close: () => { server.closeAllConnections(); return new Promise((r) => server.close(r)); },
-  })));
+  }));
 }
 
 async function boot(tmpDir, musicDir, lastfmPort) {
@@ -107,7 +100,7 @@ async function boot(tmpDir, musicDir, lastfmPort) {
   await fs.writeFile(configPath, JSON.stringify(config));
   const proc = spawn(process.execPath, ['cli-boot-wrapper.js', '-j', configPath], {
     cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, NODE_ENV: 'test', MSTREAM_TEST_LASTFM_ENDPOINT: `127.0.0.1:${lastfmPort}` },
+    env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV, MSTREAM_TEST_LASTFM_ENDPOINT: `127.0.0.1:${lastfmPort}` },
   });
   proc.stdout.on('data', () => {}); proc.stderr.on('data', () => {});
   const baseUrl = `http://127.0.0.1:${port}`;

@@ -101,7 +101,7 @@ function seedDiscoveryDb(srv, rows) {
     SELECT COALESCE(t.audio_hash, t.file_hash) AS hash, a.name AS artist, t.duration
     FROM tracks t LEFT JOIN artists a ON a.id = t.artist_id WHERE t.title = ?
   `).get(title);
-  const ddb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'discovery.db'));
+  const ddb = new DatabaseSync(path.join(srv.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
   try {
     const ins = ddb.prepare(`
       INSERT INTO discovery_tracks

@@ -13,6 +13,17 @@ import {
 } from '../../src/discovery-plugins/registry.js';
 import { pluginNames, getPlugin } from '../../src/discovery-plugins/index.js';
 import { discoveryPluginSchema } from '../../src/state/config.js';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
+
+// refreshProbes() below asks every registered plug-in, the shipped ones
+// included, and the youtube plug-in's answer is where mStream's own yt-dlp is
+// fetched (helpers/server-env.mjs has the story). On a machine with no recent
+// yt-dlp of its own, which is every CI runner, this file downloaded the
+// pinned build into the checkout's bin/yt-dlp and waited for it. It is no
+// server, but it runs a server's registry, so it takes the yt-dlp a test
+// server is given, one that is not there: that plug-in answers "not found" at
+// once.
+process.env.MSTREAM_YTDLP_BIN = NO_DOWNLOADS_ENV.MSTREAM_YTDLP_BIN;
 
 const registered = [];
 function reg(def) {

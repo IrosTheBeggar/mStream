@@ -15,8 +15,9 @@
 // actually happen — and:
 //
 //   1. counts boot attempts per version in the data home
-//      (boot-attempts.json; cleared by server.js the moment a listen
-//      succeeds, so only boots that never got that far accumulate);
+//      (boot-attempts.json; cleared by server.js the moment a listen of
+//      the managed install succeeds, so only its boots that never got that
+//      far accumulate);
 //   2. on the third unacknowledged attempt of a managed install whose
 //      `current` is committed to THIS version, appends the version to
 //      update-hold.json (so the checker never re-stages it), re-points
@@ -94,9 +95,16 @@ export function clearAttempts(dataHome = userDataHome()) {
   try { fs.unlinkSync(attemptsFilePath(dataHome)); } catch { /* absent is clear */ }
 }
 
-// Called from server.js the moment a listen succeeds: this boot is
-// acknowledged, the counter starts over. Unconditional and cheap — the
-// file only ever exists for unsupervised managed boots.
+// Called from server.js the moment a managed install's listen succeeds:
+// this boot is acknowledged, the counter starts over. Cheap — the file only
+// ever exists for unsupervised managed boots — but not for every server:
+// the file sits in the data home, which every instance this user runs
+// shares, and a development checkout, a docker exec, a second portable copy
+// or a test server that reaches listen has acknowledged nothing about the
+// install whose boots are being counted. server.js asks first
+// (isBootRecordOwner in update-check.js, which this module is too light to
+// import); any boot of the managed install counts, under the launcher or
+// not, whatever `current` is committed to.
 export function markBootOk() {
   clearAttempts();
 }
