@@ -59,6 +59,22 @@ export function getTransCodecOptions() {
 let lockInit = false;
 let ffmpegPath = null;
 
+// Bumped by reset(): a soft reboot, or the admin panel moving
+// transcode.ffmpegDirectory. An init() begun before that is stale. The
+// bootstrap lets its chain run to the end (an install is finished, not
+// abandoned half way), but what the chain found is about the directory that
+// was configured then, and the module state now belongs to the chain that
+// replaced it. So a stale init() reports nothing and arms no retry: it used to
+// log "FFmpeg unavailable" and schedule a retry while its successor was still
+// probing, or downloading into, the new directory.
+let initGeneration = 0;
+// The current generation's init(), while it runs. One at a time: a second
+// caller (the admin "download" button, the youtube plug-in's ffmpeg check)
+// joins it. Non-null is what the admin panel shows as pending (isResolving):
+// a probe, or a download into a directory that has no ffmpeg yet, which can
+// take minutes.
+let initInFlight = null;
+
 // Background retry for transient boot-time resolution failures (e.g. a brief
 // network blip during the first download). Without this, ffmpeg stays disabled
 // until the next reboot or a manual admin trigger. Bounded so a host that
@@ -79,9 +95,21 @@ function scheduleRetry() {
   if (retryTimer.unref) { retryTimer.unref(); }
 }
 
-async function init() {
+function init() {
+  if (initInFlight) { return initInFlight; }
+  const run = runInit(initGeneration).finally(() => {
+    if (initInFlight === run) { initInFlight = null; }
+  });
+  initInFlight = run;
+  return run;
+}
+
+async function runInit(gen) {
   winston.info('Checking ffmpeg...');
   await ensureFfmpeg();
+  // reset() overtook this init (see initGeneration): the init it started
+  // reports instead.
+  if (gen !== initGeneration) { return; }
 
   // If the resolver found nothing (no bundled binary, no download, no system
   // PATH fallback), leave lockInit false. Downstream consumers (transcode
@@ -94,34 +122,61 @@ async function init() {
     return;
   }
 
-  ffmpegPath = ffmpegBin();
+  const bin = ffmpegBin();
 
   // Only verify file existence when ffmpegBin() returned an absolute path
   // (i.e. a binary we manage on disk). Bare command names like 'ffmpeg' are
   // resolved by spawn() via PATH at call time, so we skip the access check.
-  if (path.isAbsolute(ffmpegPath)) {
+  if (path.isAbsolute(bin)) {
+    let found = true;
     try {
-      await fsp.access(ffmpegPath);
+      await fsp.access(bin);
     } catch {
-      throw new Error(`FFmpeg binary not found at ${ffmpegPath}`);
+      found = false;
     }
+    if (gen !== initGeneration) { return; }
+    if (!found) { throw new Error(`FFmpeg binary not found at ${bin}`); }
   }
 
   // Resolved — cancel any pending retry and reset the attempt counter.
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   retryCount = 0;
+  ffmpegPath = bin;
   lockInit = true;
   winston.info('FFmpeg OK!');
   startAutoUpdate();
 }
 
 export function reset() {
+  initGeneration++;
+  initInFlight = null;
   lockInit = false;
   ffmpegPath = null;
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   retryCount = 0;
   stopAutoUpdate();
   resetBootstrap();
+}
+
+/**
+ * transcode.ffmpegDirectory changed while the server runs (the admin panel):
+ * drop what was resolved from the old directory and resolve again from the
+ * new one, live — every consumer asks the bootstrap for the binary each time
+ * it spawns one, so no soft reboot is needed. Transcoding is off from here
+ * until the new resolution settles: a probe when the new directory holds a
+ * pair, a download when it holds none. The promise settles with it.
+ */
+export function reinit() {
+  reset();
+  return init();
+}
+
+/**
+ * True while ffmpeg is being resolved: probed, or downloaded into a directory
+ * that has none. The admin panel shows it as pending.
+ */
+export function isResolving() {
+  return initInFlight !== null;
 }
 
 /**
@@ -135,6 +190,16 @@ export function isDownloaded() {
 
 export async function downloadedFFmpeg() {
   await init();
+}
+
+/**
+ * The binary in use and where it came from, as the admin panel shows it:
+ * `ffmpegPath` is an absolute path (mStream's own build, or the binaries in a
+ * configured directory), or the bare `ffmpeg` that the system PATH resolves;
+ * `ffmpegSource` is 'bundled', 'system', or null while none is resolved.
+ */
+export function resolvedBinary() {
+  return { ffmpegPath: lockInit ? ffmpegPath : null, ffmpegSource: lockInit ? getResolvedSource() : null };
 }
 
 // ── Transcode cache ─────────────────────────────────────────────────────────

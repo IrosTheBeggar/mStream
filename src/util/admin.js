@@ -4,6 +4,7 @@ import express from 'express';
 import * as auth from './auth.js';
 import * as config from '../state/config.js';
 import * as mStreamServer from '../server.js';
+import * as transcode from '../api/transcode.js';
 import * as dbQueue from '../db/task-queue.js';
 import * as logger from '../logger.js';
 import * as db from '../db/manager.js';
@@ -1000,6 +1001,38 @@ export async function editAutoUpdate(val) {
   loadConfig.transcode.autoUpdate = val;
   await saveFile(loadConfig, config.configFile);
   config.program.transcode.autoUpdate = val;
+}
+
+// Point transcode.ffmpegDirectory somewhere else (the admin panel's FFmpeg
+// Directory). Live, no soft reboot: persisted, then ffmpeg is resolved again
+// from the new directory (transcode.reinit). Resolves { changed } once the
+// change is in place; the resolution goes on in the background, since a
+// directory with no ffmpeg in it means a download that can take minutes (the
+// panel follows it through GET /api/v1/admin/transcode).
+//
+// Changes run one at a time. Each is a save and then an in-memory write, and
+// two interleaved could leave the config file naming one directory while the
+// running server resolves the other. `dir` has been checked by the caller: an
+// absolute path to a directory that exists.
+let ffmpegDirectoryChange = Promise.resolve();
+
+export function editFfmpegDirectory(dir) {
+  const run = ffmpegDirectoryChange.then(async () => {
+    const previous = config.program.transcode.ffmpegDirectory;
+    if (previous && path.resolve(previous) === path.resolve(dir)) { return { changed: false }; }
+    const loadConfig = await loadFile(config.configFile);
+    if (!loadConfig.transcode) { loadConfig.transcode = {}; }
+    loadConfig.transcode.ffmpegDirectory = dir;
+    await saveFile(loadConfig, config.configFile);
+    config.program.transcode.ffmpegDirectory = dir;
+    winston.info(`[admin] transcode.ffmpegDirectory changed from ${previous} to ${dir}: resolving ffmpeg again`);
+    transcode.reinit().catch((err) => {
+      winston.error(`[admin] ffmpeg could not be resolved from ${dir}`, { stack: err });
+    });
+    return { changed: true };
+  });
+  ffmpegDirectoryChange = run.catch(() => {});
+  return run;
 }
 
 // Release auto-update settings (util/update-check.js). Same live-effect

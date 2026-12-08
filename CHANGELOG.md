@@ -80,6 +80,19 @@ removed.
 
 ### ✨ New features
 
+- **FFmpeg directory from the admin panel.** The Transcode page's FFmpeg
+  Directory "edit", which only said "Coming Soon", opens a folder picker
+  backed by `POST /api/v1/admin/transcode/ffmpeg-directory`. The change is
+  saved to the config file and applied at once, without a restart: mStream
+  looks for ffmpeg in the new folder, or downloads its own build into it when
+  it holds none, and the card shows the binary in use once that settles
+  (`GET /api/v1/admin/transcode` now reports `resolving`, `ffmpegPath` and
+  `ffmpegSource`). Any folder is accepted, one holding a system or custom
+  build included; binaries mStream did not install are still never updated
+  or deleted. A configured ffmpeg directory that cannot be created at boot
+  (an unmounted drive) no longer stops the server: mStream's default
+  directory stands in for it. The card's "download" link no longer reports
+  success when no ffmpeg came of it. See `docs/openapi.yaml`.
 - **Library sync manifest.** `POST /api/v1/sync/manifest` (authenticated,
   every user) lists every track the caller can see — ascending by id,
   paged by cursor — as the lite metadata row plus the identity a

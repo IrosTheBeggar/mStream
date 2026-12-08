@@ -83,7 +83,8 @@ let _initPromise = null;
 // publish its outcome or touch the chain that superseded it.
 let _generation = 0;
 // The in-flight installs, by target dir: resolved dir -> promise.
-// Deliberately NOT cleared by reset(). Before this, a soft reboot mid-download
+// Deliberately NOT cleared by reset() (a soft reboot, or the admin panel
+// moving ffmpegDirectory). Before this, a soft reboot mid-download
 // (reset() -> the re-served transcode.init() -> ensureFfmpeg()) started a
 // second download+extract into the SAME .staging dir while the first was still
 // extracting — each rm'ing the other's files, both racing to swap binaries in,
@@ -808,9 +809,10 @@ function probeVerdict(result) {
 // Single-flight per target dir (see _installs). A caller arriving while an
 // install into the same dir is running — the re-served instance after a soft
 // reboot, the post-boot update check, a retry — joins it instead of starting a
-// competing one. A DIFFERENT dir (ffmpegDirectory changed by that reboot, or
-// the default dir standing in for it) is a separate install with its own
-// staging area, so the two never touch. Resolves like installInto().
+// competing one. A DIFFERENT dir (ffmpegDirectory changed by that reboot or
+// by the admin panel, or the default dir standing in for it) is a separate
+// install with its own staging area, so the two never touch. Resolves like
+// installInto().
 function downloadAndInstall(dir) {
   const key = path.resolve(dir);
   const inFlight = _installs.get(key);
@@ -1163,14 +1165,20 @@ export function getResolvedSource() {
 }
 
 /**
- * Reset all resolved state — used by transcode.reset() on soft reboot so that
- * a changed ffmpegDirectory is picked up by the next ensureFfmpeg() call.
+ * Reset all resolved state — used by transcode.reset() on soft reboot, and by
+ * transcode.reinit() when the admin panel moves ffmpegDirectory while the
+ * server runs, so that the next ensureFfmpeg() call resolves from the
+ * directory configured now.
  *
  * An install already in flight is left alone on purpose: the next
  * ensureFfmpeg() re-walks the chain and, if the target dir is unchanged, joins
- * that install rather than starting a competitor (see _installs). The chain
- * that was running is marked stale (see ensureFfmpeg) so it can't publish over
- * — or clear the promise of — the one the re-serve starts.
+ * that install rather than starting a competitor (see _installs). One into a
+ * directory that is no longer configured runs to its end there, so a pair is
+ * never left half swapped in, and is still joined if the directory comes back
+ * before it is done. The chain that was running is marked stale (see
+ * ensureFfmpeg) so it can't publish over — or clear the promise of — the one
+ * that replaced it. Binaries in the directory left behind are not deleted:
+ * moving away from a directory is not a verdict on what is in it.
  */
 export function reset() {
   _generation++;
