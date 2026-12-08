@@ -112,12 +112,11 @@ export function setup(mstream) {
     if (decoded.shareToken && decoded.shareToken === true) {
       const playlistItem = shared.lookupPlaylist(decoded.playlistId);
 
-      if (
-        req.path !== '/api/v1/download/shared' &&
-        req.path !== '/api/v1/db/metadata' &&
-        req.path.substring(0, 11) !== '/album-art/' &&
-        playlistItem.playlist.indexOf(decodeURIComponent(req.path).slice(7)) === -1
-      ) {
+      const refused = shareRefusal(req, playlistItem.playlist);
+      if (refused !== null) {
+        // The reason and where it came from; never the token or the share's
+        // id, which is all it takes to fetch the token.
+        winston.warn(`Refused a share link's ${req.method} ${req.path} from ${req.ip}: ${refused}`);
         throw new WebError('Authentication Error', 401);
       }
 
@@ -136,6 +135,31 @@ function loginRefusal(err) {
   if (err instanceof Joi.ValidationError) { return err.message; }
   if (err instanceof Error) { return err.message === 'user not found' ? err.message : null; }
   return typeof err === 'string' && err.startsWith('Authentication Error') ? err : null;
+}
+
+// What a share link's token may ask for, given the playlist it was made for:
+// null, or why not. The request runs as the account that shared (the user
+// is built above), so everything let through here is read with that
+// account's eyes, and a share is meant to open one playlist.
+//   - the playlist's files under /media/, by the path as the playlist has it;
+//   - the metadata of one of those files. The shared page asks for each
+//     entry by the string the playlist holds, so that string is what is
+//     compared. Without this the route answered for any file the account
+//     can see, with the account's own rating of it;
+//   - the playlist as a download: the route takes the files from the share
+//     itself (api/download.js);
+//   - cover art by file name. A name is the hash of the image, learned from
+//     a track's metadata, so it is not something to guess or list.
+function shareRefusal(req, playlist) {
+  if (req.path === '/api/v1/download/shared' || req.path.startsWith('/album-art/')) { return null; }
+  if (req.path === '/api/v1/db/metadata') {
+    const filepath = req.body?.filepath;
+    if (typeof filepath !== 'string') { return 'metadata with no file named'; }
+    return playlist.includes(filepath) ? null : `the metadata of a file that is not in its playlist (${quoteNameForLog(filepath)})`;
+  }
+  // decodeURIComponent throws for an escape that does not decode: the
+  // terminal handler answers that with 400, as it does for any such address.
+  return playlist.includes(decodeURIComponent(req.path).slice(7)) ? null : 'not one of its playlist\'s files';
 }
 
 // The token slots, in precedence order.
