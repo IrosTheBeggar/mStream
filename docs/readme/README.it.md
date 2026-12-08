@@ -105,7 +105,6 @@ In arrivo!
 
 * Il server è leggero e funziona anche su sistemi poco potenti come un Raspberry Pi
 * Transcodifica per connessioni lente
-* Modalità Jukebox: controlla da remoto la riproduzione di un browser
 * Supporto DLNA
 * Ricerca automatica delle copertine degli album
 * Backup automatici su qualsiasi unità collegata al tuo server

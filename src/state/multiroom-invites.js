@@ -37,7 +37,6 @@ export const INVITE_MS = Number(process.env.MSTREAM_TEST_MULTIROOM_INVITE_MS) ||
 // A code is typed by hand at worst (a link read off a screen), so: lower-case
 // letters and digits, without the ones that are taken for each other (i, l,
 // o, 0, 1). Twelve of 31 symbols are 59 bits: nobody finds one by trying.
-// (A jukebox code is 8 characters; the two are told apart by their length.)
 export const CODE_LENGTH = 12;
 const ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
 const CODE = new RegExp(`^[${ALPHABET}]{${CODE_LENGTH}}$`);

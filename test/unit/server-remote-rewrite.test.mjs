@@ -35,7 +35,7 @@ describe('rewriteIndexForServerAudio', () => {
   });
 
   test('drops the scripts that have no role in server-audio mode', () => {
-    for (const src of ['assets/js/mstream.jukebox.js', 'assets/js/lib/qr.js', 'assets/js/t.js']) {
+    for (const src of ['assets/js/lib/qr.js', 'assets/js/t.js']) {
       assert.ok(indexHtml.includes(src), `${src} must exist in index.html for the strip to mean anything`);
       assert.ok(!out.includes(src), `${src} must be stripped`);
     }
@@ -50,7 +50,7 @@ describe('rewriteIndexForServerAudio', () => {
   test('leaves everything else alone', () => {
     // The sidebar items this mode hides stay in the markup — the client's
     // injected CSS owns hiding them, so the server must not strip them.
-    for (const panel of ['autoDjPanel', 'setupTranscodePanel', 'setupJukeboxPanel']) {
+    for (const panel of ['autoDjPanel', 'setupTranscodePanel', 'setupServerAudioPanel']) {
       assert.ok(out.includes(`changeView(${panel}`), `${panel} sidebar item must survive the rewrite`);
     }
     assert.equal(rewriteIndexForServerAudio('<html></html>'), '<html></html>', 'no anchors, no change');

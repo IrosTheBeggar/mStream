@@ -38,8 +38,7 @@
 //     each is mounted, below; one that does not say so is closed to guests.
 //     An invite is its group's owner's to give, and the owner's or an
 //     admin's to end (src/state/multiroom-invites.js).
-//   - A jukebox session's guest, a shared-playlist link and a federation peer
-//     reach none of this.
+//   - A shared-playlist link and a federation peer reach none of this.
 //
 // WHAT AN ANSWER MAY SAY. The engine marks a request it refuses as a refusal
 // (src/multiroom/ipc.js): that sentence was written to be shown, and it is
@@ -108,7 +107,7 @@ const DOWN_LOG_EVERY_MS = 60000;
  * account. Each of the three rules asks this first.
  */
 export const isGuest = (user) => user?.guest === true;
-/** The invite a guest of a multiroom group came by ({ id, group }), or null: an account, or a jukebox session's guest. */
+/** The invite a guest of a multiroom group came by ({ id, group }), or null: an account, or a guest that carries none (nothing makes one; it commands nothing). */
 export const inviteOf = (user) => (isGuest(user) && user.invite !== null && typeof user.invite === 'object'
   && typeof user.invite.id === 'string' && typeof user.invite.group === 'string' ? user.invite : null);
 
@@ -141,7 +140,7 @@ export const unsigned = (item) => (item !== null && typeof item === 'object' ? {
 export function accountOf(req) {
   const user = req.user;
   if (!user || typeof user.username !== 'string' || user.username === '' || user.federation === true) { throw new WebError('Forbidden', 403); }
-  if (isGuest(user)) { throw new WebError(inviteOf(user) === null ? 'not available in a jukebox session' : 'not available to a guest', 403); }
+  if (isGuest(user)) { throw new WebError('not available to a guest', 403); }
   // A shared-playlist link is for the tracks of one playlist. Which paths it may ask for is the
   // wall's to decide; these routes are refused here as well, whatever the wall made of it.
   if (req.sharedPlaylistId !== undefined) { throw new WebError('Forbidden', 403); }
@@ -533,9 +532,8 @@ export function createControl(overrides = {}) {
 
     // ── transport, modes, volume ──────────────────────────────────────────
 
-    // A guest plays, pauses, skips, seeks and sets the volume, as a jukebox's
-    // guest could. Stopping, and how the queue repeats and shuffles, are the
-    // host's.
+    // A guest plays, pauses, skips, seeks and sets the volume. Stopping, and
+    // how the queue repeats and shuffles, are the host's.
     route('post', '/groups/:gid/play', groupCommand('play', SCHEMAS.play), GUEST);
     route('post', '/groups/:gid/pause', groupCommand('pause'), GUEST);
     route('post', '/groups/:gid/stop', groupCommand('stop'));

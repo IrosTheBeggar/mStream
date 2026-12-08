@@ -10,8 +10,8 @@
 //
 //   1. It checks the login on the WebSocket upgrade, by the rules of the HTTP
 //      auth wall (src/api/auth.js): a logged-in account, or anyone when the
-//      server has no accounts. A remote-control guest, a shared-playlist link
-//      and a federation peer are refused: a speaker belongs to an account.
+//      server has no accounts. A group's guest, a shared-playlist link and a
+//      federation peer are refused: a speaker belongs to an account.
 //   2. It passes whole WebSocket messages both ways and never looks inside
 //      one. It could not read them anyway: everything after the first two is
 //      encrypted between the browser and the engine.
@@ -34,7 +34,9 @@
 //
 // The engine starts when the first speaker connects, like for any other
 // request (src/state/multiroom.js). While multiroom is off this endpoint does
-// not exist: the upgrade is refused with 404.
+// not exist: the upgrade is refused with 404. So is an upgrade for any other
+// address, always: /sendspin is the one WebSocket endpoint this server has,
+// and a socket nobody answers would stay open for as long as its sender likes.
 //
 // WHAT A SPEAKER CAN COST THIS PROCESS is bounded here, because this is the
 // process everything else runs in. A speaker may send only so much (the
@@ -195,7 +197,8 @@ export function createRelay(overrides = {}) {
       throw new Refused(`a token that does not verify (${JSON.stringify(String(err.message).split('\n')[0].slice(0, 120))})`);
     }
     if (claims === null || typeof claims !== 'object') { throw new Refused('a token that names nobody'); }
-    if (claims.jukebox === true) { throw new Refused('a remote-control guest token'); }
+    // A token of the Jukebox this server used to have. It names an account and was never a login (src/api/auth.js).
+    if (claims.jukebox !== undefined) { throw new Refused('a token of the removed Jukebox'); }
     // A guest of a multiroom group controls it and is no speaker in it (plan, decision 9). Its token
     // names no account, so the line below would turn it away as well: this one says what it was.
     if (claims.multiroomGuest !== undefined || claims.invite !== undefined) { throw new Refused('a multiroom guest token'); }
@@ -451,9 +454,9 @@ let relay = null;
 let attached = null;   // { server, listener }
 
 /**
- * Start taking /sendspin upgrades on `server`. Called at every boot and soft
- * reboot; the listener the previous call added is removed first, because a
- * soft reboot can keep the same http.Server.
+ * Start taking /sendspin upgrades on `server`, and refusing every other. Called
+ * at every boot and soft reboot; the listener the previous call added is
+ * removed first, because a soft reboot can keep the same http.Server.
  */
 export function setup(server) {
   stop();
@@ -461,7 +464,9 @@ export function setup(server) {
   const active = relay;
   const listener = (req, socket, head) => {
     try {
-      active.handleUpgrade(req, socket, head);
+      // Not for /sendspin: there is nothing else here to upgrade to. (Node hands
+      // an upgrade's socket to whoever listens for them, and closes nothing by itself.)
+      if (!active.handleUpgrade(req, socket, head)) { refuseUpgrade(socket, 404, 'Not Found'); }
     } catch (err) {
       // Never let one bad upgrade take the server down with an uncaught error.
       winston.error(`[multiroom] relay: an upgrade failed: ${err.stack || err.message}`);

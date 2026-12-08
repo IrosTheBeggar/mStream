@@ -20,7 +20,9 @@
  *     Genres drawer's); the redone panel's retired words, the old inline
  *     genre editor's among them, are in no file; the seeds' own words
  *     read exactly as the boards have them, and the Genres drawer's as
- *     the phone has them;
+ *     the phone has them; the removed Jukebox's keys are in no file, and
+ *     the three the way to Server Audio keeps are in all twelve and are
+ *     the ones the web app asks for;
  *   - plural objects: each carries every form its own language's
  *     Intl.PluralRules picks for a whole number, plus `other`, and no form
  *     that language never picks (no `two` in Russian or Polish); a form
@@ -216,6 +218,24 @@ describe('the locale files', () => {
       assert.deepEqual(keys.filter((k) => !hasOwn(DICTS[l], k)), [], `${l}.json lacks these Auto DJ keys`);
       assert.deepEqual(keys.filter((k) => blank(DICTS[l][k])), [], `${l}.json has these Auto DJ keys empty`);
     });
+  });
+
+  test('the Jukebox took its words with it; the way to Server Audio keeps its three, in all twelve files, and they are the ones the web app asks for', () => {
+    const retired = ['nav.jukebox', 'nav.jukeboxMode', 'panel.jukeboxMode', 'jukebox.title', 'jukebox.description', 'jukebox.connect'];
+    // What the sidebar item and its panel say until Server Audio goes too. (They keep the names they had in the Jukebox's panel.)
+    const kept = ['jukebox.serverAudio', 'jukebox.serverAudioDescription', 'jukebox.openServerAudio'];
+    const blank = (v) => formsOf(v).some((s) => typeof s !== 'string' || !s.trim());
+    LANGS.forEach((l) => {
+      assert.deepEqual(retired.filter((k) => hasOwn(DICTS[l], k)), [], `${l}.json`);
+      assert.deepEqual(kept.filter((k) => !hasOwn(DICTS[l], k) || blank(DICTS[l][k])), [], `${l}.json lacks these, or has them empty`);
+      assert.deepEqual(Object.keys(DICTS[l]).filter((k) => /jukebox/i.test(k)).sort(), [...kept].sort(), `${l}.json: no other key is named for it`);
+    });
+    // Each of the three is asked for, and nothing asks for one that went.
+    const page = fs.readFileSync(path.join(ROOT, 'webapp', 'index.html'), 'utf8');
+    const app = fs.readFileSync(path.join(ROOT, 'webapp', 'alpha', 'm.js'), 'utf8');
+    assert.ok(page.includes('data-i18n="jukebox.serverAudio"'), 'the sidebar item');
+    kept.forEach((k) => assert.ok(app.includes(`t('${k}')`), `the panel asks for ${k}`));
+    retired.forEach((k) => assert.ok(!page.includes(k) && !app.includes(k), `${k} is asked for nowhere`));
   });
 
   test('the genre kind words (the Genres page\'s switch and the Genres drawer\'s) are in all twelve files, not empty', () => {

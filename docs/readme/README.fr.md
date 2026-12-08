@@ -105,7 +105,6 @@ Bientôt disponible !
 
 * Le serveur est léger et fonctionne sur des systèmes peu puissants comme un Raspberry Pi
 * Transcodage pour les connexions lentes
-* Mode Jukebox : contrôlez à distance la lecture d'un navigateur
 * Prise en charge de DLNA
 * Recherche automatique des pochettes d'album
 * Sauvegardes automatiques sur n'importe quel disque connecté à votre serveur

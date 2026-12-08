@@ -19,7 +19,7 @@
  *     with it; while multiroom is off no guest gets in
  *   - the page is the same for every code, is served under one spelling of
  *     its address only, and tells nobody whether a code is an invite's; what
- *     is not shaped like an invite's code goes on to the jukebox
+ *     gets to the route and is not shaped like an invite's code is answered 404
  *   - the trade: a token for a live invite, and one answer for every code
  *     that is not one; the code is in no log line
  */
@@ -108,7 +108,7 @@ describe('multiroom guest: what a guest may ask for', () => {
       ['GET', '/media/Music/a.mp3'], ['GET', '/transcode/Music/a.mp3'], ['POST', '/api/v1/download/zip'], ['GET', '/api/v1/download/shared'],
       // The server.
       ['GET', '/api/'], ['GET', '/api'], ['GET', '/api/v1/ping'], ['GET', '/api/v1/admin/users'], ['POST', '/api/v1/admin/config/trust-proxy'], ['GET', '/api/v1/admin/multiroom/status'],
-      ['POST', '/api/v1/auth/login'], ['POST', '/api/v1/jukebox/push-to-client'], ['POST', '/api/v1/ytdl'], ['GET', '/api/v1/discovery/plugins'],
+      ['POST', '/api/v1/auth/login'], ['POST', '/api/v1/ytdl'], ['GET', '/api/v1/discovery/plugins'],
       ['GET', '/group'], ['GET', '/sendspin'], ['GET', '/'], ['GET', '/admin'], ['GET', '/remote/abcdefghjkmn'],
       // What is allowed, under another method.
       ['GET', '/api/v1/file-explorer'], ['PUT', '/api/v1/db/search'], ['DELETE', '/api/v1/db/albums'], ['POST', '/album-art/0123abcd.jpg'], ['DELETE', '/album-art/0123abcd.jpg'], ['HEAD', '/api/v1/db/search'],
@@ -403,11 +403,13 @@ describe('multiroom guest: the page, in front of the wall', () => {
     assert.equal(env.read, 4);
   });
 
-  test('what is not shaped like an invite\'s code goes on to the jukebox, and nothing is read for it', async () => {
+  test('what gets to the route and is not shaped like an invite\'s code is no page of its: it is answered 404 here, and nothing is read for it', async () => {
     const env = setup();
+    // (Eight characters among them: the codes of the Jukebox's remote, which was at this address before. On a
+    // server, the files of the web app's own `remote` folder never get this far: they are served in front of it.)
     for (const code of ['Ab3_-xyz', 'abcdefgh', 'ABCDEFGH', 'index.html', 'group.html', 'abcdefghjkmnp', 'ABCDEFGHJKMNP', 'abcdefghijkm', 'ABCDEFGHIJKM', 'abcdefghjk0n']) {
       const answer = await run(env.app, 'GET', `/remote/${code}`);
-      assert.deepEqual([answer.next, answer.body, answer.to], [true, undefined, null], code);
+      assert.deepEqual([answer.status, answer.body, answer.next, answer.to], [404, { error: 'Not Found' }, false, null], code);
     }
     assert.equal(env.read, 0);
   });
@@ -418,7 +420,7 @@ describe('multiroom guest: the page, in front of the wall', () => {
     for (const from of ['/remote/Abcdefghjkmn', '/remote/ABCDEFGHJKMN', '/remote/abcdefghjkmN', '/REMOTE/Abcdefghjkmn/']) {
       const typed = from.split('/')[2];
       const answer = await run(env.app, 'GET', `/remote/${typed}`, { path: from });
-      // Not passed on to the jukebox's route, which would answer with an error and write the address into the log.
+      // It is the same code: sent to its own address, and not answered with an error.
       assert.deepEqual([answer.status, answer.next, answer.body], [302, false, undefined], from);
       assert.equal(answer.to.startsWith('/'), false, answer.to);
       assert.equal(lands(from, answer.to), '/remote/abcdefghjkmn', `${from} → ${answer.to}`);

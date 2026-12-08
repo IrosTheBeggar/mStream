@@ -104,7 +104,6 @@ Coming Soon!
 
 * The server is lightweight and will run on lower power systems like a Raspberry Pi
 * Transcoding for slow connections
-* Jukebox mode: control a browser's playback remotely
 * DLNA support
 * Automatic album art lookup
 * Automatic backups to any drive connected to your server

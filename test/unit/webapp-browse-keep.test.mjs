@@ -371,7 +371,7 @@ describe('the gate', () => {
     closed('its probe failed', S.keepGateOf(true, LISTING({ available: false }), VIEW));
     closed('not an acquire plug-in', S.keepGateOf(true, LISTING({ capabilities: ['links'] }), VIEW));
     closed('another plug-in only', S.keepGateOf(true, LISTING({ name: 'youtube' }), VIEW));
-    closed('the listing refused (a jukebox session)', S.keepGateOf(true, null, VIEW));
+    closed('the listing refused (a guest)', S.keepGateOf(true, null, VIEW));
     const off = S.keepGateOf(false, LISTING(), VIEW);
     assert.equal(off.open, false, 'no plug-ins on this server');
     assert.equal(off.marks, false, 'and nothing to look up');

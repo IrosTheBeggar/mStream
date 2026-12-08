@@ -7,8 +7,9 @@
  * What these pin:
  *
  *   - who gets in: a logged-in account, or anyone when the server has no
- *     accounts. A remote-control guest, a shared-playlist link, a federation
- *     guest and a federation key are refused, as are tokens that do not verify
+ *     accounts. A group's guest, a shared-playlist link, a federation guest
+ *     and a federation key are refused, as are tokens that do not verify, and
+ *     a token of the Jukebox this server used to have
  *   - the engine is told the account by the relay, whatever script its name is
  *     in; nothing a client puts in its own headers reaches the engine
  *   - whole messages pass both ways as the kind they were sent as: a client
@@ -24,8 +25,9 @@
  *   - what a speaker can cost the server: a refused upgrade keeps no socket, a
  *     speaker may send only so much, one that stops reading is cut off, and
  *     nothing that goes wrong on the way is left unhandled
- *   - while multiroom is off the endpoint does not exist, and other paths are
- *     never touched
+ *   - while multiroom is off the endpoint does not exist; the relay touches
+ *     no upgrade for another address, and on the server's listener, where
+ *     it is the only one there is, such an upgrade is answered 404
  *
  * The heartbeat is driven by the tests (`beat()`), not by a timer: a test that
  * waits for a timer to fire fails on a machine that is busy for a moment.
@@ -171,9 +173,11 @@ const closedWith = (promise, code) => assert.rejects(promise, (err) => err.code 
 const closing = (client, what) => within(client.closed, 10000, what);
 const connectionsOf = (server) => new Promise((resolve, reject) => { server.getConnections((err, count) => (err ? reject(err) : resolve(count))); });
 // An upgrade request on a socket the test keeps open whatever the answer: resolves with { socket, status }.
-function rawUpgrade(port, path) {
+// (`made` is handed the socket at once, for a test that has to close it even when no answer comes.)
+function rawUpgrade(port, path, made = () => {}) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+    made(socket);
     let answer = '';
     socket.on('error', reject);
     socket.on('data', (chunk) => {
@@ -214,7 +218,9 @@ describe('multiroom relay: who gets in', BLOCK, () => {
     ['a token that is not one', '?token=not-a-jwt'],
     ['a token signed with another key', `?token=${token({ username: 'paul' }, 'some other secret')}`],
     ['an expired token', `?token=${jwt.sign({ username: 'paul' }, SECRET, { expiresIn: -10 })}`],
-    ['a remote-control guest', `?token=${token({ username: 'paul', jukebox: true })}`],
+    // What the Jukebox handed whoever had a session's code. It names an account, and is nobody's login.
+    ['a token of the removed Jukebox', `?token=${token({ username: 'paul', jukebox: true })}`],
+    ['a token that carries the Jukebox\'s mark in any form', `?token=${token({ username: 'paul', jukebox: false })}`],
     // A guest of a group controls it and is no speaker in it. Its token names no account; one that
     // carried a guest's claim AND an account's name would be a guest's all the same.
     ['a multiroom guest', `?token=${token({ multiroomGuest: true, invite: 'an-invite' })}`],
@@ -744,5 +750,28 @@ describe('multiroom relay: on the server\'s listener', BLOCK, () => {
     assert.equal(server.listenerCount('upgrade'), 0, 'a new listener replaces the old one');
     assert.equal(other.listenerCount('upgrade'), 1);
     stop();
+  });
+
+  test('an upgrade for any address but /sendspin is answered 404 and its socket let go: there is nothing else here to upgrade to', async () => {
+    const server = http.createServer((req, res) => { res.writeHead(200); res.end('the web app'); });
+    const port = await listenOn(server);
+    // Every socket the test opens, closed at the end whatever became of it: one that got no answer would
+    // otherwise keep the server, and with it the run, from ending.
+    const sockets = [];
+    open.push({ close: async () => { stop(); for (const socket of sockets) { socket.destroy(); } server.closeAllConnections(); await new Promise((r) => server.close(r)); } });
+    setup(server);
+    // Node hands an upgrade's socket to whoever listens for them and closes
+    // nothing itself: left alone, each of these would stay open for as long
+    // as its sender liked. (Had one not been answered, the wait is what fails.)
+    for (const address of ['/', '/?token=anything', '/remote', '/api/v1/ping', '/sendspinx', '/sendspin/', '/x/sendspin']) {
+      const answer = await within(rawUpgrade(port, address, (socket) => { sockets.push(socket); }), 5000, `an answer to the upgrade of ${address}`);
+      assert.equal(answer.status, 404, address);
+    }
+    // None of the peers has closed anything; the server holds none of them all the same.
+    await until(async () => (await connectionsOf(server)) === 0, 'the server to let the refused sockets go', 2000);
+    // What asks for no upgrade is not this listener's.
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/`, { headers: { Connection: 'close' } })).text(), 'the web app');
+    assert.deepEqual(status(), { open: 0, byUser: {}, unanswered: 0 });
+    assert.deepEqual(logs.filter((l) => l.includes('[multiroom]')), [], 'and none of it is worth a line in the log');
   });
 });

@@ -38,7 +38,6 @@ import * as discoveryCollectionApi from './api/discovery-collection.js';
 import * as discoveryDownloadsApi from './api/discovery-downloads.js';
 import * as discoveryOwnedApi from './api/discovery-owned.js';
 import * as discoveryTasteApi from './api/discovery-taste.js';
-import * as remoteApi from './api/remote.js';
 import * as sharedApi from './api/shared.js';
 import * as scrobblerApi from './api/scrobbler.js';
 import * as config from './state/config.js';
@@ -449,9 +448,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // update-status poll (GET /api/v1/admin/update, every 5s while the About
   // page is open): the surface that DISPLAYS an update must never be the
   // reason it cannot apply. An idle player tab makes no periodic requests
-  // (the jukebox and server-audio polls only run while those modes are in
-  // use — which genuinely is activity), so an open-but-abandoned tab goes
-  // quiet on its own.
+  // (the server-audio poll only runs while that mode is in use — which
+  // genuinely is activity), so an open-but-abandoned tab goes quiet on its
+  // own.
   mstream.use((req, res, next) => {
     if (!(req.method === 'GET' && req.path === '/api/v1/admin/update')) {
       lastUserRequestAt = Date.now();
@@ -639,10 +638,8 @@ export async function serveIt(configFile, { relisten = null } = {}) {
 
   // Public APIs
   // A guest of a multiroom group has no login: its page (/remote/<code>) and
-  // the trade of its code for a guest token. Before the jukebox's own
-  // /remote/<code>, which takes what is not an invite's code.
+  // the trade of its code for a guest token.
   multiroomGuestApi.setupBeforeAuth(mstream);
-  remoteApi.setupBeforeAuth(mstream, server);
   await sharedApi.setupBeforeSecurity(mstream);
   // DLNA routes must be before the auth wall — only needed in same-port mode
   if (config.program.dlna.mode === 'same-port') { dlnaApi.setup(mstream); }
@@ -702,10 +699,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     isPlaying: () => multiroom.playing(),
   });
   scrobblerApi.setup(mstream);
-  remoteApi.setupAfterAuth(mstream, server);
-  // The other WebSocket endpoint on this listener: /sendspin, the multiroom
+  // The one WebSocket endpoint on this listener: /sendspin, the multiroom
   // relay. It checks the login itself, on the upgrade; while multiroom is off
-  // it answers 404.
+  // it answers 404, as it does an upgrade for any other address.
   multiroomApi.setup(server);
   // And what everything but a speaker uses: /api/v1/multiroom/*, behind the
   // auth wall above (and, for its one admin route, the admin gate).
@@ -1186,16 +1182,12 @@ export function reboot() {
     // The multiroom engine goes down with the app it served; the next request
     // after the reboot starts a fresh one, which reloads its saved state.
     multiroom.stop().catch(() => {});
-    // Its relay goes the same way as the /remote WebSocket server below, and
-    // for the same reasons: off the listener, and its speakers dropped. Their
-    // browsers reconnect by themselves once the server is back.
+    // Its relay comes off the listener (serveIt attaches a fresh one) and its
+    // speakers are dropped: an open WebSocket would otherwise keep a recycled
+    // listener from ever closing, leaving the user with "server stopped but
+    // never rebooted". Their browsers reconnect by themselves once the server
+    // is back.
     multiroomApi.stop();
-    // Tear down the /remote WebSocket server: it detaches its upgrade/error
-    // listeners from the HTTP server (serveIt attaches a fresh one) and closes
-    // its clients — an open WS client would otherwise keep a recycled listener
-    // from ever closing, leaving the user with "server stopped but never
-    // rebooted".
-    remoteApi.stop();
     // Pause the backup scheduler's timers (intervals + one-shot boot
     // ticks). serveIt below re-runs backupManager.init(), which re-arms
     // them — without this, each reboot left the old boot timeouts

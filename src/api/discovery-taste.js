@@ -21,7 +21,7 @@
 //
 // Gates, in the house style: a logged-in ACCOUNT (the stats routes' rule —
 // a federation key or a guest token has no history to read; the public-mode
-// sentinel has one and passes), never a jukebox session (prefix
+// sentinel has one and passes), never a group's guest (prefix
 // middleware), 403 'Discovery is disabled' while collection is off.
 //
 // Privacy: the peers fan-out sends every use_discovery peer the centroid of

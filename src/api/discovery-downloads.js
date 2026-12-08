@@ -12,7 +12,7 @@
 // Removing is the first place the API deletes music, so the rule is narrow:
 // the account that asked for the download (with the upload right the
 // download needed — taking a file out is the same road back), or an admin.
-// Anyone else gets the same 404 as an unknown id; a jukebox session none of
+// Anyone else gets the same 404 as an unknown id; a group's guest none of
 // it. The file goes only when it is still the download: its hash is checked
 // against the record's before the unlink, so a file that replaced it at the
 // same path (the user's own rip copied over it, an upload, a library

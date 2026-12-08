@@ -104,7 +104,8 @@ function scenario(execPath, { extraConfig, precondition }) {
   before(async () => {
     server = await startServer({
       dlnaMode: 'disabled', waitForScan: false, execPath,
-      extraConfig: { ...extraConfig, iroh: { enabled: true } },
+      // (Multiroom on for its WebSocket, the one the server has: /sendspin.)
+      extraConfig: { ...extraConfig, iroh: { enabled: true }, multiroom: { enabled: true } },
     });
   });
   after(async () => { if (server) { await server.stop(); } });
@@ -162,13 +163,14 @@ function scenario(execPath, { extraConfig, precondition }) {
     }
   });
 
-  test('a WebSocket upgrade through the tunnel reaches the /remote socket', { timeout: 60_000 }, async () => {
+  test('a WebSocket upgrade through the tunnel reaches the server\'s own: the speakers\' socket takes it, and any other address is the server\'s to refuse', { timeout: 60_000 }, async () => {
     const { qr } = await tunnelStatus();
     const { client, conn } = await iroh.connectTunnel(qr, { awaitOnline: false });
-    try {
+    // The head of the answer to an upgrade for `address`, on a stream of its own.
+    const upgrade = async (address) => {
       const bi = await conn.openBi();
       await bi.send.writeAll(Array.from(Buffer.from([
-        'GET /?code=bridge-test HTTP/1.1', 'Host: tunnel', 'Upgrade: websocket', 'Connection: Upgrade',
+        `GET ${address} HTTP/1.1`, 'Host: tunnel', 'Upgrade: websocket', 'Connection: Upgrade',
         'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version: 13', '', '',
       ].join('\r\n'))));
       let head = '';
@@ -177,7 +179,14 @@ function scenario(execPath, { extraConfig, precondition }) {
         if (chunk.length === 0) { break; }
         head += Buffer.from(chunk).toString('latin1');
       }
-      assert.match(head, /^HTTP\/1\.1 101 /);
+      return head;
+    };
+    try {
+      // /sendspin is the one WebSocket the server has. (This server has no accounts: anyone may be a speaker.)
+      assert.match(await upgrade('/sendspin'), /^HTTP\/1\.1 101 /);
+      // An upgrade for any other address gets there as well, and is answered by the server: 404. With nobody
+      // to hand it to, the bridge itself would have said 503.
+      assert.match(await upgrade('/'), /^HTTP\/1\.1 404 /);
     } finally {
       await client.close();
     }

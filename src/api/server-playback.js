@@ -187,9 +187,8 @@ export function rewriteIndexForServerAudio(page) {
       '<script src="assets/js/mstream.player.js"></script>',
       '<script>var serverAudioMode = true;</script>\n  <script src="assets/js/mstream.server-audio.js"></script>'
     )
-    // Scripts with no role in server-audio mode: the jukebox remote, the QR
-    // pairing code, and the visualizer loader (the client stubs VIZ).
-    .replace('<script src="assets/js/mstream.jukebox.js"></script>', '')
+    // Scripts with no role in server-audio mode: the QR pairing code, and
+    // the visualizer loader (the client stubs VIZ).
     .replace('<script defer src="assets/js/lib/qr.js"></script>', '')
     .replace('<script src="assets/js/t.js"></script>', '')
     // Replace the visualizer button (the equalizer SVG inside div.grow.flex-center)

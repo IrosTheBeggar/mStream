@@ -224,14 +224,20 @@ function scenario(execPath) {
     assert.equal(slash.status, 302);
     assert.equal(new URL(slash.headers.get('location'), `http://host/remote/${invite.body.code}/`).pathname, `/remote/${invite.body.code}`);
     // Typed in capitals, or through a keyboard that begins a word with one: the same code, sent to its own
-    // address. (It is not the jukebox's to answer: that would be an error, and the code in the log.)
+    // address. (Not answered with an error: that would put the code in the log.)
     for (const typed of [invite.body.code.toUpperCase(), `${invite.body.code[0].toUpperCase()}${invite.body.code.slice(1)}`, 'ZZZZZZZZZZZZ']) {
       const sent = await ask(server, 'GET', `/remote/${typed}`);
       assert.equal(sent.status, typed === typed.toLowerCase() ? 200 : 302, typed);
       if (sent.status === 302) { assert.equal(new URL(sent.headers.get('location'), `http://host/remote/${typed}`).pathname, `/remote/${typed.toLowerCase()}`, typed); }
     }
-    // What is not shaped like an invite's code is the jukebox's to answer, as before.
-    assert.equal((await ask(server, 'GET', '/remote/Ab3_-xyz')).status, 404);
+    // What is not shaped like an invite's code, and is no file of the page's own folder, names no page: too short,
+    // too long, a letter no code has, the page that used to be here. (With no login either: the wall is never
+    // asked, so nobody is sent to the login page for one.)
+    for (const not of ['Ab3_-xyz', 'abcdefgh', 'zzzzzzzzzzz', 'zzzzzzzzzzzzz', 'zzzzzzzzzzzl', 'index.html']) {
+      const none = await ask(server, 'GET', `/remote/${not}`);
+      assert.deepEqual([none.status, none.body], [404, { error: 'Not Found' }], not);
+      assert.deepEqual((await ask(server, 'GET', `/remote/${not}`, { token: tokens.paul })).status, 404, `${not}, asked for with a login`);
+    }
 
     // Every script and style sheet the page names is there, asked for as a browser would from where the page is.
     const named = [...page.text.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)="([^"]+)"/g)].map((match) => match[1]).filter((ref) => !/^(?:[a-z]+:|\/\/|#)/i.test(ref));
@@ -368,6 +374,13 @@ function scenario(execPath) {
       const hosts = await ask(server, method, url, { token: tokens.paul, body });
       assert.equal(hosts.status, 200, `${method} ${url} as the host`);
     }
+    // (And so are discovery's and the downloader's, whatever this server has switched on of them: none is unknown to the host.)
+    for (const url of ['/api/v1/discovery/plugins', '/api/v1/discovery/plugin-jobs', '/api/v1/discovery/downloads', '/api/v1/discovery/collection/destination', '/api/v1/discovery/p2p/peers', '/api/v1/ytdl/downloads']) {
+      const hosts = await ask(server, 'GET', url, { token: tokens.paul });
+      assert.ok(hosts.status !== 404 && hosts.status !== 401 && hosts.body?.error !== 'Forbidden', `GET ${url} as the host: ${hosts.status} ${hosts.text.slice(0, 200)}`);
+    }
+    // What a guest might ask discovery to fetch.
+    const PICK = { artist: 'Somebody', title: 'A Guest\'s Pick', album: 'Not Here' };
     const before = JSON.stringify((await ask(server, 'GET', '/api/v1/playlist/getall', { token: tokens.paul })).body);
     for (const [method, url, body] of [
       // A track's audio.
@@ -384,7 +397,16 @@ function scenario(execPath) {
       ['POST', '/api/v1/file-explorer/upload'],
       // The server.
       ['GET', '/api/'], ['GET', '/api'], ['GET', '/api/v1/ping'], ['GET', '/api/v1/admin/users'], ['POST', '/api/v1/admin/config/trust-proxy', { trustProxy: true }], ['GET', '/api/v1/admin/multiroom/status'],
-      ['POST', '/api/v1/jukebox/push-to-client', { code: 'x', command: 'next' }], ['GET', '/group'], ['GET', `/group?id=${gid}`],
+      ['GET', '/group'], ['GET', `/group?id=${gid}`],
+      // Discovery and the downloader, which act for an account and keep what they keep by account: a guest is none.
+      // (Where one of these keeps something of the account's own, the route refuses a guest itself as well,
+      // should this list ever let one through: test/unit/discovery-refuse-guest.test.mjs.)
+      ['POST', '/api/v1/discovery/owned', { artists: [{ name: 'x' }] }], ['POST', '/api/v1/discovery/taste', {}], ['GET', '/api/v1/discovery/p2p/peers'], ['POST', '/api/v1/discovery/p2p/similar', { filePath: LONG }],
+      ['GET', '/api/v1/discovery/plugins'], ['POST', '/api/v1/discovery/plugins/x/jobs', { recommendation: PICK }], ['POST', '/api/v1/discovery/plugins/x/resolve', { recommendation: PICK }],
+      ['GET', '/api/v1/discovery/plugin-jobs'], ['POST', '/api/v1/discovery/plugin-jobs/clear', {}], ['POST', '/api/v1/discovery/plugin-jobs/lookup', { recommendation: PICK }],
+      ['POST', '/api/v1/discovery/plugin-jobs/lookup/batch', { recommendations: [PICK] }], ['GET', '/api/v1/discovery/downloads'], ['DELETE', '/api/v1/discovery/downloads/1'],
+      ['GET', '/api/v1/discovery/collection/destination'], ['PUT', '/api/v1/discovery/collection/destination', { destination: null }],
+      ['POST', '/api/v1/ytdl/', { directory: 'rooms', url: 'https://www.youtube.com/watch?v=aaaaaaaaaaa' }], ['GET', '/api/v1/ytdl/downloads'], ['GET', '/api/v1/ytdl/metadata?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Daaaaaaaaaaa'],
       // What is allowed, under a spelling the router takes for the same route, or by another method.
       ['POST', '/API/V1/DB/SEARCH', { search: 'Long' }], ['POST', '/api/v1/db/search/', { search: 'Long' }], ['POST', '/api/v1/file-explorer/', { directory: '' }], ['PUT', '/api/v1/db/search', { search: 'Long' }],
       ['GET', '/API/V1/MULTIROOM/state'], ['GET', '/api/v1/multiroom/state/'], ['GET', '/ALBUM-ART/x.jpg'], ['POST', '/album-art/x.jpg'], ['GET', '/album-art/a/b.jpg'],

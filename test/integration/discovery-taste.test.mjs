@@ -302,22 +302,6 @@ describe('discovery taste: gates', () => {
     assert.equal((await r.json()).error, 'Forbidden', 'the wall\'s answer');
   });
 
-  test('a jukebox session token is refused', async () => {
-    const { default: WebSocket } = await import('ws');
-    const juke = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${server.baseUrl.replace(/^http/, 'ws')}/?token=${tokens.bob}`);
-      ws.on('message', (m) => { const j = JSON.parse(String(m)); if (j.token) { resolve({ ws, token: j.token }); } });
-      ws.on('error', reject);
-    });
-    try {
-      const r = await call(server, 'POST', TASTE, {}, juke.token);
-      assert.equal(r.status, 403, `answered ${r.status}`);
-      assert.match(r.body.error, /jukebox session/);
-    } finally {
-      juke.ws.close();
-    }
-  });
-
   test('validation: caps, enums, unknown keys and the removed keys answer 400', async () => {
     const bad = [
       { window: 14 },

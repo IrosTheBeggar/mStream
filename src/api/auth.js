@@ -5,7 +5,6 @@ import * as auth from '../util/auth.js';
 import * as config from '../state/config.js';
 import * as db from '../db/manager.js';
 import * as shared from '../api/shared.js';
-import { isActiveJukeboxToken } from '../api/remote.js';
 import * as federationAuth from './federation-auth.js';
 import * as federationGuest from '../state/federation-guest.js';
 import * as multiroomGuest from './multiroom-guest.js';
@@ -99,10 +98,15 @@ export function setup(mstream) {
       return next();
     }
 
-    // Handle jukebox tokens
-    if (decoded.jukebox === true && decoded.username) {
-      req.user = buildGuestUser(decoded, token);
-      return next();
+    // A token of the Jukebox this server used to have: { username, jukebox }.
+    // One was handed to whoever opened a session's remote page, and it names
+    // an account, so the line below would take it for that account's login.
+    // It was never one, and the sessions it was good for are gone: refused,
+    // whatever else it carries. (They were signed with no end date, so this
+    // stays for as long as the server's secret does.)
+    if (decoded.jukebox !== undefined) {
+      winston.debug(`Rejected a token of the removed Jukebox from ${req.ip} on ${req.path}`);
+      throw new WebError('Authentication Error', 401);
     }
 
     req.user = buildRealUser(decoded);
@@ -195,35 +199,6 @@ function verifyToken(token, req) {
     winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${err.message}`);
     throw new WebError('Authentication Error', 401);
   }
-}
-
-// A jukebox session's restricted user: real user's libraries, no writes,
-// never admin. Verifies the token belongs to an ACTIVE jukebox session.
-// `guest: true` marks it for the routes that act on the account itself
-// (the Discover plug-ins, whose jobs write files and whose removals delete
-// them) — those refuse a remote-control guest outright, whatever the
-// owner's own rights are. (A guest of a multiroom group carries the same
-// mark, with the invite it came by: api/multiroom-guest.js. This one has no
-// invite, and the multiroom routes take it for no guest of theirs.)
-function buildGuestUser(decoded, token) {
-  if (!isActiveJukeboxToken(token)) {
-    throw new WebError('Jukebox session expired', 401);
-  }
-  const user = db.getUserByUsername(decoded.username);
-  if (!user) { throw new WebError('Authentication Error', 401); }
-  const libIds = db.getUserLibraryIds(user);
-  const libraries = db.getAllLibraries().filter(l => libIds.includes(l.id));
-  return {
-    ...user,
-    vpaths: libraries.map(l => l.name),
-    admin: false,
-    guest: true,
-    allow_upload: 0,
-    allow_mkdir: 0,
-    allow_file_modify: 0,
-    allow_server_audio: 0,
-    allow_discovery_jobs: 0
-  };
 }
 
 // A real user token → user object with vpaths.

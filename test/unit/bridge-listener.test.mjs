@@ -123,7 +123,7 @@ describe('bridge listener (real sockets)', () => {
     const port = bridge.address().port;
     assert.match(await rawRequest(port, upgrade), /^HTTP\/1\.1 503 /, 'public listener not listening');
     await listen(pub, '127.0.0.1');
-    // As between remoteApi.stop() and its restart: no ws server attached.
+    // As in a reboot, between the multiroom relay's stop() and its setup(): nothing attached for upgrades.
     assert.match(await rawRequest(port, upgrade), /^HTTP\/1\.1 503 /, 'nothing attached for upgrades');
   });
 

@@ -1,5 +1,6 @@
 /* The guest's page of a multiroom group (group.html): what it needs on top of
-   the jukebox remote's sheet (index.css), whose look it keeps. */
+   index.css, the sheet of the remote that was at this address before it (the
+   Jukebox's), whose look it keeps. */
 
 [v-cloak] { display: none; }
 

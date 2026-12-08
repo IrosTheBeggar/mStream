@@ -94,7 +94,11 @@ describe('multiroom: the routes and docs/openapi.yaml', () => {
     const invite = document.split(/\n(?= {2}\/)/).find((block) => block.startsWith('  /api/v1/multiroom/groups/{gid}/invite:'));
     assert.ok(/\n {4}post:\n/.test(invite) && /\n {4}delete:\n/.test(invite));
     for (const word of ['code', 'expiresAt']) { assert.ok(invite.includes(`${word}:`), word); }
-    const section = document.slice(document.indexOf('\n  - name: Multiroom\n'), document.indexOf('\n  - name: Jukebox\n'));
+    // The section: from its name to the name of the one after it.
+    const from = document.indexOf('\n  - name: Multiroom\n');
+    const to = document.indexOf('\n  - name: ', from + 1);
+    assert.ok(from >= 0 && to > from, 'the document has a Multiroom section, and one after it');
+    const section = document.slice(from, to);
     assert.match(section, /GUESTS/);
     assert.ok(document.includes('\n        invited: { type: boolean'), 'a group says whether guests are invited to it');
   });

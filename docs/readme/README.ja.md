@@ -105,7 +105,6 @@ irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 |
 
 * サーバーは軽量で、Raspberry Pi のような低スペックのシステムでも動作します
 * 低速回線向けのトランスコード
-* ジュークボックスモード: ブラウザーの再生をリモートで操作できます
 * DLNA 対応
 * アルバムアートの自動取得
 * サーバーに接続された任意のドライブへの自動バックアップ

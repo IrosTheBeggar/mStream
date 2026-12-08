@@ -449,7 +449,7 @@ var MSTREAMPLAYER = (function () {
   var hideCSS = document.createElement('style');
   hideCSS.textContent =
     // Sidebar items
-    '[onclick*="setupJukeboxPanel"],' +
+    '[onclick*="setupServerAudioPanel"],' +
     '[onclick*="autoDjPanel"],' +
     '[onclick*="setupTranscodePanel"]' +
     '{ display: none !important; }' +

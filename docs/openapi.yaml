@@ -23,7 +23,6 @@ info:
     ### Special tokens
 
     - **Admin tokens** have `admin: true` in the payload and are required for every `/api/v1/admin/*` endpoint.
-    - **Jukebox tokens** (`jukebox: true`) are short-lived and bound to an active remote-control session.
     - **Shared-playlist tokens** (`shareToken: true`) restrict file access to the tracks in one specific shared playlist.
     - **Federation keys** (`x-federation-key: fedk_…` header, not a JWT) authenticate a paired peer server as a
       synthetic read-only user scoped to the key's granted libraries, limited to a read-route allowlist.
@@ -141,8 +140,8 @@ tags:
       is `true` or `false`, not the text of one. Tracks are named
       by library path ("library/folder/track.mp3") in both directions: no
       filesystem path is accepted from, or returned to, a client. Not
-      reachable with a jukebox session's token, a shared-playlist token or
-      a federation credential. A track that plays in a group is counted in
+      reachable with a shared-playlist token or a federation credential.
+      A track that plays in a group is counted in
       the stats of the account that queued it. GUESTS: a group's owner can
       invite guests to it (`POST …/groups/{gid}/invite`). A guest has no
       account: it trades the invite's code for a guest token (`POST
@@ -158,8 +157,6 @@ tags:
       search, and covers) and nothing else: no audio, no download, no
       playlist. A track a guest queues is counted for the account that
       invited it.
-  - name: Jukebox
-    description: Remote-control mode via WebSocket-backed REST.
   - name: YouTube DL
     description: |
       Add a YouTube video's audio to a library folder. A POST checks the
@@ -170,7 +167,7 @@ tags:
       of what came in is `GET /api/v1/discovery/downloads?plugin=ytdl`.
       Feature flag: `features.ytdl` (`GET /api`) / `ytdl` (`/api/v1/ping`),
       an integer generation; this shape is `>= 1`. Not available to a
-      jukebox session or a federation key.
+      federation key or to a guest of a multiroom group.
   - name: Admin - Config
     description: Server-level settings (address, port, UI, secret).
   - name: Admin - Scanner
@@ -2090,9 +2087,8 @@ components:
     MultiroomOff:
       description: >-
         Multiroom is switched off on this server (`features.multiroom` is
-        false), or the caller is a jukebox session's guest, a shared-playlist
-        link or a federation credential, or a guest of a group on a route
-        that is not a guest's.
+        false), or the caller is a shared-playlist link or a federation
+        credential, or a guest of a group on a route that is not a guest's.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -2177,7 +2173,7 @@ paths:
           to `discovery` on servers new enough to have this endpoint).
         * **`admin`** — cheap support/debug facts (uptime, runtime
           versions, DB schema version). Never present for federation
-          keys or jukebox sessions — and never while the admin API is
+          keys — and never while the admin API is
           locked (`lockAdmin`): an admin account then still shows
           `user.admin: true` (identity) but no `admin` object, which is
           how a client tells "locked" from "not an admin".
@@ -4415,8 +4411,8 @@ paths:
         (`peer.label`).
 
         Feature flag: `discoveryP2pPeers >= 1` (with `discoveryP2p`). Works
-        while a scan runs. Refused to federation keys, guest tokens and
-        jukebox sessions; public-access mode works.
+        while a scan runs. Refused to federation keys and guest tokens, and
+        to a guest of a multiroom group; public-access mode works.
       responses:
         "200":
           description: The strip.
@@ -4424,7 +4420,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/DiscoveryP2pPeersResponse" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "The discovery network is disabled (`discoveryP2p.enabled`); a federation key or guest token (`Forbidden`); a jukebox session." }
+        "403": { description: "The discovery network is disabled (`discoveryP2p.enabled`); a federation key or guest token, or a guest of a multiroom group (`Forbidden`)." }
 
   /api/v1/admin/discovery/p2p/peer-dbs/fetch:
     post:
@@ -4758,8 +4754,8 @@ paths:
         Every call computes its answer (no result cache). Clients fetch on
         open or on a tap and never poll. Feature flag: `discovery === true &&
         discoveryTaste >= 1`; `moods` needs `discoveryTaste >= 2`, the
-        Peer Recommendations keys `discoveryTaste >= 3`. Refused to federation keys, guest tokens and jukebox sessions;
-        public-access mode works.
+        Peer Recommendations keys `discoveryTaste >= 3`. Refused to federation keys and guest tokens, and to a guest of a
+        multiroom group; public-access mode works.
       requestBody:
         required: false
         content:
@@ -4773,7 +4769,7 @@ paths:
               schema: { $ref: "#/components/schemas/TasteResponse" }
         "400": { description: "Request validation failed (an unknown key, a value out of range, more than 12 pins or 200 exclusions, a `networkPeers` that is empty, longer than 50, repeats an id or holds one that is not 64 hex)." }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "`Discovery is disabled` (collection off or the index unavailable); a federation key or guest token (`Forbidden`); a jukebox session." }
+        "403": { description: "`Discovery is disabled` (collection off or the index unavailable); a federation key or guest token, or a guest of a multiroom group (`Forbidden`)." }
 
   /api/v1/discovery/plugins:
     get:
@@ -4937,8 +4933,8 @@ paths:
         it (a peer's list of that artist's albums). Each arm takes at most
         500 entries, at least one arm must be present, unknown keys on an
         entry are ignored, and answers come back in the order asked.
-        Advertised by `features.discoveryOwned` on `GET /api/`. A jukebox
-        session is refused; a paired server's key never reaches it.
+        Advertised by `features.discoveryOwned` on `GET /api/`. Neither a
+        paired server's key nor a guest of a multiroom group reaches it.
       requestBody:
         required: true
         content:
@@ -5017,7 +5013,7 @@ paths:
                 albums: [true]
                 artists: [{ owned: true, have: 2, missing: ["Lost Tapes"] }]
         "400": { description: "Malformed body: no arm, an entry without its name, or more than 500 entries in one arm." }
-        "403": { description: "A jukebox session." }
+        "403": { description: "A federation key, or a guest of a multiroom group (`Forbidden`)." }
 
   /api/v1/discovery/collection/destination:
     get:
@@ -5196,7 +5192,7 @@ paths:
                       `?token=` the /media URLs use.
         "400": { description: "Malformed body, or the plug-in does not resolve recommendations." }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "A jukebox session token, or — for a plug-in with a lookup — the acquisition gate refuses the caller or uploads are off for them (the lookup stands behind the job's own gate)." }
+        "403": { description: "A guest of a multiroom group (`Forbidden`), or — for a plug-in with a lookup — the acquisition gate refuses the caller or uploads are off for them (the lookup stands behind the job's own gate)." }
         "404": { description: "Unknown or disabled plug-in (disabled plug-ins are invisible, not forbidden); for a plug-in with a lookup, also one whose probe says it cannot run." }
         "429": { description: "The plug-in's own request budget for its catalogue is spent, or (a lookup) too many lookups are running at once — try again shortly." }
         "502": { description: "The plug-in failed to resolve this recommendation (a catalogue was unreachable); the cause is logged server-side." }
@@ -5380,7 +5376,7 @@ paths:
         "200": { description: "A live job for this recommendation already exists; `created: false` and that job." }
         "400": { description: "Malformed body, the plug-in does not run jobs (use resolve), a `scope` the plug-in does not run or the recommendation cannot fill, or a `choice` for a plug-in without a lookup / a link it does not accept." }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "The acquisition gate is in whitelist mode and the caller is not allowed; an acquire plug-in's job when uploads are off for the server or the caller (a download is an upload); or a jukebox session token." }
+        "403": { description: "The acquisition gate is in whitelist mode and the caller is not allowed; an acquire plug-in's job when uploads are off for the server or the caller (a download is an upload); or a guest of a multiroom group (`Forbidden`)." }
         "404": { description: "Unknown or disabled plug-in." }
         "409":
           description: "Another account's live job already covers this recommendation — try again when it has finished (`{ error }`, a sentence); or the `destination` sent is no longer the caller's collection destination — `{ error: destination_changed, message, destination }`, nothing started."
@@ -5456,7 +5452,7 @@ paths:
         recommendation at the same index, in input order. Two
         recommendations that share a key (two songs of one album) both list
         the job under it. Reads only the caller's own rows, like the single
-        form, and is refused to a jukebox session token. Clients call it
+        form, and is refused to a guest of a multiroom group. Clients call it
         only when the server advertises `discoveryTaste >= 1` and fall back
         to one single lookup per row otherwise.
       requestBody:
@@ -5496,7 +5492,7 @@ paths:
                           items: { $ref: "#/components/schemas/DiscoveryPluginJob" }
         "400": { description: "Malformed body: `recommendations` missing, empty, longer than 100, or an element that is not a recommendation." }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "A jukebox session token, or a federation key (the route is not on its allowlist)." }
+        "403": { description: "A federation key or a guest of a multiroom group (the route is on neither's list)." }
 
   /api/v1/discovery/plugin-jobs/clear:
     post:
@@ -5666,7 +5662,7 @@ paths:
                   rowsRemoved: { type: integer, description: "Track rows deleted (0 when a scan got there first, or the file was left alone)." }
                   playlistEntries: { type: integer, description: "Playlist entries that pointed at the file." }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "The caller may not upload (and so may not remove), or a jukebox session token." }
+        "403": { description: "The caller may not upload (and so may not remove), or a guest of a multiroom group (`Forbidden`)." }
         "404": { description: "No such download, not the caller's, or the caller no longer sees the library it landed in." }
         "409": { description: "Already removed, or the file is in use right now (try again)." }
 
@@ -8834,158 +8830,6 @@ paths:
             text/html:
               schema: { type: string }
 
-  # ── Jukebox ──────────────────────────────────────────────────────────────
-
-  /api/v1/jukebox/push-to-client:
-    post:
-      tags: [Jukebox]
-      summary: Send a command to a connected remote
-      description: Commands include `next`, `previous`, `playPause`, `play`.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [code, command]
-              properties:
-                code: { type: string, description: "Jukebox code." }
-                command: { type: string }
-                file: { type: string }
-      responses:
-        "200": { $ref: "#/components/responses/EmptySuccess" }
-
-  /api/v1/jukebox/update-playlist:
-    post:
-      tags: [Jukebox]
-      summary: Cache the current playlist for a jukebox code
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [code, playlist]
-              properties:
-                code: { type: string }
-                playlist: { type: array, items: { type: object } }
-      responses:
-        "200": { $ref: "#/components/responses/EmptySuccess" }
-
-  /api/v1/jukebox/update-now-playing:
-    post:
-      tags: [Jukebox]
-      summary: Cache the now-playing state for a jukebox code
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [code, nowPlaying]
-              properties:
-                code: { type: string }
-                nowPlaying:
-                  type: object
-                  properties:
-                    title: { type: string, nullable: true }
-                    artist: { type: string, nullable: true }
-                    album: { type: string, nullable: true }
-                    albumArt: { type: string, nullable: true }
-                    filepath: { type: string }
-                    playing: { type: boolean }
-                    index: { type: integer }
-                    currentTime: { type: number }
-                    duration: { type: number }
-      responses:
-        "200": { $ref: "#/components/responses/EmptySuccess" }
-
-  /api/v1/jukebox/does-code-exist:
-    post:
-      tags: [Jukebox]
-      summary: Check if a jukebox code is active
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [code]
-              properties:
-                code: { type: string }
-      responses:
-        "200":
-          description: Status.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  status: { type: boolean }
-                  token: { type: string }
-
-  /api/v1/jukebox/get-playlist:
-    get:
-      tags: [Jukebox]
-      summary: Fetch the cached playlist for a code
-      security: []
-      parameters:
-        - name: code
-          in: query
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: Playlist.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  playlist:
-                    type: array
-                    items: { type: object }
-
-  /api/v1/jukebox/get-now-playing:
-    get:
-      tags: [Jukebox]
-      summary: Fetch the cached now-playing state
-      security: []
-      parameters:
-        - name: code
-          in: query
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: Now-playing.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  nowPlaying:
-                    type: object
-                    nullable: true
-
-  /remote/{remoteId}:
-    get:
-      tags: [Jukebox]
-      summary: Serve the remote-control webapp
-      security: []
-      parameters:
-        - name: remoteId
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: HTML.
-          content:
-            text/html:
-              schema: { type: string }
-
   # ── YouTube DL ───────────────────────────────────────────────────────────
 
   /api/v1/ytdl:
@@ -9044,7 +8888,7 @@ paths:
               example: { message: Download started, id: "3b0f6c1e-6d2a-4f0e-9a51-0c8f3f0d2a77", fileName: "Remote_Hit.mp3" }
         "400": { description: "A bad body (Joi's message), `Not A Directory`, or `Invalid YouTube URL - missing video ID`.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "`Uploading Disabled` (the server's switch or the caller's right), or a jukebox session.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "403": { description: "`Uploading Disabled` (the server's switch or the caller's right), or a guest of a multiroom group (`Forbidden`).", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "404": { description: "A library the caller lacks or that does not exist, or `Folder not found`.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409":
           description: The folder already has a file with that name; nothing was started and no job was made.
@@ -9097,7 +8941,7 @@ paths:
               example: { title: "Remote Hit", artist: Nova, album: "Night Ferry", year: 2019, thumbnail: "https://i.ytimg.com/vi/abc/maxresdefault.jpg", fileStem: Remote_Hit, isLive: false, liveStatus: not_live, durationSec: 253, channel: "Nova - Topic" }
         "400": { description: "Not a YouTube link, or no video id.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "A jukebox session.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "403": { description: "A federation key, or a guest of a multiroom group (`Forbidden`).", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "500": { description: "`yt-dlp is not installed`, or the lookup failed (`Server Error`).", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/v1/ytdl/downloads:
@@ -9121,7 +8965,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/YtdlJob" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403": { description: "A jukebox session.", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "403": { description: "A federation key, or a guest of a multiroom group (`Forbidden`).", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   # ── Admin - Scanner ──────────────────────────────────────────────────────
 

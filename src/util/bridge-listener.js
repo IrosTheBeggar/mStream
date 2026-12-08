@@ -8,8 +8,8 @@
 // the plaintext. Either way the pairing succeeds and every request after it
 // dies. This listener is plain HTTP on 127.0.0.1 whatever the public bind
 // is, and hands each request and upgrade to whatever the public listener
-// serves at that moment (the app, the reboot stub, the /remote WebSocket
-// server), so a reboot or a bind change needs nothing from it.
+// serves at that moment (the app, the reboot stub, the speakers' WebSocket
+// at /sendspin), so a reboot or a bind change needs nothing from it.
 //
 // The same listener also comes in a local-socket form (`path`): a named
 // pipe under Node on Windows, a socket file elsewhere. That is the fallback
@@ -102,10 +102,10 @@ export function listenBridge({ publicServer, onConnection, whileDown, path: sock
   srv.on('upgrade', (req, socket, head) => {
     req.url = stripLocalToken(req.url);
     const pub = publicServer();
-    // emit() is false when nothing there takes upgrades: only between
-    // remoteApi.stop() and its restart in a reboot, when the public listener
-    // hands such a request to the reboot stub. Say what the stub says, as
-    // whileDown does while it is not listening.
+    // emit() is false when nothing there takes upgrades: only between the
+    // multiroom relay's stop() and its setup() in a reboot (api/multiroom.js),
+    // when the public listener hands such a request to the reboot stub. Say
+    // what the stub says, as whileDown does while it is not listening.
     if (!(pub && pub.listening && pub.emit('upgrade', req, socket, head))) { socket.end(DOWN_RESPONSE); }
   });
   return new Promise((resolve, reject) => {

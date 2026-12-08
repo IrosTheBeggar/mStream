@@ -105,7 +105,6 @@ irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 |
 
 * 服务器非常轻量，可以在树莓派 (Raspberry Pi) 这类低功耗设备上运行
 * 针对慢速连接的转码
-* 点唱机模式：远程控制浏览器的播放
 * 支持 DLNA
 * 自动查找专辑封面
 * 自动备份到连接至服务器的任意驱动器

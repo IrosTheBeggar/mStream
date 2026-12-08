@@ -100,11 +100,11 @@ async function binary() {
 const exists = (p) => fs.stat(p).then(() => true, () => false);
 
 export function setup(mstream) {
-  // A jukebox session holds the owner's account id (auth.js
-  // buildGuestUser): the job list would show a remote-control guest the
-  // owner's links and folders. The POST is refused for it anyway (no
-  // upload right); the guest is refused at the door, as on the discovery
-  // plug-in routes.
+  // A group's guest is no account (multiroom-guest.js): it carries its
+  // host's name and libraries and has no row of its own, and jobs are kept
+  // by account. The wall holds a guest to a list this route is not on, and
+  // the POST would be refused for it anyway (no upload right); it is refused
+  // at the door all the same, as on the discovery plug-in routes.
   mstream.use('/api/v1/ytdl', refuseGuest);
 
   mstream.post("/api/v1/ytdl/", async (req, res) => {

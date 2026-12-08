@@ -9,8 +9,9 @@
  * What these pin:
  *
  *   - while multiroom is off every route answers 403 and the engine is asked
- *     nothing; a remote-control guest, a shared-playlist link, a federation
- *     peer and a request with no account are refused on every route
+ *     nothing; a guest that carries no invite, a shared-playlist link, a
+ *     federation peer and a request with no account are refused on every
+ *     route
  *   - a group is its owner's and an admin's. To everyone else it answers "no
  *     such group", word for word what an id that never was one answers
  *   - an account makes only so many groups, counted where two requests at once
@@ -67,9 +68,9 @@ const ROOT = { id: 3, username: 'root', admin: true, vpaths: ['Music'] };
 // An account that holds the per-user permission the plan names for speakers that are
 // nobody's (today's "server audio" flag). There are no such speakers yet: it gives nothing.
 const DJ = { id: 4, username: 'dj', admin: false, allow_server_audio: 1, vpaths: ['Music'] };
-// A jukebox session's guest, as the wall makes it (src/api/auth.js): paul's account with its writes
-// off, marked a guest, and with no invite to any group.
-const JUKEBOX_GUEST = { ...PAUL, guest: true };
+// A guest with no invite to any group. Nothing makes one (a guest is made by the wall from an
+// invite: src/api/multiroom-guest.js); should one ever arrive, it is a guest of no group.
+const STRAY_GUEST = { ...PAUL, guest: true };
 const PEER = { username: 'federation:someone', federation: true, vpaths: ['Music'] };
 /**
  * A guest of the group `gid`, as the wall makes one of its token (src/api/multiroom-guest.js): the
@@ -206,13 +207,13 @@ describe('multiroom control: who gets in at all', LIMIT, () => {
     assert.deepEqual(env.engine.sent, [], 'an engine that is off is not started by a request for it');
   });
 
-  test('a jukebox session\'s guest, a shared-playlist link, a federation peer and a request with no account are refused on every route', async () => {
+  test('a guest with no invite to show, a shared-playlist link, a federation peer and a request with no account are refused on every route', async () => {
     const env = setup();
     for (const [method, url] of everyRoute(env.app)) {
-      assert.deepEqual(await said(call(env.app, method, url, { user: JUKEBOX_GUEST, body: {} })), [403, 'not available in a jukebox session'], `${method} ${url}`);
+      assert.deepEqual(await said(call(env.app, method, url, { user: STRAY_GUEST, body: {} })), [403, 'not available to a guest'], `${method} ${url}`);
       // A guest whose invite says nothing a group could be found by is no guest of any group: the same.
       for (const invite of [null, undefined, {}, { id: 'x' }, { group: NOBODY }, { id: 7, group: NOBODY }, { id: 'x', group: 7 }, 'an invite', []]) {
-        assert.deepEqual(await said(call(env.app, method, url, { user: { ...PAUL, guest: true, invite }, body: {} })), [403, 'not available in a jukebox session'], `${method} ${url} ${JSON.stringify(invite)}`);
+        assert.deepEqual(await said(call(env.app, method, url, { user: { ...PAUL, guest: true, invite }, body: {} })), [403, 'not available to a guest'], `${method} ${url} ${JSON.stringify(invite)}`);
       }
       // A guest of a group, and anything else at once: not that either.
       assert.deepEqual(await said(call(env.app, method, url, { user: { ...PAUL, guest: true, invite: { id: 'x', group: NOBODY }, federation: true }, body: {} })), [403, 'Forbidden'], `${method} ${url}`);
@@ -1276,19 +1277,19 @@ describe('multiroom control: a guest', LIMIT, () => {
     const state = (await env.as(ROOT).get('/state')).body.state;
     const [partyGroup, kitchenGroup] = [state.groups.find((g) => g.id === gid), state.groups.find((g) => g.id === kitchen)];
     const phone = state.speakers.find((speaker) => speaker.id === 'paul-phone');
-    assert.deepEqual([isGuest(guest), isGuest(PAUL), isGuest(JUKEBOX_GUEST), isGuest(undefined), isGuest(null)], [true, false, true, false, false]);
-    assert.deepEqual([inviteOf(guest), inviteOf(PAUL), inviteOf(JUKEBOX_GUEST), inviteOf(undefined)], [guest.invite, null, null, null]);
+    assert.deepEqual([isGuest(guest), isGuest(PAUL), isGuest(STRAY_GUEST), isGuest(undefined), isGuest(null)], [true, false, true, false, false]);
+    assert.deepEqual([inviteOf(guest), inviteOf(PAUL), inviteOf(STRAY_GUEST), inviteOf(undefined)], [guest.invite, null, null, null]);
     assert.deepEqual([commands(guest, partyGroup), commands(guest, kitchenGroup), commands(PAUL, kitchenGroup)], [true, false, true]);
-    assert.deepEqual([commands(JUKEBOX_GUEST, partyGroup), commands({ ...guest, admin: true }, kitchenGroup), commands({ ...guest, username: 'anna' }, partyGroup)], [false, false, false]);
+    assert.deepEqual([commands(STRAY_GUEST, partyGroup), commands({ ...guest, admin: true }, kitchenGroup), commands({ ...guest, username: 'anna' }, partyGroup)], [false, false, false]);
     assert.deepEqual([owns(guest, phone), owns(PAUL, phone), mayPlace(guest, phone), mayPlace({ ...guest, admin: true }, phone), mayPlace(PAUL, phone)], [false, true, false, false, true]);
     assert.deepEqual(visibleState(state, { ...guest, admin: true }).groups.map((group) => group.id), [gid], 'a guest is a guest whatever else it says of itself');
-    assert.deepEqual(visibleState(state, JUKEBOX_GUEST), { ...state, groups: [], speakers: [] });
+    assert.deepEqual(visibleState(state, STRAY_GUEST), { ...state, groups: [], speakers: [] });
     // Who may ask what, as the routes and the group's page ask it.
     assert.equal(callerOf({ user: guest }), guest);
     assert.equal(callerOf({ user: PAUL }), PAUL);
     assert.throws(() => accountOf({ user: guest }), (err) => err instanceof WebError && err.status === 403 && err.message === 'not available to a guest');
-    assert.throws(() => accountOf({ user: JUKEBOX_GUEST }), (err) => err instanceof WebError && err.status === 403 && err.message === 'not available in a jukebox session');
-    assert.throws(() => callerOf({ user: JUKEBOX_GUEST }), (err) => err instanceof WebError && err.status === 403);
+    assert.throws(() => accountOf({ user: STRAY_GUEST }), (err) => err instanceof WebError && err.status === 403 && err.message === 'not available to a guest');
+    assert.throws(() => callerOf({ user: STRAY_GUEST }), (err) => err instanceof WebError && err.status === 403);
     assert.throws(() => callerOf({ user: guest, sharedPlaylistId: 'p' }), (err) => err instanceof WebError && err.status === 403);
   });
 

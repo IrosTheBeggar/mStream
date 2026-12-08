@@ -16,7 +16,7 @@
 // it is a search on this server's behalf — for the youtube plug-in a yt-dlp
 // process per call — so it is not for a caller the job would refuse, nor
 // while the plug-in's probe says it cannot run. No route here is for a
-// jukebox session (see discovery-plugin-jobs.js refuseGuest).
+// group's guest (see discovery-plugin-jobs.js refuseGuest).
 //
 // Settings are per user (user_settings, V74, namespace
 // discovery-plugin:<name>): a plug-in declares what may be stored

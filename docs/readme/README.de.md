@@ -105,7 +105,6 @@ Demnächst verfügbar!
 
 * Der Server ist ressourcenschonend und läuft auch auf leistungsschwächeren Systemen wie einem Raspberry Pi
 * Transkodierung für langsame Verbindungen
-* Jukebox-Modus: die Wiedergabe eines Browsers fernsteuern
 * DLNA-Unterstützung
 * Automatische Suche nach Albumcovern
 * Automatische Backups auf jedes Laufwerk, das an deinen Server angeschlossen ist

@@ -521,7 +521,7 @@
     link: (code) => core.inviteLink(window.location.href, serverBase(), code),
     // Is it a link that only this machine can open?
     local: (link) => core.isLoopback(link),
-    // (qr.js, the one the jukebox's panel draws its code with. Where it is not there, the link stands alone.)
+    // (qr.js, the one Quick Connect draws its code with. Where it is not there, the link stands alone.)
     qr: (link) => {
       try {
         if (typeof qrcodegen === 'undefined') { return ''; }
