@@ -55,9 +55,23 @@ export function mintGuestToken(keyRow, { ttlMs = GUEST_TOKEN_TTL_MS } = {}) {
 // check. The auth wall uses this to route a token to the guest branch ahead
 // of the public-mode branch without verifying ordinary user tokens twice;
 // the guest branch then verifies for real.
+//
+// The decode gives null for most text that is no token, but it THROWS for
+// one shape: a header that says `"typ":"JWT"` over a payload that is not
+// JSON. Anyone can send that, and the wall calls this on every token before
+// it has checked anything, so the throw was an unhandled error there (a 500
+// and a stack in the log) where an invalid token is a 401. Text the decode
+// cannot read claims nothing, so it is a "no" here like any other garbage.
+// Nothing is logged for it here: on a server with accounts the wall goes on
+// to verify the token, refuses it and logs why (api/auth.js verifyToken).
 export function looksLikeGuestToken(token) {
   if (typeof token !== 'string' || token.length === 0) { return false; }
-  const decoded = jwt.decode(token);
+  let decoded;
+  try {
+    decoded = jwt.decode(token);
+  } catch (_err) {
+    return false;
+  }
   return Boolean(decoded && typeof decoded === 'object' && decoded.federationGuest === true);
 }
 

@@ -4,7 +4,8 @@
  *  - mint → verify round-trip, with the expiry read back out of the token;
  *  - looksLikeGuestToken is a CLAIM check only (no signature), so the auth
  *    wall can route a token before the public-mode branch without
- *    verifying ordinary user tokens twice;
+ *    verifying ordinary user tokens twice, and it answers "no" for text the
+ *    decode itself throws on;
  *  - verifyGuestToken refuses ordinary user tokens, foreign signatures,
  *    expired tokens and malformed claims.
  *
@@ -65,6 +66,21 @@ describe('federation guest tokens', () => {
     assert.equal(looksLikeGuestToken('not.a.jwt'), false);
     assert.equal(looksLikeGuestToken(''), false);
     assert.equal(looksLikeGuestToken(undefined), false);
+  });
+
+  test('text the decode throws on does not look like a guest token', () => {
+    // jwt.decode() returns null for most text that is no token, but for a
+    // JWT header over a payload that is not JSON it throws. The auth wall
+    // asks about every token it is shown, before it has checked anything:
+    // the answer has to be "no", not an error inside the wall.
+    const b64u = (text) => Buffer.from(text).toString('base64url');
+    const header = b64u('{"typ":"JWT","alg":"HS256"}');
+    const undecodable = `${header}.${b64u('x')}.sig`;
+    assert.throws(() => jwt.decode(undecodable), SyntaxError,
+      'the decode no longer throws on this token, so it is not the case this test is for');
+    assert.equal(looksLikeGuestToken(undecodable), false);
+    // With a line break and more after it, which the parser's error quotes back.
+    assert.equal(looksLikeGuestToken(`${header}.${b64u('x\nmore')}.sig`), false);
   });
 
   test('verify refuses user tokens, malformed claims and expired tokens', () => {
