@@ -368,6 +368,20 @@ describe('multiroom engine: speakers', BLOCK, () => {
     await e.ask('queue.add', { group, items: [track] });
     const roles = ['player@v1', 'controller@v1', 'metadata@v1'];
     const latest = (client, role) => client.messages.filter((m) => m.type === 'server/state' && m.payload[role] !== undefined).at(-1)?.payload[role];
+    // What a client was last told of one role, once that is what is waited for. The engine says how
+    // a group stands a moment after whatever changed it, so it is waited for by itself. (A clock
+    // request sent behind a message is no sign that what follows from the message has been said:
+    // the engine answers the clock before other work, so the clock's answer is the first to leave,
+    // and a client that reads the two apart would go on before it has been told.)
+    const told = async (client, role, check, what) => {
+      const end = Date.now() + 5000;
+      for (;;) {
+        const object = latest(client, role);
+        if (object !== undefined && check(object)) { return object; }
+        if (Date.now() > end) { assert.fail(`still waiting for ${what}; the last it was told: ${JSON.stringify(object)}`); }
+        await sleep(5);
+      }
+    };
 
     const remote = await connectSpeaker(e.messages[0], 'anna', group);
     assert.deepEqual((await remote.activate(playerHello({ supported_roles: roles }))).activate.active_roles, roles);
@@ -379,33 +393,33 @@ describe('multiroom engine: speakers', BLOCK, () => {
     assert.deepEqual({ ...first.metadata, timestamp: 0 }, { timestamp: 0, title: 'One', artist: 'Someone', album: 'Something', progress: { track_progress: 0, track_duration: 200000, playback_speed: 0 } });
 
     remote.send('client/state', playerState({ volume: 60 }));
-    await remote.timeBurst(1);   // answered in order: its state has been applied, and what follows from it has been said
-    assert.deepEqual([latest(remote, 'controller').volume, latest(remote, 'controller').supported_commands.includes('volume')], [60, true]);
+    const mine = await told(remote, 'controller', (said) => said.volume === 60, 'its own volume in what it is told');
+    assert.equal(mine.supported_commands.includes('volume'), true);
 
     remote.send('client/command', { controller: { command: 'repeat_all' } });
     remote.send('client/command', { controller: { command: 'seek', position_ms: 61000 } });
     remote.send('client/command', { controller: { command: 'volume', volume: 30 } });
     remote.send('client/command', { controller: { command: 'switch' } });   // offered to nobody
-    await remote.timeBurst(1);
+    await remote.timeBurst(1);   // answered in order: the four before it have been handled
     const now = (await e.ask('state.get')).result.state.groups[0];
     assert.deepEqual([now.repeat, now.state, now.positionMs], ['all', 'paused', 61000]);
     assert.deepEqual(await remote.next('server/command'), { player: { command: 'volume', volume: 30 } }, 'the group\'s volume is its speakers\'');
-    assert.equal(latest(remote, 'controller').repeat, 'all');
-    assert.deepEqual(latest(remote, 'metadata').progress, { track_progress: 61000, track_duration: 200000, playback_speed: 0 });
+    await told(remote, 'controller', (said) => said.repeat === 'all', 'the repeat mode in what it is told');
+    const moved = await told(remote, 'metadata', (said) => said.progress?.track_progress === 61000, 'the place it was sent to');
+    assert.deepEqual(moved.progress, { track_progress: 61000, track_duration: 200000, playback_speed: 0 });
     assert.equal(remote.messages.some((m) => m.type === 'server/state' && JSON.stringify(m.payload).includes(dir)), false, 'where the file is never leaves the engine');
 
     // Another account's speaker, put into the group by whoever may: it is told what plays, and commands nothing.
     const other = await connectSpeaker(e.messages[0], 'paul');
     await other.activate(playerHello({ supported_roles: roles }));
     other.send('client/state', playerState());
-    await other.timeBurst(1);
-    assert.deepEqual(latest(other, 'controller').supported_commands, ['volume', 'mute'], 'alone, it commands itself');
+    const alone = await told(other, 'controller', (said) => said.supported_commands.length > 0, 'what it may command while it sits alone');
+    assert.deepEqual(alone.supported_commands, ['volume', 'mute'], 'alone, it commands itself');
     assert.deepEqual(Object.keys(latest(other, 'metadata')), ['timestamp']);
     await e.ask('group.speakers', { group, add: [other.protocol.clientId] });
-    await other.timeBurst(1);
-    assert.deepEqual(latest(other, 'controller').supported_commands, []);
-    assert.equal(latest(other, 'controller').repeat, 'all');
-    assert.equal(latest(other, 'metadata').title, 'One');
+    const placed = await told(other, 'controller', (said) => said.repeat === 'all', 'how the group it was put in stands');
+    assert.deepEqual(placed.supported_commands, []);
+    assert.equal((await told(other, 'metadata', (said) => said.title === 'One', 'what that group plays')).title, 'One');
     other.send('client/command', { controller: { command: 'repeat_off' } });
     other.send('client/command', { controller: { command: 'play' } });
     await other.timeBurst(1);

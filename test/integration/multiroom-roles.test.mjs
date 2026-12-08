@@ -162,7 +162,11 @@ async function join(engine, { name, user = 'paul', group = null, roles = ROLES }
   const best = burst.reduce((a, b) => (b.received - b.sent < a.received - a.sent ? b : a));
   client.offsetUs = Math.round(((best.server_received - best.sent) + (best.server_transmitted - best.received)) / 2);
   client.send('client/state', playerState({ volume: 60, required_lead_time_ms: 200, min_buffer_ms: 100 }));
-  await client.timeBurst(1);   // answered in order: its state has been applied, and what follows from it has been said
+  // Its state has been applied when the engine has said what follows from it: a volume this client
+  // may set. That is waited for by itself. (A clock request sent behind the state is no sign of it:
+  // the engine answers the clock before other work, so when the two arrive together the clock's
+  // answer leaves first, and a client that reads the two apart goes on before it has been told.)
+  await until(() => latest(client, 'controller')?.supported_commands.includes('volume'), `what "${name}" is told once it has said its state`);
   return client;
 }
 

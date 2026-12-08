@@ -389,7 +389,10 @@ function scenario(execPath) {
 
     // The two short tracks play out, and the queue is over.
     await until(async () => (await theGroup()).state === 'stopped', 'the queue to play out', SLOW);
-    for (const client of [pcm, flac]) { assert.equal(client.messages.at(-1).payload.playback_state, 'stopped'); }
+    // (The state came over HTTP, and this comes down each speaker's own socket: which is here first is not said.)
+    for (const client of [pcm, flac]) {
+      await until(() => client.messages.at(-1).payload.playback_state === 'stopped', 'a speaker to be told that its group has stopped');
+    }
     const over = await theGroup();
     assert.deepEqual([over.current.path, over.positionMs, over.error], [LONG, 0, null], 'and it rests on its first track');
   });
