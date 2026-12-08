@@ -76,6 +76,7 @@ import { setBridgeTarget, setBridgeFallback } from './state/iroh-common.js';
 import { settleWithin } from './util/async.js';
 import { collapseOuterSlashes, hasExtraOuterSlashes } from './util/collapse-slashes.js';
 import { isPlainPath } from './util/plain-path.js';
+import { addressForLog, plainForLog } from './util/log-text.js';
 import { writeJsonAtomic, completedWrites } from './util/atomic-json.js';
 import * as adminUtil from './util/admin.js';
 import * as updateCheck from './util/update-check.js';
@@ -771,13 +772,18 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // one took router logs; never again). Error level + a stack are reserved
   // for what they imply: genuine server failures.
   mstream.use((error, req, res, _next) => {
-    const from = `${req.ip} ${String(req.headers['user-agent'] || '-').slice(0, 80)}`;
+    // Both are the sender's text. The user-agent may hold control characters
+    // (a header takes bytes above 0x7f), and the address may hold a credential
+    // in its query string: neither goes into a log line as it came
+    // (util/log-text.js).
+    const from = `${req.ip} ${plainForLog(req.headers['user-agent'] || '-', 80)}`;
+    const address = addressForLog(req.originalUrl);
 
     // Schema validation failures are malformed-request errors: the client
     // sent a body/params we can't accept. That's 400 Bad Request, not 403
     // Forbidden (which means "authenticated but not permitted").
     if (error instanceof Joi.ValidationError) {
-      winston.warn(`Rejected ${req.method} ${req.originalUrl} (${from}) — 400: ${error.message}`);
+      winston.warn(`Rejected ${req.method} ${address} (${from}) — 400: ${error.message}`);
       return res.status(400).json({ error: error.message });
     }
 
@@ -788,16 +794,16 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       // the parser's own message quotes the request back.
       const message = c.message || error.message;
       if (c.level === 'error') {
-        winston.error(`Request failed: ${req.method} ${req.originalUrl} (${from}) — ${c.status}: ${message}`);
+        winston.error(`Request failed: ${req.method} ${address} (${from}) — ${c.status}: ${message}`);
       } else {
-        winston.warn(`Rejected ${req.method} ${req.originalUrl} (${from}) — ${c.status}: ${message}`);
+        winston.warn(`Rejected ${req.method} ${address} (${from}) — ${c.status}: ${message}`);
       }
       return res.status(c.status).json({ error: message });
     }
 
     // Unchanged wording + stack metadata on purpose: this line now MEANS
     // something again — anyone grepping for it finds only real crashes.
-    winston.error(`Server error on route ${req.originalUrl}`, { stack: error });
+    winston.error(`Server error on route ${address}`, { stack: error });
     res.status(500).json({ error: 'Server Error' });
   });
 

@@ -9,7 +9,7 @@ import { isActiveJukeboxToken } from '../api/remote.js';
 import * as federationAuth from './federation-auth.js';
 import * as federationGuest from '../state/federation-guest.js';
 import WebError from '../util/web-error.js';
-import { quoteForLog } from '../util/log-text.js';
+import { quoteForLog, quoteNameForLog } from '../util/log-text.js';
 
 export function setup(mstream) {
   // When admin API is locked, force all server-level write permissions off.
@@ -25,7 +25,7 @@ export function setup(mstream) {
       const schema = Joi.object({
         username: Joi.string().required(),
         password: Joi.string().required()
-      });
+      }).required();   // a request with no JSON body has no req.body at all
       await schema.validateAsync(req.body);
 
       const user = db.getUserByUsername(req.body.username);
@@ -47,7 +47,17 @@ export function setup(mstream) {
 
       res.json({ vpaths, token });
     } catch (err) {
-      winston.warn(`Failed login attempt from ${req.ip}. Username: ${req.body.username}`, { stack: err });
+      // Failing a login takes no login, so the name and the reason are text
+      // anybody can choose (Joi's message quotes the keys it was sent): both
+      // are quoted for the log, and stay on this line.
+      const name = typeof req.body?.username === 'string' ? quoteNameForLog(req.body.username) : '(none)';
+      const refused = loginRefusal(err);
+      if (refused !== null) {
+        // A wrong name or password is the caller's doing: the reason, no stack.
+        winston.warn(`Failed login attempt from ${req.ip}. Username: ${name} (${quoteForLog(refused)})`);
+      } else {
+        winston.error(`Login could not be checked for ${req.ip}. Username: ${name}`, { stack: err });
+      }
       setTimeout(() => { res.status(401).json({ error: 'Login Failed' }); }, 800);
     }
   });
@@ -116,6 +126,16 @@ export function setup(mstream) {
 
     next();
   });
+}
+
+// Why a login was turned down, when that is the caller's doing: a body the
+// schema refuses, a name that is no account's, a wrong password (the string
+// util/auth.js rejects with). Null for anything else, which is a failure of
+// the server's own and is logged as one.
+function loginRefusal(err) {
+  if (err instanceof Joi.ValidationError) { return err.message; }
+  if (err instanceof Error) { return err.message === 'user not found' ? err.message : null; }
+  return typeof err === 'string' && err.startsWith('Authentication Error') ? err : null;
 }
 
 // The token slots, in precedence order.
