@@ -105,12 +105,37 @@ describe('H5: similarity index epoch invalidation', () => {
   });
 
   test('with a published epoch, per-row writes stop rebuilding; a publish rebuilds', () => {
-    ddb.publishIndexEpoch();
-    const i1 = sim.getIndex();               // key switches to the epoch
-    upsert('h-c', [0, 0, 1, 0]);             // row_seq moves, epoch does not
-    const i2 = sim.getIndex();
+    // The index's safety net (next test) is real time: once the cache is
+    // older than SIM_STALE_MS, rows that moved without a publish DO rebuild
+    // it, and that is correct behaviour. A runner that stalls between two
+    // statements lands there: windows-latest took over a second for this
+    // test (2026-12-09, PR #1185) and failed on a rebuild that was right. So
+    // "still cached" is claimed on a try that fitted inside the window, as
+    // the next test's probe is. A try that did not is made again, from a
+    // fresh build and with a new write.
+    const TRIES = 5;
+    let i1, i2, elapsed;
+    let tries = 0;
+    do {
+      tries++;
+      ddb.publishIndexEpoch();
+      sim.invalidate();
+      const t0 = Date.now();
+      i1 = sim.getIndex();                   // fresh build, keyed on the epoch
+      const rowSeq = ddb.getMeta('row_seq');
+      const epoch = ddb.getMeta('index_epoch');
+      upsert('h-c', [0, 0, 1, tries - 1]);   // row_seq moves, epoch does not
+      assert.notEqual(ddb.getMeta('row_seq'), rowSeq, 'the write moves row_seq');
+      assert.equal(ddb.getMeta('index_epoch'), epoch, 'and leaves the epoch where it was');
+      i2 = sim.getIndex();
+      elapsed = Date.now() - t0;
+    } while (elapsed >= SIM_STALE_MS && tries < TRIES);
+    assert.ok(elapsed < SIM_STALE_MS,
+      `no try fitted inside the ${SIM_STALE_MS} ms window: ${TRIES} in a row took longer (the last, ${elapsed} ms)`);
     assert.equal(i2, i1, 'unpublished write must serve the cached index');
-    assert.equal(i2.entries.length, 2, 'h-c not visible before a publish');
+    // Only the first try starts without h-c: a try that ran past the window
+    // had its write taken into the index by the safety net, as it should be.
+    if (tries === 1) { assert.equal(i2.entries.length, 2, 'h-c not visible before a publish'); }
 
     ddb.publishIndexEpoch();
     const i3 = sim.getIndex();
@@ -127,8 +152,9 @@ describe('H5: similarity index epoch invalidation', () => {
     // Elapsed-guarded: on a stalled runner the window can genuinely have
     // passed by the time we probe, and then a rebuild is CORRECT behaviour,
     // not a failure. The cached-inside-the-window property itself is pinned
-    // time-free by the published-epoch test above; this test's unique claim
-    // is the rebuild AFTER the window, asserted unconditionally below.
+    // by the published-epoch test above, on a try that fits inside the
+    // window; this test's unique claim is the rebuild AFTER the window,
+    // asserted unconditionally below.
     if (Date.now() - t0 < SIM_STALE_MS) {
       assert.equal(probe, base, 'inside the window: still cached');
     }

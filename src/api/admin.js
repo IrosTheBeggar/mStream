@@ -1565,22 +1565,27 @@ export function setup(mstream) {
       admin: Joi.boolean().required(),
       allowMkdir: Joi.boolean().required(),
       allowUpload: Joi.boolean().required(),
-      allowFileModify: Joi.boolean().optional().default(true),
+      // Left out, the user keeps what they have (editUserAccess). The web
+      // admin panel has no box for it and does not send it; a default of
+      // true here turned it back on at every save there.
+      allowFileModify: Joi.boolean().optional(),
       // Opt-in per user, and kept though Server Audio is gone (see PUT
       // /api/v1/admin/users above). A request that doesn't name
       // allowServerAudio leaves the user without it — clients that want to
       // update only one field must read the current value first and echo it.
       allowServerAudio: Joi.boolean().optional().default(false)
     });
-    joiValidate(schema, req.body);
+    // The validated values, not req.body: Joi takes "false" as false, and
+    // the raw string would be read as true.
+    const { value } = joiValidate(schema, req.body);
 
     await admin.editUserAccess(
-      req.body.username,
-      req.body.admin,
-      req.body.allowMkdir,
-      req.body.allowUpload,
-      req.body.allowFileModify,
-      req.body.allowServerAudio
+      value.username,
+      value.admin,
+      value.allowMkdir,
+      value.allowUpload,
+      value.allowFileModify,
+      value.allowServerAudio
     );
     res.json({});
   });

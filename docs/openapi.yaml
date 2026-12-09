@@ -9215,7 +9215,12 @@ paths:
                 admin: { type: boolean }
                 allowMkdir: { type: boolean }
                 allowUpload: { type: boolean }
-                allowFileModify: { type: boolean, default: true }
+                allowFileModify:
+                  type: boolean
+                  description: >-
+                    Whether the user may have cover art written into audio
+                    files (`writeToFile` on the album-art routes). Left out,
+                    the user keeps the value they have.
       responses:
         "200": { $ref: "#/components/responses/EmptySuccess" }
         "404":
