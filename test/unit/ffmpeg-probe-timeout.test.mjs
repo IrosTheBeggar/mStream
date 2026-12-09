@@ -76,7 +76,11 @@ function freshDir() {
 }
 
 // The default directory to inject next to the freshDir() just made: it does
-// not exist until an install is attempted in it.
+// not exist until an install is attempted in it. Every ensureFfmpeg() here
+// gets one. After a refused download the chain looks for a working pair the
+// default directory already holds, and the real one is the checkout's
+// bin/ffmpeg, which CI stages with a working build: "nothing resolves" (PATH
+// is emptied above) would read false.
 function standInFor() {
   return path.join(tmpDir, `default-${dirCounter}`);
 }
@@ -138,7 +142,7 @@ describe('ffmpeg-bootstrap: slow probes and operator binaries are never destroye
     markOurs(dir);
     const before = snapshot(dir);
 
-    const res = await bootstrap.ensureFfmpeg();
+    const res = await bootstrap.ensureFfmpeg({ defaultDir: standInFor() });
     assert.equal(res?.source, 'bundled', 'the late answer resolves the install');
     assert.equal(bootstrap.ffmpegBin(), path.join(dir, 'ffmpeg'));
     assert.deepEqual(snapshot(dir), before, 'nothing deleted or replaced');
@@ -152,7 +156,7 @@ describe('ffmpeg-bootstrap: slow probes and operator binaries are never destroye
     markOurs(dir);
     const before = snapshot(dir);
 
-    assert.equal(await bootstrap.ensureFfmpeg(), null);
+    assert.equal(await bootstrap.ensureFfmpeg({ defaultDir: standInFor() }), null);
     assert.deepEqual(snapshot(dir), before, 'a timeout is not a verdict: both binaries and the receipt stay');
     assert.deepEqual(hits, [], 'no download renames over binaries that merely did not answer');
   });
@@ -164,7 +168,7 @@ describe('ffmpeg-bootstrap: slow probes and operator binaries are never destroye
     markOurs(dir);
     const before = snapshot(dir);
 
-    assert.equal(await bootstrap.ensureFfmpeg(), null);
+    assert.equal(await bootstrap.ensureFfmpeg({ defaultDir: standInFor() }), null);
     assert.deepEqual(snapshot(dir), before);
     assert.deepEqual(hits, []);
   });
@@ -175,7 +179,7 @@ describe('ffmpeg-bootstrap: slow probes and operator binaries are never destroye
     put(dir, 'ffprobe', answers('ffprobe', '4.4.2'));
     markOurs(dir);
 
-    await bootstrap.ensureFfmpeg();
+    await bootstrap.ensureFfmpeg({ defaultDir: standInFor() });
     assert.equal(fs.existsSync(path.join(dir, 'ffmpeg')), false, 'the unusable managed ffmpeg is unlinked');
     assert.equal(fs.existsSync(path.join(dir, 'ffprobe')), false, 'and its ffprobe');
     assert.ok(hits.length >= 1, 'a refresh download was attempted');
@@ -212,7 +216,7 @@ describe('ffmpeg-bootstrap: slow probes and operator binaries are never destroye
 
   test('an empty custom dir still gets a download (a desktop profile\'s first run)', async () => {
     freshDir();   // not even created: <dataHome>/ffmpeg on first boot
-    await bootstrap.ensureFfmpeg();
+    await bootstrap.ensureFfmpeg({ defaultDir: standInFor() });
     assert.ok(hits.length >= 1, 'nothing there to protect, so the pinned build is fetched');
     assert.notEqual(bootstrap.getResolvedSource(), 'bundled');
   });
@@ -222,7 +226,7 @@ describe('ffmpeg-bootstrap: slow probes and operator binaries are never destroye
     put(dir, 'ffmpeg', answers('ffmpeg', '7.1'));
     put(dir, 'ffprobe', answers('ffprobe', '7.1'));
     const before = snapshot(dir);
-    assert.equal((await bootstrap.ensureFfmpeg())?.source, 'bundled', "an operator's healthy pair is used as-is");
+    assert.equal((await bootstrap.ensureFfmpeg({ defaultDir: standInFor() }))?.source, 'bundled', "an operator's healthy pair is used as-is");
 
     await bootstrap.checkForUpdate();
     assert.deepEqual(hits, [], "no update check fetches over the operator's binaries");

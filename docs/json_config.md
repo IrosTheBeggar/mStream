@@ -210,7 +210,22 @@ the directory you configured, empty it.
 
 The default location also takes the download when the configured directory
 holds no ffmpeg and mStream cannot write to it. The boot log names both
-directories either way.
+directories either way. It stands in, too, for a configured directory that
+cannot be created at boot (a drive that is not mounted, say): mStream logs a
+warning and starts anyway.
+
+When a download into an empty configured directory fails (an offline host,
+say), mStream does not try a second download in its default location, but it
+does use a working ffmpeg already there.
+
+`ffmpegDirectory` can also be changed from the admin panel's Transcode page
+(`POST /api/v1/admin/transcode/ffmpeg-directory`). The change is saved here and
+takes effect at once, without a restart: mStream looks for ffmpeg in the new
+directory, or downloads its own build into it when it holds none, and the
+Transcode page shows the binary in use once that settles. The directory it
+leaves is not emptied. Choosing the default location removes
+`ffmpegDirectory` from this file, so the default keeps following the data
+directory.
 
 `bulkConcurrency` (default `2`, 1-64) is how many transcodes flagged as bulk
 work (`?bulk=1`: one file of a long job, such as a library converted onto a

@@ -380,7 +380,8 @@ const transcodeOptions = Joi.object({
   // directory mStream DOWNLOADS into and auto-updates, so it has to be
   // writable. Must stay in step with BUNDLED_FFMPEG_DIR in
   // util/ffmpeg-bootstrap.js, which compares against it to tell "the install we
-  // manage" from "a custom directory the user pointed us at".
+  // manage" from "a custom directory the user pointed us at". The admin panel
+  // changes it live (POST /api/v1/admin/transcode/ffmpeg-directory).
   ffmpegDirectory: Joi.string().default(path.join(dataRoot, 'bin/ffmpeg')),
   defaultCodec: Joi.string().valid(...getTransCodecs()).default('opus'),
   defaultBitrate: Joi.string().valid(...getTransBitrates()).default('96k'),
@@ -739,9 +740,15 @@ const discoveryPluginsOptions = Joi.object({
   // (verified against the pins in bin/yt-dlp/manifest.json) and keeps
   // current with a daily check (src/util/yt-dlp-bootstrap.js). Any other
   // value — a command name or a path — is used as it is. It is a config-file
-  // setting only — the admin API never edits an executable path (that would
-  // hand an admin session command execution on the host); a change needs a
-  // restart. `autoUpdate: false` freezes mStream's own copy at the build it
+  // setting only — the admin API does not edit an executable path (that
+  // would hand an admin session command execution on the host); a change
+  // needs a restart. The one exception, decided 2026-12-08, is
+  // transcode.ffmpegDirectory (POST /api/v1/admin/transcode/ffmpeg-directory):
+  // the Transcode page lets an admin choose where ffmpeg lives, a folder
+  // holding a system or custom build included. The rule was never airtight
+  // for ffmpeg: an admin session can root a library at the data directory
+  // and upload over the managed bin/ffmpeg pair.
+  // `autoUpdate: false` freezes mStream's own copy at the build it
   // has (air-gapped hosts, a release that regressed); the server's own copy
   // is then measured against the pinned release alone.
   youtube: Joi.object({
@@ -1179,9 +1186,24 @@ export async function setup(configFileArg) {
     program.storage.albumArtDirectory,
     program.storage.logsDirectory,
     program.storage.waveformCacheDirectory,
-    program.transcode.ffmpegDirectory,
   ]) {
     if (dir) { await fs.mkdir(dir, { recursive: true }); }
+  }
+
+  // The ffmpeg directory is created best-effort too. It can be a drive that
+  // is not mounted this boot, or a directory the admin panel set that has
+  // since gone, and that must not keep the server from starting: the
+  // bootstrap (util/ffmpeg-bootstrap.js) has its own answer for a directory
+  // it cannot use, the default directory standing in for it.
+  try {
+    if (program.transcode.ffmpegDirectory) {
+      await fs.mkdir(program.transcode.ffmpegDirectory, { recursive: true });
+    }
+  } catch (err) {
+    winston.warn(
+      `[config] transcode.ffmpegDirectory '${program.transcode.ffmpegDirectory}' is not creatable `
+      + `(${err.code || err.message}). Until it points at a directory that can be created, ffmpeg `
+      + 'comes from mStream\'s default ffmpeg directory or the system PATH.');
   }
 
   // The model cache is created best-effort, OUTSIDE the fatal loop above: a

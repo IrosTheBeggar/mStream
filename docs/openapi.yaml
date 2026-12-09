@@ -1675,6 +1675,31 @@ components:
             Tag-sourced BPM/key (TBPM/TKEY etc.) is always ingested
             regardless. Default true.
 
+    AdminTranscodeState:
+      type: object
+      description: The `transcode` config block plus where ffmpeg stands.
+      properties:
+        ffmpegDirectory: { type: string, description: "The configured directory (config `transcode.ffmpegDirectory`)." }
+        defaultCodec: { type: string }
+        defaultBitrate: { type: string }
+        autoUpdate: { type: boolean, description: "Refresh mStream's own build when its pins change (config `transcode.autoUpdate`)." }
+        bulkConcurrency: { type: integer, description: "How many `?bulk=1` transcodes run at once (config `transcode.bulkConcurrency`, default 2)." }
+        downloaded: { type: boolean, description: "Whether ffmpeg is ready, from any source (the name predates the system-PATH fallback)." }
+        resolving: { type: boolean, description: "ffmpeg is being resolved: probed, or downloaded into a directory with no ffmpeg in it." }
+        ffmpegPath:
+          type: string
+          nullable: true
+          description: |
+            The ffmpeg binary in use: an absolute path, or the bare `ffmpeg`
+            the system PATH resolves. It can lie outside `ffmpegDirectory`:
+            mStream's default directory stands in for a configured one it
+            cannot use. `null` while none is ready.
+        ffmpegSource:
+          type: string
+          nullable: true
+          enum: [bundled, system, null]
+          description: "`bundled`: a binary in a directory (mStream's own build, or one placed there); `system`: found on the PATH; `null` while none is ready."
+
     # ── Torrent feature schemas ─────────────────────────────────────────
     TorrentItem:
       type: object
@@ -9336,12 +9361,60 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  defaultCodec: { type: string }
-                  defaultBitrate: { type: string }
-                  bulkConcurrency: { type: integer, description: "How many `?bulk=1` transcodes run at once (config `transcode.bulkConcurrency`, default 2)." }
-                  downloaded: { type: boolean, description: "Whether ffmpeg has been downloaded." }
+                $ref: "#/components/schemas/AdminTranscodeState"
+        "405": { $ref: "#/components/responses/AdminLocked" }
+
+  /api/v1/admin/transcode/ffmpeg-directory:
+    post:
+      tags: [Admin - Transcode]
+      summary: Set the directory ffmpeg lives in
+      description: |
+        Sets `transcode.ffmpegDirectory` and applies it at once, without a
+        restart: ffmpeg is resolved again from the new directory. The answer
+        comes back as soon as the change is saved, usually with
+        `resolving: true`; poll `GET /api/v1/admin/transcode` until it is
+        false (a probe takes moments, a download into a directory with no
+        ffmpeg in it can take minutes).
+
+        Any directory is accepted. A pair of ffmpeg 6 or newer in it is used
+        as it is; binaries mStream did not install are never updated,
+        replaced or deleted, not even a pair copied in while mStream is
+        downloading there. With no pair, mStream downloads its own build
+        into it. When it cannot use the directory (binaries it cannot run,
+        or no way to write to it), its default directory takes the
+        install; when the download fails, a working pair the default
+        directory already holds is used. `ffmpegPath` says which binary is
+        in use either way.
+
+        `~` expands to the server's home directory. A directory that does
+        not exist yet is created, and removed again if the change cannot be
+        saved. A path that is not absolute, names a file, or cannot be
+        created is a 400 and nothing is saved; so, on Windows, is a folder
+        name Windows cannot use (one ending in a dot or a space, or a
+        reserved device name such as `CON`). Choosing the default directory
+        removes the setting from the config file.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ffmpegDirectory]
+              properties:
+                ffmpegDirectory: { type: string, description: "Absolute path (or `~`, `~/…`)." }
+      responses:
+        "200":
+          description: The change is saved (or there was none to make); the transcode state as of now.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/AdminTranscodeState"
+                  - type: object
+                    properties:
+                      changed: { type: boolean, description: "False when the directory was already the configured one: nothing was saved or resolved again." }
+        "400": { description: "Not an absolute path to a directory mStream can create (on Windows, also a folder name Windows cannot use), or a malformed body." }
+        "403": { description: "Not an admin." }
         "405": { $ref: "#/components/responses/AdminLocked" }
 
   /api/v1/admin/transcode/default-codec:

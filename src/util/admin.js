@@ -4,6 +4,8 @@ import express from 'express';
 import * as auth from './auth.js';
 import * as config from '../state/config.js';
 import * as mStreamServer from '../server.js';
+import * as transcode from '../api/transcode.js';
+import { dirIdentity, defaultFfmpegDir } from './ffmpeg-bootstrap.js';
 import * as dbQueue from '../db/task-queue.js';
 import * as logger from '../logger.js';
 import * as db from '../db/manager.js';
@@ -1003,6 +1005,50 @@ export async function editAutoUpdate(val) {
   loadConfig.transcode.autoUpdate = val;
   await saveFile(loadConfig, config.configFile);
   config.program.transcode.autoUpdate = val;
+}
+
+// Point transcode.ffmpegDirectory somewhere else (the admin panel's FFmpeg
+// Directory). Live, no soft reboot: persisted, then ffmpeg is resolved again
+// from the new directory (transcode.reinit). Resolves { changed } once the
+// change is in place; the resolution goes on in the background, since a
+// directory with no ffmpeg in it means a download that can take minutes (the
+// panel follows it through GET /api/v1/admin/transcode).
+//
+// Changes run one at a time, each deciding "unchanged" against the one before
+// it. Run side by side, a change back to the current directory could look
+// unchanged while another change was still saving, and answer `changed:
+// false` for a directory that was then replaced. `dir` has been checked by
+// the caller: an absolute path to a directory that exists.
+//
+// The same directory spelled differently (case on Windows, a symlink) is no
+// change (dirIdentity). The default directory is stored as no setting at all,
+// so the config keeps following dataRoot if that ever moves (a relocated
+// portable install).
+let ffmpegDirectoryChange = Promise.resolve();
+
+export function editFfmpegDirectory(dir) {
+  const run = ffmpegDirectoryChange.then(async () => {
+    const previous = config.program.transcode.ffmpegDirectory;
+    if (previous && dirIdentity(previous) === dirIdentity(dir)) { return { changed: false }; }
+    const isDefault = dirIdentity(dir) === dirIdentity(defaultFfmpegDir());
+    const next = isDefault ? defaultFfmpegDir() : dir;
+    const loadConfig = await loadFile(config.configFile);
+    if (isDefault) {
+      if (loadConfig.transcode) { delete loadConfig.transcode.ffmpegDirectory; }
+    } else {
+      if (!loadConfig.transcode) { loadConfig.transcode = {}; }
+      loadConfig.transcode.ffmpegDirectory = dir;
+    }
+    await saveFile(loadConfig, config.configFile);
+    config.program.transcode.ffmpegDirectory = next;
+    winston.info(`[admin] transcode.ffmpegDirectory changed from ${previous} to ${next}${isDefault ? ' (the default)' : ''}: resolving ffmpeg again`);
+    transcode.reinit().catch((err) => {
+      winston.error(`[admin] ffmpeg could not be resolved from ${next}`, { stack: err });
+    });
+    return { changed: true };
+  });
+  ffmpegDirectoryChange = run.catch(() => {});
+  return run;
 }
 
 // Release auto-update settings (util/update-check.js). Same live-effect

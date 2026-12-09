@@ -262,20 +262,54 @@ const ADMINDATA = (() => {
     } catch (_err) {}
   }
 
+  // While the server is still resolving ffmpeg (`resolving`: a probe, or a
+  // download into a directory with no ffmpeg in it, which takes minutes) the
+  // card re-reads every 2 s, so it shows the outcome without a reload. One
+  // timer at a time, however many callers. A read that fails says nothing
+  // about the resolution, so it is followed by another, a little later.
+  let transcodePoll = null;
+  // Told once, with the settled state, when `resolving` clears.
+  let transcodeSettled = null;
+  const followTranscode = (ms) => {
+    if (transcodePoll) { return; }
+    transcodePoll = setTimeout(() => { transcodePoll = null; module.getTranscodeParams(); }, ms);
+  };
+  module.applyTranscodeParams = (data) => {
+    Object.keys(data).forEach(key => {
+      Vue.set(module.transcodeParams, key, data[key]);
+    });
+    module.transcodeParamsUpdated.ts = Date.now();
+    if (data.resolving === true) {
+      followTranscode(2000);
+      return;
+    }
+    const settled = transcodeSettled;
+    transcodeSettled = null;
+    if (settled) { settled(module.transcodeParams); }
+  };
+  module.whenTranscodeSettles = (callback) => {
+    if (module.transcodeParams.resolving === true) {
+      transcodeSettled = callback;
+    } else {
+      callback(module.transcodeParams);
+    }
+  };
+
+  // Resolves true once the card holds the server's current state.
   module.getTranscodeParams = async () => {
     try {
       const res = await API.axios({
         method: 'GET',
         url: `${API.url()}/api/v1/admin/transcode`
       });
-
-      Object.keys(res.data).forEach(key=>{
-        module.transcodeParams[key] = res.data[key];
-      });
+      module.applyTranscodeParams(res.data);
+      return true;
     } catch (err) {
       console.error('failed to load transcode params', err);
+      module.transcodeParamsUpdated.ts = Date.now();
+      if (module.transcodeParams.resolving === true) { followTranscode(5000); }
+      return false;
     }
-    module.transcodeParamsUpdated.ts = Date.now();
   }
 
   module.getDlnaParams = async () => {
@@ -3728,6 +3762,16 @@ const infoView = Vue.component('info-view', {
   }
 });
 
+// True when the ffmpeg in use is a binary in a folder other than the one
+// configured: the default folder standing in (GET /api/v1/admin/transcode).
+// The server builds ffmpegPath by joining the configured folder and the
+// binary's name, so the folder part compares as written.
+function ffmpegStandsIn(params) {
+  if (params.ffmpegSource !== 'bundled' || !params.ffmpegPath || !params.ffmpegDirectory) { return false; }
+  const folder = params.ffmpegPath.replace(/[\\/][^\\/]*$/, '');
+  return folder !== params.ffmpegDirectory.replace(/[\\/]+$/, '');
+}
+
 const transcodeView = Vue.component('transcode-view', {
   data() {
     return {
@@ -3790,15 +3834,22 @@ const transcodeView = Vue.component('transcode-view', {
               <table>
                 <tbody>
                   <tr>
-                    <td><b>FFmpeg Directory:</b> {{params.ffmpegDirectory}}</td>
+                    <td><b>FFmpeg Directory:</b> <span style="word-break: break-all;">{{params.ffmpegDirectory}}</span></td>
                     <td>
                       [<a v-on:click="changeFolder()">{{ t('admin.settings.edit') }}</a>]
                     </td>
                   </tr>
                   <tr>
-                    <td><b>FFmpeg Downloaded:</b> {{downloadPending.val === true ? 'pending...' : params.downloaded}}</td>
+                    <td><b>FFmpeg Downloaded:</b> {{downloadPending.val === true || params.resolving === true ? 'pending...' : params.downloaded}}</td>
                     <td>
                       [<a v-on:click="downloadFFMpeg()">download</a>]
+                    </td>
+                  </tr>
+                  <tr v-if="params.ffmpegPath && params.resolving !== true">
+                    <td colspan="2">
+                      <b>{{ t('admin.transcode.inUse') }}</b> <span style="word-break: break-all;">{{params.ffmpegPath}}</span>
+                      <span v-if="params.ffmpegSource === 'system'" class="grey-text">({{ t('admin.transcode.systemPath') }})</span>
+                      <span v-else-if="standingIn" class="grey-text">({{ t('admin.transcode.standingIn') }})</span>
                     </td>
                   </tr>
                   <tr>
@@ -3826,6 +3877,13 @@ const transcodeView = Vue.component('transcode-view', {
         </div>
       </div>
     </div>`,
+  computed: {
+    // mStream's own build in its default folder, standing in for a
+    // configured folder it could not use or could not download into.
+    standingIn: function() {
+      return ffmpegStandsIn(this.params);
+    }
+  },
   methods: {
     changeCodec: function() {
       modVM.currentViewModal = 'edit-transcode-codec-modal';
@@ -3868,7 +3926,10 @@ const transcodeView = Vue.component('transcode-view', {
           method: 'POST',
           url: `${API.url()}/api/v1/admin/transcode/download`,
         });
-        Vue.set(ADMINDATA.transcodeParams, 'downloaded', true);
+        // The POST answers 200 whether or not ffmpeg came out of it (the
+        // server log has why not), so ask what the server has now.
+        const current = await ADMINDATA.getTranscodeParams();
+        if (!current || ADMINDATA.transcodeParams.downloaded !== true) { throw new Error('ffmpeg still unavailable'); }
         iziToast.success({
           title: t('admin.transcode.ffmpegDownloaded'),
           position: 'topCenter',
@@ -3885,11 +3946,8 @@ const transcodeView = Vue.component('transcode-view', {
       }
     },
     changeFolder: function() {
-      iziToast.warning({
-        title: t('admin.transcode.comingSoon'),
-        position: 'topCenter',
-        timeout: 3500
-      });
+      modVM.currentViewModal = 'edit-ffmpeg-directory-modal';
+      M.Modal.getInstance(document.getElementById('admin-modal')).open();
     }
   }
 });
@@ -10685,6 +10743,159 @@ const editTranscodeDefaultBitrate = Vue.component('edit-transcode-bitrate-modal'
   }
 });
 
+// Where ffmpeg lives (POST /api/v1/admin/transcode/ffmpeg-directory). A path
+// field plus a small folder browser over the admin file explorer: opening a
+// folder puts it in the field, and a path typed by hand that does not exist
+// yet is created by the server. Applied live, no reboot: the server resolves
+// ffmpeg again from the new folder (a probe, or a download when the folder
+// holds none), and the Transcode card follows that until it settles
+// (ADMINDATA.applyTranscodeParams).
+const editFfmpegDirectoryModal = Vue.component('edit-ffmpeg-directory-modal', {
+  data() {
+    return {
+      directory: ADMINDATA.transcodeParams.ffmpegDirectory || '',
+      browse: { path: null, dirs: [], pending: false },
+      winDrives: ADMINDATA.winDrives,
+      submitPending: false
+    };
+  },
+  template: `
+    <form @submit.prevent="save">
+      <div class="modal-content">
+        <h4>{{ t('admin.transcode.directoryTitle') }}</h4>
+        <p>{{ t('admin.transcode.directoryHelp') }}</p>
+        <div class="input-field">
+          <input v-model="directory" id="edit-ffmpeg-directory" required type="text">
+          <label for="edit-ffmpeg-directory">{{ t('admin.transcode.directoryLabel') }}</label>
+        </div>
+        <div style="border: 1px solid #e0e0e0; border-radius: 2px;">
+          <div style="padding: 6px 10px; background: #f5f5f5; border-bottom: 1px solid #e0e0e0; font-size: 0.85em; color: #616161; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <select v-if="winDrives.length > 0" @change="open($event.target.value)" class="browser-default"
+              style="width: auto; height: 26px; font-size: 12px; padding: 0 4px; display: inline-block;">
+              <option v-for="value in winDrives" :selected="browse.path && browse.path.startsWith(value)" :value="value">{{ value }}</option>
+            </select>
+            <span style="font-family: monospace; word-break: break-all; min-width: 0;">{{ browse.path }}</span>
+            <span style="margin-left: auto; white-space: nowrap;">
+              [<a v-on:click="open(browse.path, '..')">{{ t('admin.fileExplorer.back') }}</a>]
+              [<a v-on:click="open('~')">{{ t('admin.fileExplorer.home') }}</a>]
+            </span>
+          </div>
+          <div style="height: 200px; overflow-y: auto;">
+            <div v-if="browse.path === null || browse.pending" style="padding: 20px; text-align: center;">
+              <svg class="spinner" width="32px" height="32px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
+            </div>
+            <template v-else>
+              <div v-for="dir in browse.dirs" :key="dir.name" v-on:click="open(browse.path, dir.name)"
+                style="padding: 6px 10px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid #f0f0f0; cursor: pointer; font-size: 0.9em;">
+                <svg width="18" height="15" viewBox="0 0 48 48" style="flex-shrink: 0;"><path fill="#FFA000" d="M38 12H22l-4-4H8c-2.2 0-4 1.8-4 4v24c0 2.2 1.8 4 4 4h31c1.7 0 3-1.3 3-3V16c0-2.2-1.8-4-4-4z"/><path fill="#FFCA28" d="M42.2 18H15.3c-1.9 0-3.6 1.4-3.9 3.3L8 40h31.7c1.9 0 3.6-1.4 3.9-3.3l2.5-14c.5-2.4-1.4-4.7-3.9-4.7z"/></svg>
+                <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" :title="dir.name">{{ dir.name }}</span>
+              </div>
+              <div v-if="browse.dirs.length === 0" style="padding: 10px; color: #9e9e9e; font-size: 0.85em;">{{ t('admin.transcode.noSubfolders') }}</div>
+            </template>
+          </div>
+        </div>
+        <blockquote>{{ t('admin.transcode.directoryNote') }}</blockquote>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  mounted: async function () {
+    M.updateTextFields();
+    // Start the browser in the configured folder; one that is not there
+    // (yet) starts it at home. The field keeps the configured path either way.
+    try {
+      await this.load(this.directory || '~');
+    } catch (_err) {
+      try { await this.load('~'); } catch (err) { this.browseFailed(err); }
+    }
+  },
+  methods: {
+    load: async function (dir, joinDir) {
+      this.browse.pending = true;
+      try {
+        const data = { directory: dir };
+        if (joinDir) { data.joinDirectory = joinDir; }
+        const res = await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/file-explorer`,
+          data
+        });
+        this.browse.path = res.data.path;
+        this.browse.dirs = res.data.directories;
+        return res.data.path;
+      } finally {
+        this.browse.pending = false;
+      }
+    },
+    // Navigating is choosing: the folder opened goes into the field.
+    open: async function (dir, joinDir) {
+      try {
+        this.directory = await this.load(dir, joinDir);
+        this.$nextTick(() => { M.updateTextFields(); });
+      } catch (err) {
+        this.browseFailed(err);
+      }
+    },
+    browseFailed: function (err) {
+      iziToast.error({
+        title: t('admin.fileExplorer.contentsFailed'),
+        message: escHtml(err.response?.data?.error || ''),
+        position: 'topCenter',
+        timeout: 3500
+      });
+    },
+    save: async function () {
+      this.submitPending = true;
+      try {
+        const res = await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/transcode/ffmpeg-directory`,
+          data: { ffmpegDirectory: this.directory }
+        });
+        ADMINDATA.applyTranscodeParams(res.data);
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        if (res.data.changed === false) {
+          iziToast.info({ title: t('admin.transcode.alreadyInUse'), position: 'topCenter', timeout: 3500 });
+          return;
+        }
+        iziToast.success({
+          title: t('admin.settings.updated'),
+          message: res.data.resolving === true ? escHtml(t('admin.transcode.resolving')) : '',
+          position: 'topCenter',
+          timeout: 3500
+        });
+        // Then what came of it, once the server has settled: a download into
+        // an empty folder can fail, and the card alone would only say false.
+        ADMINDATA.whenTranscodeSettles((state) => {
+          const folder = escHtml(state.ffmpegDirectory);
+          if (state.downloaded !== true) {
+            iziToast.error({ title: t('admin.transcode.noFfmpeg'), message: t('admin.transcode.noFfmpegDetail', { folder }), position: 'topCenter', timeout: 10000 });
+          } else if (state.ffmpegSource === 'system' || ffmpegStandsIn(state)) {
+            iziToast.warning({ title: t('admin.transcode.notFromFolder'), message: t('admin.transcode.notFromFolderDetail', { folder, binary: escHtml(state.ffmpegPath) }), position: 'topCenter', timeout: 10000 });
+          } else {
+            iziToast.success({ title: t('admin.transcode.ffmpegReady'), message: escHtml(state.ffmpegPath), position: 'topCenter', timeout: 4000 });
+          }
+        });
+      } catch (err) {
+        // The server says what is wrong with the path (not absolute, not a
+        // folder, cannot be created).
+        iziToast.error({
+          title: t('admin.modal.updateFailed'),
+          message: escHtml(err.response?.data?.error || ''),
+          position: 'topCenter',
+          timeout: 6000
+        });
+      } finally {
+        this.submitPending = false;
+      }
+    }
+  }
+});
+
 const lastFMModal = Vue.component('lastfm-modal', {
   data() {
     return {
@@ -11867,6 +12078,7 @@ const modVM = new Vue({
     'edit-boot-scan-delay-modal': editBootScanView,
     'edit-select-codec-modal': editTranscodeCodecModal,
     'edit-transcode-bitrate-modal': editTranscodeDefaultBitrate,
+    'edit-ffmpeg-directory-modal': editFfmpegDirectoryModal,
     'edit-ssl-modal': editSslModal,
     'lastfm-modal': lastFMModal,
     'federation-new-ticket-modal': federationNewTicketModal,

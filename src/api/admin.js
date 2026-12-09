@@ -29,7 +29,7 @@ import * as ytDlpBootstrap from '../util/yt-dlp-bootstrap.js';
 import * as userSettingsDb from '../db/user-settings.js';
 import * as logger from '../logger.js';
 import { joiValidate } from '../util/validation.js';
-import { expandHomeDir } from '../util/esm-helpers.js';
+import { expandHomeDir, windowsNameProblem } from '../util/esm-helpers.js';
 import { isAdminAllowed } from '../util/admin-network.js';
 import WebError from '../util/web-error.js';
 import * as serverAudio from '../state/server-audio.js';
@@ -75,6 +75,95 @@ async function resolveLibraryDirectory(raw) {
   }
   if (!stat.isDirectory()) { throw reject('not a directory'); }
   return directory;
+}
+
+// The same for a new transcode.ffmpegDirectory, with one difference: a
+// directory that is not there yet is created, as config.setup() creates the
+// configured one at boot, since mStream downloads its own build into an empty
+// one. One that cannot be created (a drive that is not there, a file in the
+// way, no permission) is refused before anything is saved, and so is a name
+// Windows cannot use, which Node would create regardless (windowsNameProblem).
+// Stored resolved, so `D:\ffmpeg\` and `D:\ffmpeg` are one directory.
+// Resolves { directory, created }: `created` is the topmost directory this
+// call made, if it made any, for removeCreatedDirectories.
+async function resolveFfmpegDirectory(raw) {
+  const reject = why =>
+    new WebError(`"ffmpegDirectory" must be an absolute path to a directory (${why})`, 400);
+  const expanded = expandHomeDir(raw);
+  if (!path.isAbsolute(expanded)) { throw reject('not an absolute path'); }
+  const directory = path.resolve(expanded);
+  const nameProblem = process.platform === 'win32' ? windowsNameProblem(directory) : null;
+  if (nameProblem) { throw reject(`Windows cannot use it: ${nameProblem}`); }
+  let created;
+  try {
+    created = await fs.mkdir(directory, { recursive: true });
+  } catch (err) {
+    throw reject(err.code === 'EEXIST' ? 'not a directory' : `cannot create it: ${err.code || err.message}`);
+  }
+  let stat;
+  try {
+    stat = await fs.stat(directory);
+  } catch (err) {
+    await removeCreatedDirectories(directory, created);
+    throw reject(err.code || err.message);
+  }
+  if (!stat.isDirectory()) {
+    await removeCreatedDirectories(directory, created);
+    throw reject('not a directory');
+  }
+  return { directory, created };
+}
+
+// Take back the directories resolveFfmpegDirectory() made for a change that
+// was then not saved, deepest first, up to and including `created` (what
+// mkdir -p reported as the first directory it made). Only empty ones go
+// (rmdir, never a recursive rm): something put there since is not this
+// request's to delete. And nothing goes unless `created` is `directory` or
+// one of its parents: walking up past an unrecognised answer removed an
+// empty folder the admin had made (on Windows, mkdir reports its path as
+// \\?\C:\..., which is why fromNamespacedPath exists).
+async function removeCreatedDirectories(directory, created) {
+  if (!created) { return; }
+  const top = path.resolve(fromNamespacedPath(created));
+  const start = path.resolve(directory);
+  const below = path.relative(top, start);
+  if (below.startsWith('..') || path.isAbsolute(below)) {
+    winston.warn(`[admin] not removing what was made for an ffmpeg directory that was not saved: mkdir reported ${created}, which is not ${start} or above it`);
+    return;
+  }
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    try {
+      await fs.rmdir(dir);
+    } catch (err) {
+      winston.warn(`[admin] could not remove ${dir}, made for an ffmpeg directory that was not saved: ${err.message}`);
+      return;
+    }
+    if (dir === top || path.dirname(dir) === dir) { return; }
+  }
+}
+
+// A path as Node's fs reports it on Windows, with the \\?\ (or \\?\UNC\)
+// namespace prefix it writes through, back in its ordinary form.
+function fromNamespacedPath(p) {
+  if (process.platform !== 'win32') { return p; }
+  if (p.startsWith('\\\\?\\UNC\\')) { return `\\\\${p.slice(8)}`; }
+  if (p.startsWith('\\\\?\\')) { return p.slice(4); }
+  return p;
+}
+
+// GET /api/v1/admin/transcode's answer, and the directory setter's: the
+// transcode settings, whether ffmpeg is ready (`downloaded`, any source),
+// whether it is still being resolved (`resolving`: a probe, or a download that
+// can take minutes), and which binary is in use. `ffmpegPath` can lie outside
+// `ffmpegDirectory`: mStream's default directory stands in for a configured
+// one it cannot use, and the system PATH comes last (ffmpeg-bootstrap.js).
+function transcodeState() {
+  return {
+    ...structuredClone(config.program.transcode),
+    downloaded: transcode.isDownloaded(),
+    resolving: transcode.isResolving(),
+    ...transcode.resolvedBinary(),
+  };
 }
 
 // ── Discovery plug-ins, as the admin panel sees them ─────────────────────
@@ -1958,9 +2047,36 @@ export function setup(mstream) {
   });
 
   mstream.get("/api/v1/admin/transcode", (req, res) => {
-    const memClone = JSON.parse(JSON.stringify(config.program.transcode));
-    memClone.downloaded = transcode.isDownloaded();
-    res.json(memClone);
+    res.json(transcodeState());
+  });
+
+  // Where ffmpeg lives. Applied live: ffmpeg is resolved again from the new
+  // directory without a soft reboot, and the answer comes back as soon as the
+  // change is saved, usually with `resolving: true`; poll GET above until it
+  // turns false. Any directory is accepted, including one holding a system or
+  // custom build (see the comment on `youtube` in state/config.js for why this
+  // executable location is admin-editable when yt-dlp's `binary` is not).
+  // mStream runs the pair it finds there if it is ffmpeg 6 or newer, and
+  // never deletes or updates binaries it did not install. With no pair it
+  // downloads its own build into the directory; when it cannot use the
+  // directory at all, or that download fails, its default directory stands in
+  // for it. Choosing the default directory stores no setting at all.
+  mstream.post("/api/v1/admin/transcode/ffmpeg-directory", async (req, res) => {
+    const schema = Joi.object({
+      ffmpegDirectory: Joi.string().required()
+    });
+    joiValidate(schema, req.body);
+
+    const { directory, created } = await resolveFfmpegDirectory(req.body.ffmpegDirectory);
+    let changed;
+    try {
+      ({ changed } = await admin.editFfmpegDirectory(directory));
+    } catch (err) {
+      // Nothing was saved: the directories made for it go again.
+      await removeCreatedDirectories(directory, created);
+      throw err;
+    }
+    res.json({ changed, ...transcodeState() });
   });
 
   mstream.post("/api/v1/admin/transcode/default-codec", async (req, res) => {

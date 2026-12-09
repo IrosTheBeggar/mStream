@@ -28,10 +28,12 @@
  * stable pinned hash accrues reputation and gets reviewed like any other
  * dependency bump. Binaries it installed itself are refreshed when the pins
  * change; operator-supplied binaries in a custom ffmpegDirectory are never
- * overwritten or deleted. A custom directory mStream cannot use — it holds
- * binaries it did not install and cannot run, or it cannot be written — is
- * left exactly as it is, and the default data directory takes the install
- * instead (see ensureFfmpeg).
+ * overwritten or deleted, not even a pair copied in while a download into
+ * that directory was running. A custom directory mStream cannot use — it
+ * holds binaries it did not install and cannot run, or it cannot be written —
+ * is left exactly as it is, and the default data directory takes the install
+ * instead; when the download itself fails, a working pair the default
+ * directory already holds is used (see ensureFfmpeg).
  *
  * Pinned sources (see the manifest):
  *   Linux x64, Linux arm64, Windows x64 — BtbN/FFmpeg-Builds dated autobuild
@@ -76,16 +78,28 @@ const MR_HOST = 'https://ffmpeg.martin-riedl.de';
 // timeout so a stalled or looping endpoint can't hang the process forever.
 const MAX_REDIRECTS = 5;
 const HTTP_TIMEOUT_MS = 30000;
+// The staging area an install builds in, inside its target directory (see
+// installInto). A name of its own: the target can be any folder an admin
+// picked from the panel, an install clears whatever sits at this path first,
+// and a plain `.staging` there may well belong to something else. Exported for
+// the tests.
+export const STAGING_DIR_NAME = '.mstream-ffmpeg-staging';
+// What versions before it staged in. Cleared only in the default directory,
+// the one directory that is mStream's alone.
+const LEGACY_STAGING_DIR_NAME = '.staging';
 
 let _initPromise = null;
 // Bumped by reset(): a resolution chain started before a reset is stale — it
 // may still finish (its download is shared, see _installs), but it must not
 // publish its outcome or touch the chain that superseded it.
 let _generation = 0;
-// The in-flight installs, by target dir: resolved dir -> promise.
-// Deliberately NOT cleared by reset(). Before this, a soft reboot mid-download
+// The in-flight installs, by target dir: dirIdentity(dir) -> promise, so two
+// spellings of one directory (case on Windows, a symlink or junction) share
+// one install.
+// Deliberately NOT cleared by reset() (a soft reboot, or the admin panel
+// moving ffmpegDirectory). Before this, a soft reboot mid-download
 // (reset() -> the re-served transcode.init() -> ensureFfmpeg()) started a
-// second download+extract into the SAME .staging dir while the first was still
+// second download+extract into the SAME staging dir while the first was still
 // extracting — each rm'ing the other's files, both racing to swap binaries in,
 // and the archive fetched twice per reboot (three times in one CI boot.log).
 // checkForUpdate() shares it, so a weekly check can't overlap a boot install.
@@ -107,6 +121,39 @@ let _resolvedSource = null;
 
 export function getFfmpegDir() {
   return config.program.transcode?.ffmpegDirectory || BUNDLED_FFMPEG_DIR;
+}
+
+// The directory transcode.ffmpegDirectory defaults to (config.js keeps the
+// same value): mStream's own, the one that stands in for a configured
+// directory it cannot use.
+export function defaultFfmpegDir() {
+  return BUNDLED_FFMPEG_DIR;
+}
+
+// One directory, however it is spelled: the real path (symlinks, junctions,
+// 8.3 names and letter case resolved) of the deepest part that exists, plus
+// the rest as written, case-folded on Windows, whose filesystems ignore case.
+// For COMPARING directories (the default one against a configured one, the
+// keys of _installs), never for naming one to use: a symlinked
+// ffmpegDirectory stays a symlink. A directory that does not exist yet gets
+// the identity it will have once created, so an install that creates it does
+// not change its key halfway (macOS's /var -> /private/var, for one).
+export function dirIdentity(dir) {
+  let head = path.resolve(dir);
+  const tail = [];
+  let real;
+  for (;;) {
+    try {
+      real = path.join(fs.realpathSync.native(head), ...tail);
+      break;
+    } catch {
+      const parent = path.dirname(head);
+      if (parent === head) { real = path.join(head, ...tail); break; }
+      tail.unshift(path.basename(head));
+      head = parent;
+    }
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
 // The directory the update check answers for: where the resolved binaries
@@ -298,7 +345,7 @@ function readReceipt(dir) {
 // what docs/json_config.md and bin/ffmpeg/README.md promise. `defaultDir` is
 // injectable alongside ensureFfmpeg()'s, for the unit tests.
 async function isManagedDir(dir, defaultDir = BUNDLED_FFMPEG_DIR) {
-  if (path.resolve(dir) === path.resolve(defaultDir)) { return true; }
+  if (dirIdentity(dir) === dirIdentity(defaultDir)) { return true; }
   if (readReceipt(dir)) { return true; }
   try {
     return !!(await fsp.readFile(path.join(dir, LEGACY_CHECKSUM_FILE), 'utf8')).trim();
@@ -808,14 +855,16 @@ function probeVerdict(result) {
 // Single-flight per target dir (see _installs). A caller arriving while an
 // install into the same dir is running — the re-served instance after a soft
 // reboot, the post-boot update check, a retry — joins it instead of starting a
-// competing one. A DIFFERENT dir (ffmpegDirectory changed by that reboot, or
-// the default dir standing in for it) is a separate install with its own
-// staging area, so the two never touch. Resolves like installInto().
-function downloadAndInstall(dir) {
-  const key = path.resolve(dir);
+// competing one. A DIFFERENT dir (ffmpegDirectory changed by that reboot or
+// by the admin panel, or the default dir standing in for it) is a separate
+// install with its own staging area, so the two never touch. "The same dir"
+// is the same directory however it is spelled (dirIdentity). Resolves like
+// installInto(); `opts` passes through to it.
+function downloadAndInstall(dir, opts = {}) {
+  const key = dirIdentity(dir);
   const inFlight = _installs.get(key);
   if (inFlight) { return inFlight; }
-  const promise = installInto(dir).finally(() => {
+  const promise = installInto(dir, opts).finally(() => {
     if (_installs.get(key) === promise) { _installs.delete(key); }
   });
   _installs.set(key, promise);
@@ -823,13 +872,19 @@ function downloadAndInstall(dir) {
 }
 
 // Resolves { ok: true } once a verified pair is in place, else { ok: false }.
-// `unwritable` on a failure marks the ONE kind a different directory can fix:
-// `dir` cannot take an install at all (a read-only mount, another user's
-// directory), found out before anything was fetched. Every other failure —
-// no pin, the download, the pin check, the execution check — would end the
-// same way anywhere, and ensureFfmpeg() does not try a second directory for it.
-async function installInto(dir) {
-  const release = pinnedRelease();
+// Two kinds of failure are marked, for ensureFfmpeg():
+//  - `unwritable`: `dir` cannot take an install at all (a read-only mount,
+//    another user's directory), found out before anything was fetched. A
+//    different directory can fix that one.
+//  - `foreign`: a pair mStream did not install appeared in `dir` while the
+//    download ran (see the check before the swap), so nothing was installed
+//    over it; that pair is to be looked at instead.
+// Every other failure — no pin, the download, the pin check, the execution
+// check — would end the same way anywhere: ensureFfmpeg() downloads nothing
+// more for it. `defaultDir` and `manifestDir` are injectable for the tests,
+// as ensureFfmpeg's are.
+async function installInto(dir, { defaultDir = BUNDLED_FFMPEG_DIR, manifestDir } = {}) {
+  const release = pinnedRelease({ manifestDir });
   if (!release) {
     winston.warn(
       `[ffmpeg-bootstrap] No pinned ffmpeg build for ${process.platform}/${process.arch} in bin/ffmpeg/manifest.json. ` +
@@ -845,11 +900,17 @@ async function installInto(dir) {
   // working install. Staging lives INSIDE the target dir so the final rename
   // never crosses filesystems. Only one install per dir runs in this process
   // (downloadAndInstall's single-flight), so the rm here can only ever hit a
-  // previous run's leftovers, never a live one's.
-  const staging = path.join(dir, '.staging');
+  // previous run's leftovers, never a live one's (and, by its name, nothing
+  // that is not mStream's: see STAGING_DIR_NAME).
+  const staging = path.join(dir, STAGING_DIR_NAME);
   try {
     await fsp.mkdir(dir, { recursive: true });
     await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+    if (dirIdentity(dir) === dirIdentity(defaultDir)) {
+      await fsp.rm(path.join(dir, LEGACY_STAGING_DIR_NAME), { recursive: true, force: true }).catch((e) => {
+        winston.warn(`[ffmpeg-bootstrap] could not clear an old staging area in ${dir}: ${e.message}`);
+      });
+    }
     // A plain mkdir: `dir` exists by now, and the recursive form reports a
     // read-only filesystem as ENOENT — "no such file or directory, mkdir
     // '/usr/bin/.staging'" is what a YunoHost operator was left to puzzle over.
@@ -925,6 +986,26 @@ async function installInto(dir) {
       return { ok: false };
     }
 
+    // The swap renames the pair in place aside and deletes it, which only
+    // mStream's own pair may undergo. ensureFfmpeg() downloads only into a
+    // directory holding no pair or one mStream installed, but the download
+    // takes minutes, and a pair copied in meanwhile (an admin who set the
+    // folder from the panel, then filled it) is the operator's: it stays, and
+    // ensureFfmpeg() looks at it instead.
+    if (!(await isManagedDir(dir, defaultDir))) {
+      const appeared = [];
+      for (const dest of [destFfmpeg, destFfprobe]) {
+        if (await pathExists(dest)) { appeared.push(path.basename(dest)); }
+      }
+      if (appeared.length > 0) {
+        const them = appeared.length > 1 ? 'them' : 'it';
+        winston.warn(
+          `[ffmpeg-bootstrap] ${appeared.join(' and ')} appeared in ${dir} while mStream was downloading its own build. ` +
+          `mStream did not install ${them}, so it does not install over ${them}`);
+        return { ok: false, foreign: true };
+      }
+    }
+
     await swapInBinaries([
       { staged: stagedFfmpeg, dest: destFfmpeg },
       { staged: stagedFfprobe, dest: destFfprobe },
@@ -970,8 +1051,11 @@ async function installInto(dir) {
  * in for it. "Cannot be used" is one of two things: it holds binaries mStream
  * did not install and cannot run (too old, or half a pair) — never deleted
  * and never installed over, they are somebody else's — or it cannot take an
- * install (read-only, not ours to write). `defaultDir` is injectable for the
- * unit tests.
+ * install (read-only, not ours to write). A download that merely FAILED in the
+ * configured directory (offline, a pin gone) would fail the same way in the
+ * default one, so there the default directory gets step 1 only: a working
+ * pair it already holds is used, and nothing is downloaded a second time.
+ * `defaultDir` and `manifestDir` are injectable for the unit tests.
  *
  * Safe to call multiple times — dedupes via cached promise. On success sets
  * _resolvedFfmpegPath / _resolvedFfprobePath / _resolvedSource.
@@ -992,7 +1076,7 @@ async function installInto(dir) {
  * replaced it (that used to be possible, and turned one reboot into a THIRD
  * download).
  */
-export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
+export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR, manifestDir } = {}) {
   if (_resolvedFfmpegPath) {
     return { ffmpeg: _resolvedFfmpegPath, ffprobe: _resolvedFfprobePath, source: _resolvedSource };
   }
@@ -1029,13 +1113,19 @@ export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
     // here with no ffmpeg at all. musl has nothing to install, so there is no
     // stand-in for it either.
     const dirs = [getFfmpegDir()];
-    if (!musl && path.resolve(defaultDir) !== path.resolve(dirs[0])) { dirs.push(defaultDir); }
+    if (!musl && dirIdentity(defaultDir) !== dirIdentity(dirs[0])) { dirs.push(defaultDir); }
 
     // The directory whose binaries were left exactly as they are, for the last
     // log line. `triedDownload` says a download was attempted after that all
     // the same (in the stand-in), so its failure is the news instead.
     let leftInPlace = null;
     let triedDownload = false;
+    // Set once a download has failed: the stand-in may lend a pair it already
+    // holds, but gets no download of its own (see the doc comment).
+    let probeOnly = false;
+    // Directories looked at a second time because a pair appeared in them
+    // during the download (installInto's `foreign`). Once each.
+    const lookedAgain = new Set();
 
     for (let i = 0; i < dirs.length; i++) {
       const dir = dirs[i];
@@ -1073,6 +1163,11 @@ export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
           const said = [['ffmpeg', ff], ['ffprobe', fp]]
             .filter(([, probe]) => probe.major < MIN_FFMPEG_MAJOR)
             .map(([name, probe]) => `${name}: ${probeVerdict(probe)}`).join('; ');
+          if (probeOnly) {
+            // Clearing them makes room for a download, and there is none here.
+            winston.warn(`[ffmpeg-bootstrap] ffmpeg v${ff.major || '?'} / ffprobe v${fp.major || '?'} in ${dir} is unusable too (${said})`);
+            break;
+          }
           winston.warn(`[ffmpeg-bootstrap] ffmpeg v${ff.major || '?'} / ffprobe v${fp.major || '?'} in ${dir} is unusable (${said}), refreshing`);
           await fsp.unlink(bundledFfmpeg).catch(() => {});
           await fsp.unlink(bundledFfprobe).catch(() => {});
@@ -1107,9 +1202,21 @@ export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
       // ── Step 2: musl libc? Skip download, go straight to system fallback ─
       if (musl) { break; }
 
+      if (probeOnly) {
+        winston.info(`[ffmpeg-bootstrap] ${dir} holds no working ffmpeg either`);
+        break;
+      }
+
       // ── Step 3: Download into this directory, verify it executes ───────
       triedDownload = true;
-      const install = await downloadAndInstall(dir);
+      const install = await downloadAndInstall(dir, { defaultDir, manifestDir });
+      if (install.foreign && !lookedAgain.has(dir)) {
+        // A pair appeared here during the download and installInto() left it
+        // alone: look at it as step 1 would have, had it been there first.
+        lookedAgain.add(dir);
+        i -= 1;
+        continue;
+      }
       if (install.ok) {
         const ff = await probeVersion(bundledFfmpeg);
         if (ff.major >= MIN_FFMPEG_MAJOR) {
@@ -1127,9 +1234,17 @@ export async function ensureFfmpeg({ defaultDir = BUNDLED_FFMPEG_DIR } = {}) {
         break;
       }
       // A directory that cannot take an install is the one failure a second
-      // directory can fix; a download that failed would fail there as well.
-      if (!install.unwritable) { break; }
-      if (standIn) { winston.info(`[ffmpeg-bootstrap] Installing into ${standIn} instead`); }
+      // directory can fix by installing.
+      if (install.unwritable) {
+        if (standIn) { winston.info(`[ffmpeg-bootstrap] Installing into ${standIn} instead`); }
+        continue;
+      }
+      // The download failed, and would fail the same way in the default
+      // directory. A working pair already there (from an earlier boot, or the
+      // directory the admin panel just moved away from) beats no ffmpeg.
+      if (!standIn) { break; }
+      winston.info(`[ffmpeg-bootstrap] Looking for a working ffmpeg already in ${standIn} (no second download)`);
+      probeOnly = true;
     }
 
     // ── Step 4: System PATH fallback ─────────────────────────────────────
@@ -1163,14 +1278,20 @@ export function getResolvedSource() {
 }
 
 /**
- * Reset all resolved state — used by transcode.reset() on soft reboot so that
- * a changed ffmpegDirectory is picked up by the next ensureFfmpeg() call.
+ * Reset all resolved state — used by transcode.reset() on soft reboot, and by
+ * transcode.reinit() when the admin panel moves ffmpegDirectory while the
+ * server runs, so that the next ensureFfmpeg() call resolves from the
+ * directory configured now.
  *
  * An install already in flight is left alone on purpose: the next
  * ensureFfmpeg() re-walks the chain and, if the target dir is unchanged, joins
- * that install rather than starting a competitor (see _installs). The chain
- * that was running is marked stale (see ensureFfmpeg) so it can't publish over
- * — or clear the promise of — the one the re-serve starts.
+ * that install rather than starting a competitor (see _installs). One into a
+ * directory that is no longer configured runs to its end there, so a pair is
+ * never left half swapped in, and is still joined if the directory comes back
+ * before it is done. The chain that was running is marked stale (see
+ * ensureFfmpeg) so it can't publish over — or clear the promise of — the one
+ * that replaced it. Binaries in the directory left behind are not deleted:
+ * moving away from a directory is not a verdict on what is in it.
  */
 export function reset() {
   _generation++;
