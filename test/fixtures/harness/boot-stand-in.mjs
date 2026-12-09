@@ -12,13 +12,19 @@
 //   exits             gone at once, with exit code 3
 //   dies-mid-request  ready as far as a GET can tell, and gone with exit code
 //                     3, nothing sent back, on the first request that is not
-//                     one (the harness's first is the PUT that creates a user)
+//                     one (the harness's first is the PUT that creates a user).
+//                     Ready to the harness means the server's own instance id
+//                     on /api/: this mode writes one into its config file
+//                     before it listens, as config.js does, and answers with it
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 
 const mode = process.env.HARNESS_STAND_IN;
-const { port, address } = JSON.parse(fs.readFileSync(process.argv[process.argv.indexOf('-j') + 1], 'utf8'));
+const configPath = process.argv[process.argv.indexOf('-j') + 1];
+const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+const { port, address } = config;
 
 console.log(`stand-in (${mode}): a line on stdout`);
 console.error(`stand-in (${mode}): a line on stderr`);
@@ -36,10 +42,13 @@ if (mode === 'answers-503') {
   const held = new Set();
   net.createServer((socket) => { held.add(socket); socket.on('error', () => held.delete(socket)); }).listen(port, address);
 } else if (mode === 'dies-mid-request') {
+  const instanceId = crypto.randomUUID();
+  config.discovery = { ...config.discovery, mdns: { ...config.discovery?.mdns, instanceId } };
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
   http.createServer((req, res) => {
     if (req.method !== 'GET') { process.exit(3); }
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end('{}');
+    res.end(JSON.stringify({ instanceId }));
   }).listen(port, address);
 } else {
   // never-listens: something has to keep the process alive.
