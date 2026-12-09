@@ -92,6 +92,12 @@ describe('ffmpeg-bootstrap: single-flight install across reset()', { skip: isMus
     bootstrap = await import('../../src/util/ffmpeg-bootstrap.js');
   });
 
+  // An empty default directory. After a download fails, the chain looks for a
+  // pair already in the default directory, and the real one is the checkout's
+  // bin/ffmpeg, which holds a working pair on a dev machine and in CI: that
+  // pair would resolve, and "the fake archive never installs" would read false.
+  const ensure = () => bootstrap.ensureFfmpeg({ defaultDir: path.join(tmpDir, 'no-default') });
+
   after(async () => {
     for (const t of pending) { clearTimeout(t); }
     bootstrap?.reset();
@@ -101,7 +107,7 @@ describe('ffmpeg-bootstrap: single-flight install across reset()', { skip: isMus
 
   test('concurrent callers share one download (baseline, no reset)', async () => {
     archiveHits.length = 0;
-    const results = await Promise.all([bootstrap.ensureFfmpeg(), bootstrap.ensureFfmpeg(), bootstrap.ensureFfmpeg()]);
+    const results = await Promise.all([ensure(), ensure(), ensure()]);
     assert.equal(archiveHits.length, 1, `archive fetched ${archiveHits.length}x: ${archiveHits.join(', ')}`);
     // Whatever the machine has on PATH, the outcome is one answer for all.
     assert.equal(results.length, 3);
@@ -112,13 +118,13 @@ describe('ffmpeg-bootstrap: single-flight install across reset()', { skip: isMus
     bootstrap.reset();
     archiveHits.length = 0;
 
-    const first = bootstrap.ensureFfmpeg();
+    const first = ensure();
     await waitFor(() => archiveHits.length === 1, 'the first archive request');
 
     // The soft reboot: transcode.reset() -> reset(), then the re-served
     // instance's init() -> ensureFfmpeg(), while the archive is still coming in.
     bootstrap.reset();
-    const second = bootstrap.ensureFfmpeg();
+    const second = ensure();
 
     const [r1, r2] = await Promise.all([first, second]);
     assert.equal(archiveHits.length, 1, `archive fetched ${archiveHits.length}x: ${archiveHits.join(', ')}`);
@@ -134,19 +140,19 @@ describe('ffmpeg-bootstrap: single-flight install across reset()', { skip: isMus
     archiveHits.length = 0;
     config.program.transcode.ffmpegDirectory = path.join(tmpDir, 'ffmpeg-b');
 
-    const first = bootstrap.ensureFfmpeg();
+    const first = ensure();
     await waitFor(() => archiveHits.length === 1, 'the first archive request');
 
     bootstrap.reset();
     config.program.transcode.ffmpegDirectory = path.join(tmpDir, 'ffmpeg-c');
-    const second = bootstrap.ensureFfmpeg();
+    const second = ensure();
     await waitFor(() => archiveHits.length === 2, 'the second archive request (new dir)');
 
     await Promise.all([first, second]);
     assert.equal(archiveHits.length, 2);
     // Each install staged under its own dir and cleaned up after itself.
-    assert.equal(fs.existsSync(path.join(tmpDir, 'ffmpeg-b', '.staging')), false);
-    assert.equal(fs.existsSync(path.join(tmpDir, 'ffmpeg-c', '.staging')), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'ffmpeg-b', bootstrap.STAGING_DIR_NAME)), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'ffmpeg-c', bootstrap.STAGING_DIR_NAME)), false);
   });
 
   test('callers arriving after the reset join the current chain (still one download)', async () => {
@@ -159,11 +165,11 @@ describe('ffmpeg-bootstrap: single-flight install across reset()', { skip: isMus
     archiveHits.length = 0;
     config.program.transcode.ffmpegDirectory = path.join(tmpDir, 'ffmpeg-d');
 
-    const first = bootstrap.ensureFfmpeg();
+    const first = ensure();
     await waitFor(() => archiveHits.length === 1, 'the first archive request');
     bootstrap.reset();
-    const second = bootstrap.ensureFfmpeg();
-    const third = bootstrap.ensureFfmpeg();   // joins chain 2's promise
+    const second = ensure();
+    const third = ensure();   // joins chain 2's promise
     await Promise.all([first, second, third]);
     assert.equal(archiveHits.length, 1, `archive fetched ${archiveHits.length}x: ${archiveHits.join(', ')}`);
   });

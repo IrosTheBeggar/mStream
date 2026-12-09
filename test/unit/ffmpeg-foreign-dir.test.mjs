@@ -33,6 +33,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // musl skips the download step by design, so it has no stand-in directory.
 const isMusl = process.platform === 'linux' && !(process.report?.getReport?.()?.header?.glibcVersionRuntime);
@@ -81,6 +82,29 @@ function placeRunnable(dir) {
   for (const name of ['ffmpeg', 'ffprobe']) {
     fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho "${name} version 7.1-stub Copyright (c) the test suite"\n`, { mode: 0o755 });
   }
+}
+
+// A pair that answers `-version`, on every platform: the shell stubs above,
+// or on Windows, which needs real executables, links to the checkout's own
+// pair (the one most suites rely on) when it has one.
+const REPO_FFMPEG_DIR = fileURLToPath(new URL('../../bin/ffmpeg/', import.meta.url));
+const workingPair = !isWindows
+  || (fs.existsSync(path.join(REPO_FFMPEG_DIR, FFMPEG)) && fs.existsSync(path.join(REPO_FFMPEG_DIR, FFPROBE)));
+function placeWorking(dir) {
+  if (!isWindows) { placeRunnable(dir); return; }
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of [FFMPEG, FFPROBE]) {
+    try { fs.linkSync(path.join(REPO_FFMPEG_DIR, name), path.join(dir, name)); }
+    catch { fs.copyFileSync(path.join(REPO_FFMPEG_DIR, name), path.join(dir, name)); }
+  }
+}
+
+// A second name for `target`: a junction on Windows (no privilege needed), a
+// symlink elsewhere. Removed with unlink, which takes the link only.
+function aliasOf(target, name) {
+  const alias = path.join(tmpDir, name);
+  fs.symlinkSync(target, alias, isWindows ? 'junction' : 'dir');
+  return alias;
 }
 
 function receipt(pins = { source: 'test-stale-pins' }) {
@@ -221,6 +245,108 @@ describe('ffmpeg-bootstrap: a configured directory mStream cannot use', { skip: 
 
     await Promise.all([first, second]);
     assert.equal(hits.length, 1, `archive fetched ${hits.length}x: ${hits.join(', ')}`);
+  });
+
+  // A download that fails in the configured directory would fail the same way
+  // in the default one, but a working pair the default directory already
+  // holds is used: switching the admin panel to an empty folder on an offline
+  // host used to leave no ffmpeg at all.
+  test('a failed download falls back to a working pair the default directory already holds, without a second download', { skip: !workingPair && 'no ffmpeg pair in bin/ffmpeg to link' }, async () => {
+    const { custom, standIn } = scenario('failed-download');
+    placeWorking(standIn);
+
+    const resolved = await bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+    assert.equal(hits.length, 1, `one download, into the configured directory: ${hits.join(', ')}`);
+    assert.equal(bootstrap.getResolvedSource(), 'bundled');
+    assert.equal(resolved.ffmpeg, path.join(standIn, FFMPEG));
+    assert.deepEqual(fs.readdirSync(custom), [], 'the failed download left nothing in the configured directory');
+  });
+
+  test('in that fallback an unusable pair in the default directory is neither cleared nor downloaded over', async () => {
+    const { standIn } = scenario('failed-download-unusable-default');
+    placeStubs(standIn);
+
+    await bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+    assert.equal(hits.length, 1, `no second download: ${hits.join(', ')}`);
+    assert.ok(untouched(standIn, FFMPEG) && untouched(standIn, FFPROBE), 'left for a chain that may download to refresh');
+    assert.notEqual(bootstrap.getResolvedSource(), 'bundled');
+  });
+
+  test('two spellings of one directory share one install (a symlink or junction)', async () => {
+    const { custom, standIn } = scenario('alias');
+    fs.mkdirSync(custom);
+    const alias = aliasOf(custom, 'alias-link');
+    holdMs = 800;
+    try {
+      const first = bootstrap.ensureFfmpeg({ defaultDir: standIn });
+      await waitFor(() => hits.length === 1, 'the download into the directory');
+      // The admin panel moves ffmpegDirectory to the same directory by its
+      // other name while the download runs.
+      bootstrap.reset();
+      config.program.transcode.ffmpegDirectory = alias;
+      const second = bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+      await Promise.all([first, second]);
+      assert.equal(hits.length, 1, `archive fetched ${hits.length}x: ${hits.join(', ')}`);
+    } finally {
+      fs.unlinkSync(alias);
+    }
+  });
+
+  test('on Windows the same directory in another letter case shares the install too', { skip: !isWindows && 'letter case names another directory here' }, async () => {
+    const { custom, standIn } = scenario('case-alias');
+    fs.mkdirSync(custom);
+    holdMs = 800;
+
+    const first = bootstrap.ensureFfmpeg({ defaultDir: standIn });
+    await waitFor(() => hits.length === 1, 'the download into the directory');
+    bootstrap.reset();
+    config.program.transcode.ffmpegDirectory = custom.toUpperCase();
+    const second = bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+    await Promise.all([first, second]);
+    assert.equal(hits.length, 1, `archive fetched ${hits.length}x: ${hits.join(', ')}`);
+  });
+
+  test("the default directory under another name is still mStream's own: an unusable pair there is refreshed", async () => {
+    const { standIn } = scenario('default-alias');
+    placeStubs(standIn);
+    const alias = aliasOf(standIn, 'default-alias-link');
+    config.program.transcode.ffmpegDirectory = alias;
+    try {
+      await bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+      assert.equal(hits.length, 1, `the pair was refreshed in place: ${hits.join(', ')}`);
+      assert.equal(fs.existsSync(path.join(standIn, FFMPEG)), false, 'the unusable ffmpeg was cleared for the refresh');
+    } finally {
+      fs.unlinkSync(alias);
+    }
+  });
+
+  test("a folder named .staging that is not mStream's survives an install beside it", async () => {
+    const { custom, standIn } = scenario('unrelated-staging');
+    fs.mkdirSync(path.join(custom, '.staging'), { recursive: true });
+    fs.writeFileSync(path.join(custom, '.staging', 'keep.txt'), "somebody else's");
+
+    await bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+    assert.equal(hits.length, 1, `the install ran: ${hits.join(', ')}`);
+    assert.equal(fs.readFileSync(path.join(custom, '.staging', 'keep.txt'), 'utf8'), "somebody else's");
+    assert.equal(fs.existsSync(path.join(custom, bootstrap.STAGING_DIR_NAME)), false, "mStream's own staging area is cleaned up");
+  });
+
+  test('an old .staging left in the default directory by an earlier version is cleared by an install there', async () => {
+    const { standIn } = scenario('legacy-staging');
+    config.program.transcode.ffmpegDirectory = standIn;
+    fs.mkdirSync(path.join(standIn, '.staging'), { recursive: true });
+    fs.writeFileSync(path.join(standIn, '.staging', 'archive.tmp'), 'half a download');
+
+    await bootstrap.ensureFfmpeg({ defaultDir: standIn });
+
+    assert.equal(hits.length, 1, `the install ran: ${hits.join(', ')}`);
+    assert.equal(fs.existsSync(path.join(standIn, '.staging')), false);
   });
 
   // The rest needs a pair that actually RUNS; a shell script stands in for

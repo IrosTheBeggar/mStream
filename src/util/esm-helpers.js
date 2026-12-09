@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+import { dirname, join, win32 } from 'path';
 
 export function getDirname(importMetaUrl) {
   return dirname(fileURLToPath(importMetaUrl));
@@ -116,4 +116,22 @@ export function expandHomeDir(p, homedir = os.homedir) {
     return rest ? join(homedir(), rest) : homedir();
   }
   return p;
+}
+
+// Why Windows cannot use a folder at the absolute path `p`, or null. Node
+// creates these without complaint (it writes through the \\?\ prefix, which
+// skips Win32's naming rules), and Explorer, the shell and CreateProcess then
+// cannot reach them: a name ending in a dot or a space (Win32 strips it, so
+// the name means another folder), and a reserved device name, with or without
+// an extension (CON, NUL, COM1, con.txt). Characters Windows forbids outright
+// (<>:"|?*) the filesystem refuses by itself. Pure, whatever the platform;
+// the caller decides when it applies.
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i;
+export function windowsNameProblem(p) {
+  const { root } = win32.parse(p);
+  for (const name of p.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
+    if (/[. ]$/.test(name)) { return `the folder name '${name}' ends in a dot or a space`; }
+    if (WINDOWS_DEVICE_NAME.test(name.split('.')[0].trimEnd())) { return `'${name}' is a reserved device name`; }
+  }
+  return null;
 }

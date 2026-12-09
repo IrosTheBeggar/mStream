@@ -80,8 +80,11 @@ describe('test harness: a test server cannot fetch ffmpeg', { skip: isMusl && 'm
       'the harness sets MSTREAM_FFMPEG_MIRROR: without it this is a fetch from the real upstream');
 
     await waitForLine(server, /download failed/, 'the refused download');
-    // The chain's last word comes once the install has cleared its staging.
-    await waitForLine(server, /No working ffmpeg found|Using system ffmpeg/, 'how the chain ended');
+    // The chain's last word comes once the install has cleared its staging:
+    // no ffmpeg, the system's, or the version line of a working pair the
+    // default directory already holds (the checkout's bin/ffmpeg here), which
+    // stands in for a failed download without a second one.
+    await waitForLine(server, /No working ffmpeg found|Using system ffmpeg|\] ffmpeg version /, 'how the chain ended');
     const left = fs.existsSync(ffmpegDir) ? fs.readdirSync(ffmpegDir) : [];
     assert.deepEqual(left, [], 'nothing was installed, and no staging directory is left behind');
   });

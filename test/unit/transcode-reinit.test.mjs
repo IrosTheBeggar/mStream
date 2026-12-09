@@ -53,6 +53,7 @@ let server;
 let tmpDir;
 let config;
 let transcode;
+let bootstrap;
 let logSink;
 const held = []; // one per download request: { path, release() }
 const logs = []; // every winston line, as info objects
@@ -98,6 +99,7 @@ describe('transcode.reinit(): ffmpeg resolved again from a moved directory', { s
     config = await import('../../src/state/config.js');
     await config.setup(path.join(tmpDir, 'config.json'));
     transcode = await import('../../src/api/transcode.js');
+    bootstrap = await import('../../src/util/ffmpeg-bootstrap.js');
   });
 
   after(async () => {
@@ -168,8 +170,8 @@ describe('transcode.reinit(): ffmpeg resolved again from a moved directory', { s
     assert.equal(transcode.isResolving(), false);
     assert.equal(verdicts().length, 1, `the current init reported once: ${JSON.stringify(verdicts())}`);
     // Each install staged inside its own directory and cleaned up after itself.
-    assert.equal(fs.existsSync(path.join(first, '.staging')), false);
-    assert.equal(fs.existsSync(path.join(second, '.staging')), false);
+    assert.equal(fs.existsSync(path.join(first, bootstrap.STAGING_DIR_NAME)), false);
+    assert.equal(fs.existsSync(path.join(second, bootstrap.STAGING_DIR_NAME)), false);
   });
 
   test('callers arriving while an init runs join it', async () => {

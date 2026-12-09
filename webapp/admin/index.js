@@ -265,18 +265,37 @@ const ADMINDATA = (() => {
   // While the server is still resolving ffmpeg (`resolving`: a probe, or a
   // download into a directory with no ffmpeg in it, which takes minutes) the
   // card re-reads every 2 s, so it shows the outcome without a reload. One
-  // timer at a time, however many callers.
+  // timer at a time, however many callers. A read that fails says nothing
+  // about the resolution, so it is followed by another, a little later.
   let transcodePoll = null;
+  // Told once, with the settled state, when `resolving` clears.
+  let transcodeSettled = null;
+  const followTranscode = (ms) => {
+    if (transcodePoll) { return; }
+    transcodePoll = setTimeout(() => { transcodePoll = null; module.getTranscodeParams(); }, ms);
+  };
   module.applyTranscodeParams = (data) => {
     Object.keys(data).forEach(key => {
       Vue.set(module.transcodeParams, key, data[key]);
     });
     module.transcodeParamsUpdated.ts = Date.now();
-    if (data.resolving === true && !transcodePoll) {
-      transcodePoll = setTimeout(() => { transcodePoll = null; module.getTranscodeParams(); }, 2000);
+    if (data.resolving === true) {
+      followTranscode(2000);
+      return;
+    }
+    const settled = transcodeSettled;
+    transcodeSettled = null;
+    if (settled) { settled(module.transcodeParams); }
+  };
+  module.whenTranscodeSettles = (callback) => {
+    if (module.transcodeParams.resolving === true) {
+      transcodeSettled = callback;
+    } else {
+      callback(module.transcodeParams);
     }
   };
 
+  // Resolves true once the card holds the server's current state.
   module.getTranscodeParams = async () => {
     try {
       const res = await API.axios({
@@ -284,9 +303,12 @@ const ADMINDATA = (() => {
         url: `${API.url()}/api/v1/admin/transcode`
       });
       module.applyTranscodeParams(res.data);
+      return true;
     } catch (err) {
       console.error('failed to load transcode params', err);
       module.transcodeParamsUpdated.ts = Date.now();
+      if (module.transcodeParams.resolving === true) { followTranscode(5000); }
+      return false;
     }
   }
 
@@ -3740,6 +3762,16 @@ const infoView = Vue.component('info-view', {
   }
 });
 
+// True when the ffmpeg in use is a binary in a folder other than the one
+// configured: the default folder standing in (GET /api/v1/admin/transcode).
+// The server builds ffmpegPath by joining the configured folder and the
+// binary's name, so the folder part compares as written.
+function ffmpegStandsIn(params) {
+  if (params.ffmpegSource !== 'bundled' || !params.ffmpegPath || !params.ffmpegDirectory) { return false; }
+  const folder = params.ffmpegPath.replace(/[\\/][^\\/]*$/, '');
+  return folder !== params.ffmpegDirectory.replace(/[\\/]+$/, '');
+}
+
 const transcodeView = Vue.component('transcode-view', {
   data() {
     return {
@@ -3817,6 +3849,7 @@ const transcodeView = Vue.component('transcode-view', {
                     <td colspan="2">
                       <b>{{ t('admin.transcode.inUse') }}</b> <span style="word-break: break-all;">{{params.ffmpegPath}}</span>
                       <span v-if="params.ffmpegSource === 'system'" class="grey-text">({{ t('admin.transcode.systemPath') }})</span>
+                      <span v-else-if="standingIn" class="grey-text">({{ t('admin.transcode.standingIn') }})</span>
                     </td>
                   </tr>
                   <tr>
@@ -3844,6 +3877,13 @@ const transcodeView = Vue.component('transcode-view', {
         </div>
       </div>
     </div>`,
+  computed: {
+    // mStream's own build in its default folder, standing in for a
+    // configured folder it could not use or could not download into.
+    standingIn: function() {
+      return ffmpegStandsIn(this.params);
+    }
+  },
   methods: {
     changeCodec: function() {
       modVM.currentViewModal = 'edit-transcode-codec-modal';
@@ -3888,8 +3928,8 @@ const transcodeView = Vue.component('transcode-view', {
         });
         // The POST answers 200 whether or not ffmpeg came out of it (the
         // server log has why not), so ask what the server has now.
-        await ADMINDATA.getTranscodeParams();
-        if (ADMINDATA.transcodeParams.downloaded !== true) { throw new Error('ffmpeg still unavailable'); }
+        const current = await ADMINDATA.getTranscodeParams();
+        if (!current || ADMINDATA.transcodeParams.downloaded !== true) { throw new Error('ffmpeg still unavailable'); }
         iziToast.success({
           title: t('admin.transcode.ffmpegDownloaded'),
           position: 'topCenter',
@@ -10818,11 +10858,27 @@ const editFfmpegDirectoryModal = Vue.component('edit-ffmpeg-directory-modal', {
         });
         ADMINDATA.applyTranscodeParams(res.data);
         M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        if (res.data.changed === false) {
+          iziToast.info({ title: t('admin.transcode.alreadyInUse'), position: 'topCenter', timeout: 3500 });
+          return;
+        }
         iziToast.success({
           title: t('admin.settings.updated'),
           message: res.data.resolving === true ? escHtml(t('admin.transcode.resolving')) : '',
           position: 'topCenter',
           timeout: 3500
+        });
+        // Then what came of it, once the server has settled: a download into
+        // an empty folder can fail, and the card alone would only say false.
+        ADMINDATA.whenTranscodeSettles((state) => {
+          const folder = escHtml(state.ffmpegDirectory);
+          if (state.downloaded !== true) {
+            iziToast.error({ title: t('admin.transcode.noFfmpeg'), message: t('admin.transcode.noFfmpegDetail', { folder }), position: 'topCenter', timeout: 10000 });
+          } else if (state.ffmpegSource === 'system' || ffmpegStandsIn(state)) {
+            iziToast.warning({ title: t('admin.transcode.notFromFolder'), message: t('admin.transcode.notFromFolderDetail', { folder, binary: escHtml(state.ffmpegPath) }), position: 'topCenter', timeout: 10000 });
+          } else {
+            iziToast.success({ title: t('admin.transcode.ffmpegReady'), message: escHtml(state.ffmpegPath), position: 'topCenter', timeout: 4000 });
+          }
         });
       } catch (err) {
         // The server says what is wrong with the path (not absolute, not a

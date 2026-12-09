@@ -43,7 +43,16 @@ install instead. That covers a directory holding binaries mStream did not
 install and cannot run (older than ffmpeg 6, or only half the pair — never
 deleted, never installed over) and one it would have to install into but
 cannot write to. A YunoHost install is both: `ffmpegDirectory` is `/usr/bin`,
-which holds Debian 12's ffmpeg 5 and is read-only for the service.
+which holds Debian 12's ffmpeg 5 and is read-only for the service. A download
+that merely fails in the configured directory is not tried again in the
+default one, but a working pair the default directory already holds is used.
+
+An install builds in a `.mstream-ffmpeg-staging` folder inside its target and
+renames the verified pair into place. The name is mStream's own because the
+target can be any folder an admin picks, and the install clears whatever sits
+at that path first; versions before it used `.staging`, which is now cleared
+only in the default directory. The swap never replaces a pair that mStream did
+not install, even one copied in while the download was running.
 
 Air-gapped hosts: `MSTREAM_FFMPEG_MIRROR` replaces the download base with a
 flat namespace (the BtbN archive under its pinned file name; the macOS

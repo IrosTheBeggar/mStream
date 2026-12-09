@@ -146,7 +146,7 @@ describe('ffmpeg-bootstrap: pruned pin → latest-release fallback', { skip }, (
 
   test('a pruned pin (404) falls back to the latest stable-branch build, verified against its checksums', async () => {
     const dir = config.program.transcode.ffmpegDirectory;
-    await bootstrap.ensureFfmpeg();
+    await bootstrap.ensureFfmpeg({ defaultDir: path.join(tmpDir, 'no-default') });
     assert.equal(count(`/${pinnedFile}`), 1, `pinned asset fetched: ${hits.join(', ')}`);
     assert.equal(count('/latest/checksums.sha256'), 1, `checksums fetched: ${hits.join(', ')}`);
     assert.equal(count(`/latest/ffmpeg-n9.0-latest-${plat}-gpl-9.0.${ext}`), 1, `stable-branch asset fetched: ${hits.join(', ')}`);
@@ -154,12 +154,12 @@ describe('ffmpeg-bootstrap: pruned pin → latest-release fallback', { skip }, (
     // The bytes verified, then the extractor choked on them: nothing installed.
     assert.notEqual(bootstrap.getResolvedSource(), 'bundled');
     assert.equal(fs.existsSync(path.join(dir, '.fetched.json')), false, 'no receipt for a failed install');
-    assert.equal(fs.existsSync(path.join(dir, '.staging')), false, 'staging cleaned up');
+    assert.equal(fs.existsSync(path.join(dir, bootstrap.STAGING_DIR_NAME)), false, 'staging cleaned up');
   });
 
   test('a fallback whose digest never matches is retried once, then refused', async () => {
     sumsMatch = false;
-    await bootstrap.ensureFfmpeg();
+    await bootstrap.ensureFfmpeg({ defaultDir: path.join(tmpDir, 'no-default') });
     assert.equal(count('/latest/checksums.sha256'), 2, `checksums re-read once: ${hits.join(', ')}`);
     assert.equal(count(`/latest/ffmpeg-n9.0-latest-${plat}-gpl-9.0.${ext}`), 2, `asset fetched twice: ${hits.join(', ')}`);
     assert.notEqual(bootstrap.getResolvedSource(), 'bundled');
@@ -167,7 +167,7 @@ describe('ffmpeg-bootstrap: pruned pin → latest-release fallback', { skip }, (
 
   test('a non-404 failure of the pinned asset does NOT fall back', async () => {
     pinnedStatus = 500;
-    await bootstrap.ensureFfmpeg();
+    await bootstrap.ensureFfmpeg({ defaultDir: path.join(tmpDir, 'no-default') });
     assert.equal(count(`/${pinnedFile}`), 1);
     assert.equal(hits.filter((h) => h.startsWith('/latest/')).length, 0, `latest must stay untouched: ${hits.join(', ')}`);
     assert.notEqual(bootstrap.getResolvedSource(), 'bundled');

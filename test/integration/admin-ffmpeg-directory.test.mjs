@@ -8,9 +8,15 @@
  * The change is live: saved to the config file, then ffmpeg is resolved again
  * from the new directory without a soft reboot, and the POST answers before
  * that settles (`resolving: true`; the panel polls GET). A path that is not
- * absolute, is a file, or cannot be created is a 400 and nothing is saved.
- * Any directory is accepted, one holding binaries mStream did not install
- * included: they are used as they are and never written next to.
+ * absolute, is a file, cannot be created, or (on Windows) has a name Windows
+ * cannot use is a 400 and nothing is saved; a change that cannot be saved
+ * takes back the directories it created. Any directory is accepted, one
+ * holding binaries mStream did not install included: they are used as they
+ * are and never written next to. A download into an empty directory that
+ * fails leaves the default directory's pair standing in. The default
+ * directory itself is saved as no setting. (That changes run one at a time is
+ * shown in test/unit/ffmpeg-directory-edit.test.mjs, where the interleaving
+ * can be controlled.)
  *
  * Also here: a configured ffmpegDirectory that cannot be created no longer
  * stops the server at boot (config.setup() used to exit on it); mStream's
@@ -176,13 +182,64 @@ describe('POST /api/v1/admin/transcode/ffmpeg-directory', { timeout: 300000 }, (
     assert.ok(fs.statSync(dir).isDirectory(), 'created');
     assert.equal(savedDirectory(), dir);
 
-    // Nothing to probe there, and the download is refused (NO_DOWNLOADS_ENV):
-    // whatever the system PATH has decides the rest, so only that it settles
-    // and that nothing was left in the directory is asserted.
+    // Nothing to probe there, and the download is refused (NO_DOWNLOADS_ENV).
+    // The default directory's pair (the checkout's) stands in for it, with no
+    // second download; without one, the system PATH decides.
     const state = await admin.settled();
     assert.equal(state.ffmpegDirectory, dir);
-    assert.notEqual(state.ffmpegSource, 'bundled');
+    if (repoPairPresent) {
+      assert.equal(state.downloaded, true);
+      assert.equal(state.ffmpegSource, 'bundled');
+      assert.equal(state.ffmpegPath, path.join(original, `ffmpeg${exe}`), 'the default directory stands in');
+    } else {
+      assert.notEqual(state.ffmpegSource, 'bundled');
+    }
     assert.deepEqual(fs.readdirSync(dir), [], 'no staging or partial download left behind');
+  });
+
+  test('on Windows a name Windows cannot use is refused, and nothing is created', { skip: !isWindows && 'these names are ordinary here' }, async () => {
+    const names = ['dotted.', 'spaced ', 'CON', 'nul.txt'];
+    for (const name of names) {
+      const r = await admin.post({ ffmpegDirectory: path.join(server.tmpDir, name, 'ffmpeg') });
+      assert.equal(r.status, 400, `${JSON.stringify(name)} -> ${r.status} ${JSON.stringify(r.body)}`);
+      assert.match(r.body.error, /Windows cannot use it/);
+    }
+    const refused = new Set(names.map((n) => n.toLowerCase()));
+    const made = fs.readdirSync(server.tmpDir).filter((n) => refused.has(n.toLowerCase()));
+    assert.deepEqual(made, [], 'no such folder was made');
+  });
+
+  test('on Windows the current directory in another letter case is no change', { skip: !isWindows && 'letter case names another directory here' }, async () => {
+    const dir = path.join(server.tmpDir, 'Case-Dir');
+    assert.equal((await admin.post({ ffmpegDirectory: dir })).body.changed, true);
+    await admin.settled();
+    const again = await admin.post({ ffmpegDirectory: dir.toUpperCase() });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.changed, false);
+    assert.equal(savedDirectory(), dir, 'the spelling saved first stays');
+  });
+
+  test('a change that cannot be saved takes back the directories it created', async () => {
+    const before = (await admin.get()).ffmpegDirectory;
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-ffmpeg-unsaved-'));
+    const target = path.join(outside, 'nested', 'ffmpeg');
+    // The config file turned into a directory: the save cannot read it.
+    fs.renameSync(configPath, `${configPath}.aside`);
+    fs.mkdirSync(configPath);
+    let r;
+    try {
+      r = await admin.post({ ffmpegDirectory: target });
+    } finally {
+      fs.rmdirSync(configPath);
+      fs.renameSync(`${configPath}.aside`, configPath);
+    }
+    try {
+      assert.ok(r.status >= 500, `the save failed: ${r.status} ${JSON.stringify(r.body)}`);
+      assert.deepEqual(fs.readdirSync(outside), [], 'both levels it made are gone');
+      assert.equal((await admin.get()).ffmpegDirectory, before, 'nothing changed');
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   test('a directory holding a pair mStream did not install: used as it is, nothing written beside it', { skip: !pairAvailable && 'no ffmpeg.exe/ffprobe.exe in bin/ffmpeg to link' }, async () => {
@@ -215,13 +272,13 @@ describe('POST /api/v1/admin/transcode/ffmpeg-directory', { timeout: 300000 }, (
     assert.equal(savedDirectory(), state.ffmpegDirectory);
   });
 
-  test('back to where it started', async () => {
+  test('back to where it started: the default directory, saved as no setting', async () => {
     const r = await admin.post({ ffmpegDirectory: original });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.changed, true);
     const state = await admin.settled();
     assert.equal(state.ffmpegDirectory, original);
-    assert.equal(savedDirectory(), original);
+    assert.equal(savedDirectory(), undefined, 'the key is gone again, so the config follows the data directory');
     if (repoPairPresent) {
       assert.equal(state.downloaded, true);
       assert.equal(state.ffmpegPath, path.join(original, `ffmpeg${exe}`));

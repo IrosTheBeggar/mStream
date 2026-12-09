@@ -9373,14 +9373,21 @@ paths:
 
         Any directory is accepted. A pair of ffmpeg 6 or newer in it is used
         as it is; binaries mStream did not install are never updated,
-        replaced or deleted. With no pair, mStream downloads its own build
+        replaced or deleted, not even a pair copied in while mStream is
+        downloading there. With no pair, mStream downloads its own build
         into it. When it cannot use the directory (binaries it cannot run,
-        or no way to write to it), its default directory stands in, and
-        `ffmpegPath` says so.
+        or no way to write to it), its default directory takes the
+        install; when the download fails, a working pair the default
+        directory already holds is used. `ffmpegPath` says which binary is
+        in use either way.
 
         `~` expands to the server's home directory. A directory that does
-        not exist yet is created. A path that is not absolute, names a
-        file, or cannot be created is a 400 and nothing is saved.
+        not exist yet is created, and removed again if the change cannot be
+        saved. A path that is not absolute, names a file, or cannot be
+        created is a 400 and nothing is saved; so, on Windows, is a folder
+        name Windows cannot use (one ending in a dot or a space, or a
+        reserved device name such as `CON`). Choosing the default directory
+        removes the setting from the config file.
       requestBody:
         required: true
         content:
@@ -9401,7 +9408,7 @@ paths:
                   - type: object
                     properties:
                       changed: { type: boolean, description: "False when the directory was already the configured one: nothing was saved or resolved again." }
-        "400": { description: "Not an absolute path to a directory mStream can create, or a malformed body." }
+        "400": { description: "Not an absolute path to a directory mStream can create (on Windows, also a folder name Windows cannot use), or a malformed body." }
         "403": { description: "Not an admin." }
         "405": { $ref: "#/components/responses/AdminLocked" }
 

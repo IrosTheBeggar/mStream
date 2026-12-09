@@ -5,6 +5,7 @@ import * as auth from './auth.js';
 import * as config from '../state/config.js';
 import * as mStreamServer from '../server.js';
 import * as transcode from '../api/transcode.js';
+import { dirIdentity, defaultFfmpegDir } from './ffmpeg-bootstrap.js';
 import * as dbQueue from '../db/task-queue.js';
 import * as logger from '../logger.js';
 import * as db from '../db/manager.js';
@@ -1010,24 +1011,36 @@ export async function editAutoUpdate(val) {
 // directory with no ffmpeg in it means a download that can take minutes (the
 // panel follows it through GET /api/v1/admin/transcode).
 //
-// Changes run one at a time. Each is a save and then an in-memory write, and
-// two interleaved could leave the config file naming one directory while the
-// running server resolves the other. `dir` has been checked by the caller: an
-// absolute path to a directory that exists.
+// Changes run one at a time, each deciding "unchanged" against the one before
+// it. Run side by side, a change back to the current directory could look
+// unchanged while another change was still saving, and answer `changed:
+// false` for a directory that was then replaced. `dir` has been checked by
+// the caller: an absolute path to a directory that exists.
+//
+// The same directory spelled differently (case on Windows, a symlink) is no
+// change (dirIdentity). The default directory is stored as no setting at all,
+// so the config keeps following dataRoot if that ever moves (a relocated
+// portable install).
 let ffmpegDirectoryChange = Promise.resolve();
 
 export function editFfmpegDirectory(dir) {
   const run = ffmpegDirectoryChange.then(async () => {
     const previous = config.program.transcode.ffmpegDirectory;
-    if (previous && path.resolve(previous) === path.resolve(dir)) { return { changed: false }; }
+    if (previous && dirIdentity(previous) === dirIdentity(dir)) { return { changed: false }; }
+    const isDefault = dirIdentity(dir) === dirIdentity(defaultFfmpegDir());
+    const next = isDefault ? defaultFfmpegDir() : dir;
     const loadConfig = await loadFile(config.configFile);
-    if (!loadConfig.transcode) { loadConfig.transcode = {}; }
-    loadConfig.transcode.ffmpegDirectory = dir;
+    if (isDefault) {
+      if (loadConfig.transcode) { delete loadConfig.transcode.ffmpegDirectory; }
+    } else {
+      if (!loadConfig.transcode) { loadConfig.transcode = {}; }
+      loadConfig.transcode.ffmpegDirectory = dir;
+    }
     await saveFile(loadConfig, config.configFile);
-    config.program.transcode.ffmpegDirectory = dir;
-    winston.info(`[admin] transcode.ffmpegDirectory changed from ${previous} to ${dir}: resolving ffmpeg again`);
+    config.program.transcode.ffmpegDirectory = next;
+    winston.info(`[admin] transcode.ffmpegDirectory changed from ${previous} to ${next}${isDefault ? ' (the default)' : ''}: resolving ffmpeg again`);
     transcode.reinit().catch((err) => {
-      winston.error(`[admin] ffmpeg could not be resolved from ${dir}`, { stack: err });
+      winston.error(`[admin] ffmpeg could not be resolved from ${next}`, { stack: err });
     });
     return { changed: true };
   });
