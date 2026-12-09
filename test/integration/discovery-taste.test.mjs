@@ -168,6 +168,14 @@ function readHashes(srv) {
 }
 
 const DAY = 24 * 60 * 60 * 1000;
+// This process's clock and the server's disagree: on Windows each process
+// counts on from the coarse system time it last read (at its first
+// Date.now(), then once a minute), so the two can be a whole timer tick
+// apart (up to ~16 ms; 12 ms measured). A play that must land on one side
+// of a time the SERVER stamped is placed this far from it, never a few
+// milliseconds. The ingest takes a start up to 5 minutes ahead of the
+// server's clock (FUTURE_SKEW_MS, src/stats/ingest.js).
+const CLOCK_MARGIN = 60 * 1000;
 let playSeq = 0;
 const play = (filePath, ago, outcome, playedMs, durationMs) => ({
   id: `taste-${++playSeq}`, filePath, startedAt: new Date(Date.now() - ago).toISOString(),
@@ -546,8 +554,12 @@ describe('discovery taste: seeds', () => {
     const reset = await call(server, 'POST', '/api/v1/stats/reset', { scope: 'history' }, tokens.hal);
     assert.equal(reset.status, 200, JSON.stringify(reset.body));
     // A counted skip: no seed in the log (its latest event is a skip), but a
-    // counter bumped after the reset marker.
-    await postPlays(server, tokens.hal, [play(P.orbit, 0, 'skipped', 40000, 200000)]);
+    // counter bumped after the reset marker. The marker is the server's
+    // "now", and counterSeeds keeps last_played >= it to the millisecond: a
+    // play stamped with this process's "now" lands before it whenever this
+    // clock runs a few ms behind the server's (about one run in seven on an
+    // idle Windows machine). So the play starts CLOCK_MARGIN ahead.
+    await postPlays(server, tokens.hal, [play(P.orbit, -CLOCK_MARGIN, 'skipped', 40000, 200000)]);
     const r = await taste('hal', { sources: ['library'] });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.seedSource, 'counters');
