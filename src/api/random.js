@@ -32,10 +32,20 @@
 // negative seeds (`lessLike` / `lessLikeVectors`, the "less like this"
 // section below). Songs within the negative threshold of ANY negative are
 // ranked behind the clean ones in every candidate query and in
-// finalisePick — never removed — sitting behind the BPM/key tier, with
+// choosePick — never removed — sitting behind the BPM/key tier, with
 // only the just-served window (the last few picks, like a skip or not)
 // ranking after them, so a skip can steer a session but can never empty
 // its pool or add a way for a pick to 400.
+//
+// The other soft term is the MIX-INS (`mixFrequentlyPlayed` /
+// `mixRecentlyAdded`, the "Mix-ins" section below) — the negatives' mirror
+// image, and weaker still: a share of the picks, set by each weight, puts
+// the songs of one pool (the caller's most played, or the newest additions)
+// FIRST among candidates that are otherwise equally good. A mix-in ranks
+// below everything else here, the cooldown included, so it never changes
+// which songs are in scope, which waterfall step wins, a pick's BPM/key
+// tier, or whether a song repeats — it only decides which of the equally
+// good fresh songs plays.
 //
 // The `ignoreList` the client round-trips holds the last-served TRACK
 // IDS (newest last). Pre-rework lists held candidate-set INDICES, which
@@ -439,7 +449,7 @@ export function classifyRow(row, opts) {
 // rows before unknown-tag rows before known-wrong rows — and a single
 // pick takes the best row present, exactly as the old best-tier-only
 // filter did. Input order carries the fresh-before-cooled, oldest-repeat-
-// first priority (see finalisePick), which the stable sort preserves
+// first priority (see choosePick), which the stable sort preserves
 // within a tier.
 export function rankByTier(rows, opts) {
   const tierOf = tierClassifier(opts);
@@ -457,7 +467,7 @@ export function rankByTier(rows, opts) {
 // request constraints (`bpmRanges` / `musicalKeys`), or null when there is
 // no BPM/key constraint to rank on. The Camelot expansion is paid once
 // here, so the waterfall builds it once per pick for its repeat top-up
-// (see cleanCount), which must read the same tiers finalisePick serves by.
+// (see cleanCount), which must read the same tiers choosePick serves by.
 function tierClassifier(opts) {
   const haveBpm = Array.isArray(opts.bpmRanges) && opts.bpmRanges.length > 0;
   const haveKey = Array.isArray(opts.musicalKeys) && opts.musicalKeys.length > 0;
@@ -469,7 +479,7 @@ function tierClassifier(opts) {
 }
 
 // SQL twin of classifyRow, built against the ORIGINAL request constraints
-// (exactly what the JS rankByTier call in finalisePick classifies with —
+// (exactly what the JS rankByTier call in choosePick classifies with —
 // tight ranges + expanded key names). Used as the leading ORDER BY term of
 // every bounded waterfall query: rows sort best-tier-first before the
 // RANDOM() tiebreak, so a LIMIT-sized pool provably contains the best tier
@@ -558,7 +568,7 @@ function runWaterfallQuery(d, baseSql, baseParams, filterOpts, bounded) {
   // SQL first, and when that alone leaves the step short of `limit` fresh
   // rows (with one song asked: empty), the SAME step retries without it so
   // cooldown exhaustion falls back to repeats WITHIN this step's
-  // constraints (matching finalisePick's fallback). The fresh rows stay in
+  // constraints (matching choosePick's fallback). The fresh rows stay in
   // front of the merged result so the repeats only fill what's left.
   //
   // The retry is skipped for artist-cooldown-ENFORCING steps
@@ -576,18 +586,23 @@ function runWaterfallQuery(d, baseSql, baseParams, filterOpts, bounded) {
   // (`tierOf`, see cleanCount): a best tier whose fresh rows are all like
   // a skip still fetches the repeats that are not, however many clean rows
   // a worse tier holds (tier > not like a skip > fresh > oldest repeat,
-  // see finalisePick).
+  // see choosePick).
   //
   // A top-up only the skips asked for — the fresh rows alone fill `limit`,
   // so without negatives there would be none — leaves out the songs just
-  // served (`justServed`, finalisePick's window). The tier ranks above
+  // served (`justServed`, choosePick's window). The tier ranks above
   // that window, so one of them in a better tier than every fresh row
   // would come back first, and a skip would make the DJ play the song it
   // just played again; when the window holds every cooled song, nothing
   // is left to fetch. Fresh rows short of `limit` fetch every repeat, as
   // they do without negatives.
-  const { ignoreIds, justServed, allowRepeatRetry, tierOrder, tierOf, limit, lessLike } = bounded;
-  const orderBy = 'ORDER BY ' + [tierOrder?.expr, lessLike ? 'll' : null, 'RANDOM()'].filter(Boolean).join(', ');
+  //
+  // A mix-in pick (`mix`) adds the `mx` result column (0 = in the pool this
+  // pick is steered toward) as the last term before RANDOM(): pool songs
+  // lead their own tier and like-a-skip class and nothing else moves — the
+  // top-up rules above read the rows exactly as they do without it.
+  const { ignoreIds, justServed, allowRepeatRetry, tierOrder, tierOf, limit, lessLike, mix } = bounded;
+  const orderBy = 'ORDER BY ' + [tierOrder?.expr, lessLike ? 'll' : null, mix ? 'mx' : null, 'RANDOM()'].filter(Boolean).join(', ');
   const tierParams = tierOrder ? tierOrder.params : [];
   const attempt = (excludeIds) => {
     const exclude = excludeIds.length > 0
@@ -799,7 +814,7 @@ function buildSonicPool(req, body, negHashes = null, conflictGuard = true) {
 // stable and the echo equals the value used.
 //
 // SOFT, never a filter: like-a-skip rows sort LAST (the `ll` column in
-// every candidate query, then finalisePick's ranking) and are still
+// every candidate query, then choosePick's ranking) and are still
 // served when nothing else is left. So negatives never empty a pool, never
 // add a 400 and never produce the sonic "similarity range" error — a
 // session that skipped half its library still plays. The skip ranks below
@@ -808,7 +823,7 @@ function buildSonicPool(req, body, negHashes = null, conflictGuard = true) {
 // waterfall's FIRST non-empty step wins exactly as it does without
 // negatives — a tighter step whose rows are all like a skip beats a more
 // relaxed step's clean rows, and the pick is flagged in the echo — while
-// within the winning step, and in simple mode, finalisePick ranks a repeat
+// within the winning step, and in simple mode, choosePick ranks a repeat
 // that is not like a skip ahead of a fresh song that is. The one exception
 // is the songs served in the last few picks — the newest max(limit × 5, 8)
 // entries of the ignoreList (RECENT_PICKS_BATCHES / RECENT_PICKS_MIN) —
@@ -834,7 +849,12 @@ function buildSonicPool(req, body, negHashes = null, conflictGuard = true) {
 // between passes so eight cold skips do not block the event loop for the
 // whole batch — after the positive seed's own checks, so a bad positive
 // fails before any pass is paid for.
-export const AUTO_DJ_GENERATION = 1;
+//
+// AUTO_DJ_GENERATION is what `features.autoDj` (GET /api), the ping and
+// /federation/health report: 1 = the negative seeds above, 2 = the mix-ins
+// as well (`mixFrequentlyPlayed` / `mixRecentlyAdded`). The route's schema
+// is strict, so a client reads it before sending either set of keys.
+export const AUTO_DJ_GENERATION = 2;
 export const LESS_LIKE_MAX = 8;
 export const LESS_LIKE_CACHE_MAX = 64;
 const LESS_LIKE_FLOOR = 0.80;
@@ -847,7 +867,7 @@ let lessLikeColdInPick = 0;
 
 // With negatives in play, how many of the newest ignoreList entries count
 // as "just served": max(limit × RECENT_PICKS_BATCHES, RECENT_PICKS_MIN).
-// Those rank behind every fresh song of their tier in finalisePick, like a
+// Those rank behind every fresh song of their tier in choosePick, like a
 // skip or not, and among themselves oldest first; older repeats not like a
 // skip keep ranking ahead of fresh songs that are. The window is counted
 // in list entries, and the list also holds picks the client REJECTED
@@ -877,7 +897,7 @@ export const RECENT_PICKS_BATCHES = 5;
 
 // Where the just-served window starts in `sent` (the ignoreList ids, newest
 // last): that entry and every newer one. 0 or below when the window holds
-// the whole list. finalisePick ranks by it, and the waterfall's repeat
+// the whole list. choosePick ranks by it, and the waterfall's repeat
 // top-up leaves those songs out when only the skips asked for it.
 function justServedFrom(sent, limit) {
   return sent.length - Math.max(limit * RECENT_PICKS_BATCHES, RECENT_PICKS_MIN);
@@ -1070,7 +1090,7 @@ function pickLimitFrom(body) {
 // SAME candidate set: the fresh rows first, then whatever the retry added
 // (all cooled — a first query that came back short of `limit` rows already
 // returned every fresh row in scope, see PICK_LIMIT_MAX). Order matters:
-// finalisePick hands out the front of the list, so repeats only ever fill
+// choosePick hands out the front of the list, so repeats only ever fill
 // what fresh rows couldn't.
 function mergeRows(fresh, more) {
   const seen = new Set(fresh.map((r) => r.id));
@@ -1089,7 +1109,7 @@ function mergeRows(fresh, more) {
 // waterfall's tierClassifier; null in simple mode and without BPM/key
 // constraints, where every row shares one tier). A pool whose best-tier
 // fresh rows are all like a skip still fetches the repeats, because
-// finalisePick ranks the tier first and, within it, a repeat that is not
+// choosePick ranks the tier first and, within it, a repeat that is not
 // like a skip ahead of a fresh song that is; a clean song in a worse tier
 // is served after both, so it never stands in for them.
 function cleanCount(rows, active, tierOf = null) {
@@ -1104,20 +1124,239 @@ function cleanCount(rows, active, tierOf = null) {
   return n;
 }
 
-export function runRandomSongs(req, body) {
-  return pickSongs(req, body, true);
+// ── Mix-ins (frequently played / recently added) ────────────────────────────
+//
+// `mixFrequentlyPlayed` and `mixRecentlyAdded` are WEIGHTS, 0..1: the share
+// of the picks that is steered toward that pool. Each of the request's
+// `limit` slots rolls once — frequently played with probability
+// `mixFrequentlyPlayed`, recently added with `mixRecentlyAdded`, a plain
+// pick otherwise — so 0.25 means about one song in four. Two weights that
+// add up to more than 1 are scaled down to share every slot between them.
+//
+// The pools:
+//   • frequently played — the caller's MIX_FREQUENT_POOL most-played songs
+//     (user_metadata.play_count, the Most Played list's own source) among
+//     the libraries the request covers. Per-user, so a caller with no user
+//     id (a federation key) has none and the weight is applied as 0.
+//   • recently added — every song added within MIX_RECENT_DAYS of the
+//     NEWEST song in the libraries the request covers (tracks.created_at,
+//     the Recently Added list's order). Measured from the newest song
+//     rather than from today, so the pool is "the latest additions" however
+//     long ago they were made, and a whole batch added together is in or
+//     out as one. A library scanned in one go is all "recent": the pool is
+//     then everything and the mix-in changes nothing, which is the truth.
+//
+// SOFT, and the weakest term there is: a steered slot ranks its pool's
+// songs FIRST among candidates that tie on everything else — the `mx`
+// result column (0 = in the pool), ordered after the tier and the
+// like-a-skip column and before RANDOM(), then the same tiebreak in
+// choosePick. Full priority: hard filters > waterfall step > BPM/key tier >
+// not just served > not like a skip > fresh > in the slot's pool > random.
+// So a mix-in never widens or narrows the scope, never changes the step
+// that wins or a pick's tier, never brings back a song in the cooldown —
+// a pool whose songs were all served recently simply stops steering until
+// they age out of the ignoreList, which is also what keeps a small pool
+// (one new album) from being played on a loop — and never adds a 400. A
+// slot whose pool has nothing to offer is a plain pick.
+//
+// A steered slot is its own candidate query (the ORDER BY differs), so a
+// request is served as up to three picks made one after another — the
+// frequently-played slots, the recently-added slots, the plain slots —
+// each seeing the ones before it as just served and never handing a song
+// out twice, then laid out in slot order. A request whose every slot rolled
+// plain is ONE pick with exactly the SQL it has without the keys.
+export const MIX_FREQUENT_POOL = 100;
+export const MIX_RECENT_DAYS = 30;
+export const MIX_SOURCES = ['frequentlyPlayed', 'recentlyAdded'];
+
+// The slot roll's randomness — Math.random, swappable so a test can pin
+// which slots are steered.
+let mixRng = Math.random;
+export function setMixRngForTests(fn) {
+  mixRng = typeof fn === 'function' ? fn : Math.random;
 }
 
-// The pick. `conflictGuard` is buildSonicPool's: on when runRandomSongs
-// calls, off for the one re-run `exhausted` below makes when a guarded
-// centroid's request found nothing in scope.
-function pickSongs(req, body, conflictGuard) {
+// The weights as applied, or null when the body asks for no mix-in at all
+// (no echo, and the request is served exactly as it always was). Clamped
+// for internal callers that bypass Joi; rounded to 4 decimals so the echo
+// equals the value rolled with.
+export function mixWeights(req, body) {
+  const weight = (x) => (typeof x === 'number' && Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0);
+  const asked = [weight(body.mixFrequentlyPlayed), weight(body.mixRecentlyAdded)];
+  if (asked[0] === 0 && asked[1] === 0) { return null; }
+  // Play counts are per-user (the same rule as minRating below).
+  let frequentlyPlayed = req.user?.id ? asked[0] : 0;
+  let recentlyAdded = asked[1];
+  const sum = frequentlyPlayed + recentlyAdded;
+  if (sum > 1) { frequentlyPlayed /= sum; recentlyAdded /= sum; }
+  const round = (x) => Math.round(x * 1e4) / 1e4;
+  return { frequentlyPlayed: round(frequentlyPlayed), recentlyAdded: round(recentlyAdded) };
+}
+
+// One entry per slot: the pool that slot is steered toward, or null for a
+// plain pick. Exported for tests.
+export function mixSlots(limit, weights, rng = Math.random) {
+  const slots = [];
+  for (let i = 0; i < limit; i++) {
+    const u = rng();
+    if (u < weights.frequentlyPlayed) { slots.push('frequentlyPlayed'); }
+    else if (u < weights.frequentlyPlayed + weights.recentlyAdded) { slots.push('recentlyAdded'); }
+    else { slots.push(null); }
+  }
+  return slots;
+}
+
+// A pool as the candidate queries take it: the `mx` result column (0 = in
+// the pool) and the one value it binds. null when the pool is empty — the
+// caller has played nothing in scope, or the scope holds no dated song.
+//
+// Frequently played walks the caller's rows in play-count order straight
+// off idx_user_metadata_user_playcount and stops at the pool size; a row
+// counts only when its hash still resolves to a track in scope (the two
+// disjoint hash probes of db.js userStatRows), so songs since deleted, or
+// in a library this request leaves out, don't take up places. The hashes
+// bind as one JSON array, like the sonic pool.
+//
+// Recently added needs one number, the cutoff: with every library in scope
+// MAX(created_at) is a single probe of idx_tracks_created_at; a partial
+// scope reads its own libraries' rows for it.
+//
+// Measured at 100k tracks and 20k played rows, median of 31 picks: a plain
+// pick 12 ms; steered toward recently added 15 ms, frequently played 17 ms;
+// a batch of four split between both (three picks) 35 ms against 12 ms
+// plain. A caller scoped to 90% of the library pays the scope's MAX: 34 ms
+// for a recently-added pick against 14 ms plain. The worst case for the
+// play-count walk — 20k played rows, none of them in scope, so it never
+// reaches its LIMIT — is 32 ms against 5 ms. All once per pick, and only
+// for the slots that rolled a pool.
+function resolveMixPool(d, req, body, source) {
+  const filter = libraryFilter(req.user, body.ignoreVPaths);
+  const scoped = !filter.coversAllLibraries;
+
+  if (source === 'frequentlyPlayed') {
+    if (!req.user?.id) { return null; }
+    const scope = scoped ? ` AND ${filter.clause}` : '';
+    const scopeParams = scoped ? filter.params : [];
+    const rows = d.prepare(`
+      SELECT um.track_hash AS hash
+        FROM user_metadata um INDEXED BY idx_user_metadata_user_playcount
+       WHERE um.user_id = ? AND um.play_count > 0
+         AND (EXISTS (SELECT 1 FROM tracks t INDEXED BY idx_tracks_audio_hash
+                       WHERE t.audio_hash = um.track_hash${scope})
+           OR EXISTS (SELECT 1 FROM tracks t INDEXED BY idx_tracks_hash
+                       WHERE t.file_hash = um.track_hash AND t.audio_hash IS NULL${scope}))
+       ORDER BY um.play_count DESC
+       LIMIT ${MIX_FREQUENT_POOL}
+    `).all(req.user.id, ...scopeParams, ...scopeParams);
+    if (rows.length === 0) { return null; }
+    return {
+      column: ', CASE WHEN COALESCE(t.audio_hash, t.file_hash) IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END AS mx',
+      param: JSON.stringify(rows.map((r) => r.hash)),
+    };
+  }
+
+  const row = d.prepare(
+    `SELECT MAX(t.created_at) AS newest FROM tracks t${scoped ? ` WHERE ${filter.clause}` : ''}`
+  ).get(...(scoped ? filter.params : []));
+  if (!row || !row.newest) { return null; }
+  const { cutoff } = d.prepare(`SELECT datetime(?, '-${MIX_RECENT_DAYS} days') AS cutoff`).get(row.newest);
+  // created_at is SQLite's own datetime text; a value it cannot read (it
+  // answers NULL) has no window to measure.
+  if (!cutoff) { return null; }
+  return {
+    column: ', CASE WHEN t.created_at >= ? THEN 0 ELSE 1 END AS mx',
+    param: cutoff,
+  };
+}
+
+// The ignoreList after serving `pickedIds`: move-to-end, newest last, no
+// duplicate of any pick. `cap` trims it to the cooldown ceiling — what the
+// answer carries; the list threaded between a mixed request's picks stays
+// whole, so every one of them sees the cooldown the client sent.
+function advanceIgnore(sent, pickedIds, cap = true) {
+  const pickedSet = new Set(pickedIds);
+  const next = sent.filter((id) => !pickedSet.has(id));
+  next.push(...pickedIds);
+  if (cap) { while (next.length > IGNORE_COOLDOWN_MAX) { next.shift(); } }
+  return next;
+}
+
+export function runRandomSongs(req, body) {
+  const weights = mixWeights(req, body);
+  if (!weights) {
+    const part = pickSongs(req, body);
+    return renderPick(req, body, part.picked.map((row) => ({ row, part, source: null })), part);
+  }
+
+  const d = db.getDB();
+  if (!d) { throw new WebError('Database not ready', 400); }
+
+  // Roll the slots, then resolve only the pools the roll needs. A pool with
+  // nothing in it hands its slots back to the plain pick.
+  const slots = mixSlots(pickLimitFrom(body), weights, mixRng);
+  const pools = {};
+  for (const source of MIX_SOURCES) {
+    if (!slots.includes(source)) { continue; }
+    pools[source] = resolveMixPool(d, req, body, source);
+    if (!pools[source]) {
+      for (let i = 0; i < slots.length; i++) { if (slots[i] === source) { slots[i] = null; } }
+    }
+  }
+
+  // One pick per group of slots, steered ones first. Each sees the songs
+  // the earlier ones chose at the end of its ignoreList (so they are "just
+  // served" to it) and can never choose one of them again (`taken`); only
+  // the first can find the scope empty, so only it may answer the 400.
+  const taken = new Set();
+  const parts = [];
+  const queues = new Map();
+  let ignoreList = ignoreIdsFrom(body);
+  for (const source of [...MIX_SOURCES, null]) {
+    const take = slots.filter((s) => s === source).length;
+    if (take === 0) { continue; }
+    const part = pickSongs(req, { ...body, ignoreList }, {
+      mix: source ? pools[source] : null, take, taken, soft: parts.length > 0,
+    });
+    parts.push(part);
+    queues.set(source, part.picked.map((row) => ({ row, part, source })));
+    const ids = part.picked.map((r) => r.id);
+    for (const id of ids) { taken.add(id); }
+    ignoreList = advanceIgnore(ignoreList, ids, false);
+  }
+
+  // Slot order: a slot whose group came up short is simply left out.
+  const entries = [];
+  for (const source of slots) {
+    const entry = queues.get(source).shift();
+    if (entry) { entries.push(entry); }
+  }
+  return renderPick(req, body, entries, parts[0], weights);
+}
+
+// One pick. `opts`:
+//   • conflictGuard — buildSonicPool's: on by default, off for the one
+//     re-run `exhausted` below makes when a guarded centroid's request
+//     found nothing in scope.
+//   • mix   — the pool this pick is steered toward (resolveMixPool), or
+//             null for a plain pick.
+//   • take  — how many songs to choose; the request's `limit` by default.
+//             A mixed request asks for its slots a group at a time, and
+//             `limit` keeps sizing the just-served window either way.
+//   • taken — ids an earlier pick of the same request already chose: they
+//             are the newest entries of this pick's ignoreList, and are
+//             never chosen again.
+//   • soft  — nothing in scope is an empty pick, not the 400 (a later pick
+//             of a mixed request, whose first pick already answered it).
+// Returns { picked, sonic, lessLike }: the chosen candidate rows, best
+// first, and the context renderPick builds the echoes from.
+function pickSongs(req, body, opts = {}) {
+  const { conflictGuard = true, mix = null, taken = null, soft = false } = opts;
   const d = db.getDB();
   if (!d) { throw new WebError('Database not ready', 400); }
 
   // Batch size — every bounded query's top-up rule and the final pick
   // honour it (see the header comment).
-  const limit = pickLimitFrom(body);
+  const limit = opts.take ?? pickLimitFrom(body);
 
   // Negatives resolve first — they never throw, and the sonic pool's
   // conflict guard needs their path hashes. Their cosine passes run AFTER
@@ -1137,9 +1376,11 @@ function pickSongs(req, body, conflictGuard) {
   // without them would have — so the pick runs once more with the guard
   // off (the positives win, the clashing negatives are ignored and counted)
   // rather than answer a 400 the negatives created. Everything else is the
-  // same 400 as always: a filter nothing in scope meets.
+  // same 400 as always: a filter nothing in scope meets (`soft`: an empty
+  // pick instead, see the options above).
   const exhausted = () => {
-    if (sonic && sonic.guarded) { return pickSongs(req, body, false); }
+    if (sonic && sonic.guarded) { return pickSongs(req, body, { ...opts, conflictGuard: false }); }
+    if (soft) { return { picked: [], sonic, lessLike }; }
     throw new WebError(sonic
       ? 'No songs within the similarity range match criteria'
       : 'No songs that match criteria', 400);
@@ -1268,23 +1509,39 @@ function pickSongs(req, body, conflictGuard) {
   // WHERE and carries each one's selected columns through the sorter —
   // so the old full trackQuery row (t.* plus the artists / albums /
   // libraries / user_metadata joins) was paid per in-scope track, per
-  // step. finalisePick hydrates just the winners through trackQuery
+  // step. renderPick hydrates just the winners through trackQuery
   // (still without its whole-table `tg_agg` genre aggregation — see
   // trackQuery's note), so the wire shape is unchanged.
   //
   // With negatives, a fourth column `ll` (1 = like a skip) joins the
   // select: the ORDER BY alias that ranks those rows last, and what
-  // finalisePick reads to keep them last. Its json_each placeholder is
+  // choosePick reads to keep them last. Its json_each placeholder is
   // lexically the FIRST in the statement — ahead of the rating join's user
   // id and every WHERE parameter — so its value is unshifted onto the
   // params right here, immediately before the SQL is built. (Plan: a
   // non-correlated LIST SUBQUERY over json_each, the outer loop stays the
   // tracks scan; pinned by test/db/autodj-less-like.test.mjs.)
+  //
+  // A mix-in pick adds `mx` (0 = in the pool it is steered toward, see the
+  // mix-ins section) after it, the same way: its one value binds right
+  // behind the `ll` JSON, so it is unshifted first.
   const llColumn = ll
     ? ', CASE WHEN COALESCE(t.audio_hash, t.file_hash) IN (SELECT value FROM json_each(?)) THEN 1 ELSE 0 END AS ll'
     : '';
+  if (mix) { baseParams.unshift(mix.param); }
   if (ll) { baseParams.unshift(ll.json); }
-  const baseSql = `SELECT t.id, t.bpm, t.musical_key${llColumn} FROM tracks t${ratingJoin} WHERE ${baseConditions.join(' AND ')}`;
+  const baseSql = `SELECT t.id, t.bpm, t.musical_key${llColumn}${mix ? mix.column : ''} FROM tracks t${ratingJoin} WHERE ${baseConditions.join(' AND ')}`;
+
+  // How many of this pick's own ignoreList entries count as just served:
+  // the request's window (sized by its `limit`, whatever this pick takes)
+  // plus the songs an earlier pick of the same request chose, which sit
+  // behind it at the end of the list.
+  const justServedStart = (sent) => justServedFrom(sent, pickLimitFrom(body)) - (taken ? taken.size : 0);
+  const chosen = (rows, tierOpts) => ({
+    picked: choosePick(rows, body, tierOpts, { take: limit, taken, justServedStart }),
+    sonic,
+    lessLike,
+  });
 
   // Decide which waterfall steps fire.
   const hasBpm = (Array.isArray(body.bpmRanges) && body.bpmRanges.length > 0)
@@ -1306,7 +1563,7 @@ function pickSongs(req, body, conflictGuard) {
     // ids in SQL and let SQLite keep only a small random pool. The whole
     // in-scope library is never materialised into JS.
     const ignoreIds = ignoreIdsFrom(body);
-    const orderBy = ll ? 'ORDER BY ll, RANDOM()' : 'ORDER BY RANDOM()';
+    const orderBy = 'ORDER BY ' + [ll ? 'll' : null, mix ? 'mx' : null, 'RANDOM()'].filter(Boolean).join(', ');
     const bounded = (excludeIgnored) => {
       const exclude = excludeIgnored && ignoreIds.length > 0
         ? ` AND t.id NOT IN (${ignoreIds.map(() => '?').join(',')})`
@@ -1326,7 +1583,7 @@ function pickSongs(req, body, conflictGuard) {
       rows = mergeRows(rows, bounded(false));
     }
     if (rows.length === 0) { return exhausted(); }
-    return finalisePick(req, rows, body, sonic, null, lessLike);
+    return chosen(rows, null);
   }
 
   // Helper: build the constraint object passed to runWaterfallQuery.
@@ -1482,7 +1739,7 @@ function pickSongs(req, body, conflictGuard) {
   const ignoreSet = new Set(ignoreIds);
   // The songs just served, which a top-up only the skips asked for leaves
   // out (see runWaterfallQuery) — likewise only read with negatives.
-  const justServed = ll ? ignoreIds.slice(Math.max(0, justServedFrom(ignoreIds, limit))) : [];
+  const justServed = ll ? ignoreIds.slice(Math.max(0, justServedStart(ignoreIds))) : [];
 
   let rows = [];
   for (const step of steps) {
@@ -1499,7 +1756,7 @@ function pickSongs(req, body, conflictGuard) {
     // the drop-cooldown pool below instead restores real variety
     // (id-fresh tracks by cooled artists). The drop-cooldown step
     // always exists when ignoreArtists is set, and it accepts
-    // all-cooled rows (finalisePick then repeats), so the session
+    // all-cooled rows (choosePick then repeats), so the session
     // still never stalls.
     const enforcesCooldown = Array.isArray(opts.ignoreArtists) && opts.ignoreArtists.length > 0;
     // The sonic pool constrains EVERY step via the base conditions — the
@@ -1508,7 +1765,7 @@ function pickSongs(req, body, conflictGuard) {
     // step).
     const candidate = runWaterfallQuery(
       d, baseSql, baseParams, opts,
-      { ignoreIds, justServed, allowRepeatRetry: !enforcesCooldown, tierOrder, tierOf, limit, lessLike: !!ll },
+      { ignoreIds, justServed, allowRepeatRetry: !enforcesCooldown, tierOrder, tierOf, limit, lessLike: !!ll, mix: !!mix },
     );
     if (candidate.length === 0) { continue; }
     if (enforcesCooldown && candidate.every((r) => ignoreSet.has(r.id))) { continue; }
@@ -1517,7 +1774,7 @@ function pickSongs(req, body, conflictGuard) {
     // holds one that is not. The step is the request's hard word (its
     // filters, its artist constraints, its BPM/key tier) and the skip is
     // advice, ranked below it — like-a-skip rows go to the back of THIS
-    // step (ORDER BY ll, then finalisePick) and the echo flags the pick.
+    // step (ORDER BY ll, then choosePick) and the echo flags the pick.
     // Advancing past the step would trade an in-range song for an
     // off-range one, and a batch would then carry a tail its head's
     // constraint does not cover.
@@ -1527,18 +1784,17 @@ function pickSongs(req, body, conflictGuard) {
 
   if (rows.length === 0) { return exhausted(); }
 
-  // Ranked against the ORIGINAL request constraints inside finalisePick,
+  // Ranked against the ORIGINAL request constraints inside choosePick,
   // so that even after the chain drops the SQL filter, in-range rows are
   // served first.
-  return finalisePick(req, rows, body, sonic, {
+  return chosen(rows, {
     bpmRanges: body.bpmRanges,
     musicalKeys: body.musicalKeys,
-  }, lessLike);
+  });
 }
 
-// Turn the winning candidate rows into the response: the first `limit`
-// rows in priority order, the advanced cooldown, (sonic mode) the picks'
-// similarities, and (negatives sent) the less-like echo.
+// Choose from the winning candidate rows: the first `take` of them in
+// priority order. renderPick turns the chosen rows into the response.
 //
 // Priority: tier > not just served > not like a skip > fresh > oldest
 // repeat. The cooldown is soft — best-effort variety — while the tier
@@ -1575,14 +1831,24 @@ function pickSongs(req, body, conflictGuard) {
 // `rows` ends in RANDOM(), so while fresh rows remain the front of the
 // ordering is a uniform sample and a single pick is as random as it ever
 // was.
-function finalisePick(req, rows, body, sonic, tierOpts = null, lessLike = null) {
-  const limit = pickLimitFrom(body);
+//
+// A mix-in pick adds one last tiebreak, below all of that: among FRESH
+// rows of one band, the pool's (`mx` 0) come first. Repeats never reach
+// it — each has its own place in the ignoreList — so a mix-in cannot bring
+// a served song back early; and since it sorts under the band and the
+// tier, it cannot trade a better pick for a pool song either.
+//
+// `taken` (a mixed request's earlier picks) are dropped AFTER the ranking:
+// they stay in the candidate rows as the cooled songs they are, so the
+// step that wins and its top-up are the ones a request for these slots
+// alone would get, and a batch still never holds a song twice.
+function choosePick(rows, body, tierOpts, { take, taken, justServedStart }) {
   const sent = ignoreIdsFrom(body);
   // Each cooled id's place in the list, newest last (a duplicate keeps
   // its newest place).
   const servedAt = new Map(sent.map((id, i) => [id, i]));
   // The first "just served" place: this one and every newer entry.
-  const recentFrom = justServedFrom(sent, limit);
+  const recentFrom = justServedStart(sent);
   // The band (see above). `ll` is undefined without negatives, so the
   // like-a-skip bands are then empty and only fresh / older / just-served
   // remain — the plain fresh-then-oldest-repeat order.
@@ -1596,18 +1862,29 @@ function finalisePick(req, rows, body, sonic, tierOpts = null, lessLike = null) 
   // their query (RANDOM()) order; then the tier ranking — also stable — on
   // top of the whole.
   let ordered = [...rows].sort((a, b) => (band(a) - band(b))
-    || ((servedAt.get(a.id) ?? -1) - (servedAt.get(b.id) ?? -1)));
+    || ((servedAt.get(a.id) ?? -1) - (servedAt.get(b.id) ?? -1))
+    || ((a.mx ?? 0) - (b.mx ?? 0)));
   if (tierOpts) { ordered = rankByTier(ordered, tierOpts); }
-  const picked = ordered.slice(0, limit);
+  if (taken && taken.size > 0) { ordered = ordered.filter((r) => !taken.has(r.id)); }
+  return ordered.slice(0, take);
+}
 
+// Turn the chosen rows into the response: the songs, the advanced cooldown,
+// (sonic mode) the picks' similarities, (negatives sent) the less-like echo
+// and (a mix-in weight sent) the mix-in echo.
+//
+// `entries` are the chosen rows in serving order, each with the pick it
+// came from (`part`: that pick's sonic pool and negatives) and the pool its
+// slot was steered toward (`source`, null for a plain slot). `head` is the
+// request's first pick — the one the echoes' request-wide numbers are read
+// from. `body` is the request as sent, so the cooldown advances from the
+// client's own list whatever was threaded between a mixed request's picks.
+function renderPick(req, body, entries, head, mixWeightsUsed = null) {
   // Move-to-end + trim: newest last, bounded, no duplicate of any pick.
   // Stale entries (deleted tracks, a pre-rework index-based list) age
   // out through the cap as new picks append.
-  const pickedIds = picked.map((r) => r.id);
-  const pickedSet = new Set(pickedIds);
-  const nextIgnore = sent.filter((id) => !pickedSet.has(id));
-  nextIgnore.push(...pickedIds);
-  while (nextIgnore.length > IGNORE_COOLDOWN_MAX) { nextIgnore.shift(); }
+  const pickedIds = entries.map((e) => e.row.id);
+  const nextIgnore = advanceIgnore(ignoreIdsFrom(body), pickedIds);
 
   // Hydrate the winners: the candidate queries carried only id / bpm /
   // musical_key, so the full trackQuery row (the shape the candidate
@@ -1623,7 +1900,10 @@ function finalisePick(req, rows, body, sonic, tierOpts = null, lessLike = null) 
     ).all(...(req.user?.id ? [req.user.id] : []), ...pickedIds);
     for (const row of hydrated) { full.set(row.id, row); }
   }
-  const songRows = pickedIds.map((id) => full.get(id)).filter(Boolean);
+  // The entries that are still there to serve — every echo below is built
+  // from these, so each stays aligned with `songs`.
+  const served = entries.filter((e) => full.has(e.row.id));
+  const songRows = served.map((e) => full.get(e.row.id));
 
   // Enrich each picked row with `genres_concat` so renderMetadataObj
   // emits a populated `metadata.genres` field. trackQuery above skips
@@ -1645,15 +1925,19 @@ function finalisePick(req, rows, body, sonic, tierOpts = null, lessLike = null) 
   // range at all (before the other filters cut it down further).
   // `similarities` is aligned with `songs`; `similarity` stays the first
   // song's value so single-pick callers keep reading one number.
-  if (sonic) {
-    const similarities = songRows.map((row) => {
+  if (head.sonic) {
+    // Each song against the centroid of the pick that chose it (one and
+    // the same for every pick of a request, unless the conflict guard gave
+    // way part-way through a mixed one).
+    const similarities = songRows.map((row, i) => {
+      const { sonic } = served[i].part;
       const s = sim.similarityToHash(sonic.index, sonic.seedVec, row.audio_hash || row.file_hash);
       return s === null ? null : Math.round(s * 10000) / 10000;
     });
     out.sonic = {
       similarity: similarities[0],
       similarities,
-      poolSize: sonic.allowed.size,
+      poolSize: head.sonic.allowed.size,
     };
   }
 
@@ -1661,13 +1945,24 @@ function finalisePick(req, rows, body, sonic, tierOpts = null, lessLike = null) 
   // were ignored, the threshold used, and one flag per served song saying
   // whether it is like a skip — aligned with `songs` (built from the
   // hydrated rows, so a winner deleted before hydration drops out of both).
-  if (lessLike) {
-    const likeIds = new Set(picked.filter((r) => r.ll).map((r) => r.id));
+  if (head.lessLike) {
     out.lessLike = {
-      used: lessLike.used,
-      ignored: lessLike.ignored,
-      threshold: lessLike.threshold,
-      avoided: songRows.map((row) => likeIds.has(row.id)),
+      used: head.lessLike.used,
+      ignored: head.lessLike.ignored,
+      threshold: head.lessLike.threshold,
+      avoided: served.map((e) => !!e.row.ll),
+    };
+  }
+
+  // A mix-in weight sent: the shares the slots were rolled with (0 for a
+  // pool this caller cannot have), and per served song the pool its slot
+  // was steered into — set only when the song really is in that pool, so a
+  // steered slot that found nothing better than a plain pick reads null,
+  // like a plain slot.
+  if (mixWeightsUsed) {
+    out.mixIn = {
+      ...mixWeightsUsed,
+      sources: served.map((e) => (e.source && e.row.mx === 0 ? e.source : null)),
     };
   }
 
@@ -1850,6 +2145,17 @@ export function setup(mstream) {
       lessLike: Joi.array().items(Joi.string()).min(1).max(LESS_LIKE_MAX).optional(),
       lessLikeVectors: Joi.array().items(Joi.string().base64()).min(1).max(LESS_LIKE_MAX).optional(),
       lessLikeModelId: Joi.string().optional(),
+      // Mix-ins (see the mix-ins section above) — each a WEIGHT, 0..1: the
+      // share of the picks steered toward that pool. 0, like leaving the
+      // key out, is off, so a client can send a stored zero.
+      //   • mixFrequentlyPlayed: the caller's most-played songs. Per-user:
+      //                          applied as 0 for a caller with no user id.
+      //   • mixRecentlyAdded:    the latest additions to the libraries in
+      //                          scope.
+      // Soft in every way: they order equally good candidates and nothing
+      // else, so no value of either can cause a 400.
+      mixFrequentlyPlayed: Joi.number().min(0).max(1).optional(),
+      mixRecentlyAdded: Joi.number().min(0).max(1).optional(),
       // One seed form or the other, never both — they would disagree.
       // Each form carries its own required peers; `.and()` can't express that
       // (it would demand the peers of BOTH forms at once), so this is .with()
