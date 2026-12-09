@@ -971,8 +971,6 @@ const schema = Joi.object({
   discovery: discoveryOptions.default(discoveryOptions.validate({}).value),
   torrent: torrentOptions.default(torrentOptions.validate({}).value),
   multiroom: multiroomOptions.default(multiroomOptions.validate({}).value),
-  autoBootServerAudio: Joi.boolean().default(false),
-  rustPlayerPort: Joi.number().integer().min(1).max(65535).default(3333),
   // true  - trust X-Forwarded-For header for client IP address
   // false - default behavior
   trustProxy: Joi.boolean().default(false),
@@ -1072,6 +1070,32 @@ export async function setup(configFileArg) {
       winston.warn(`[config] The Subsonic API was removed in mStream 6.26 (see docs/subsonic-deprecation.md); `
         + `dropping ${stale.join(', ')} from the config file. Subsonic clients can no longer connect `
         + 'to this server — the first-party mStream apps are the supported clients.');
+      await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
+    }
+  }
+
+  // Server Audio was removed (docs/multiroom-plan.md, section 6): its
+  // engine, the /server-remote page and /api/v1/server-playback. Two of its
+  // settings can sit in an existing config file:
+  //   autoBootServerAudio — its on/off switch
+  //   rustPlayerPort      — the loopback port its engine listened on
+  // Both are inert (validation runs with allowUnknown). They are removed
+  // from the file and the result persisted, so the notice appears exactly
+  // once: a warning for an operator who had it switched on, because a page
+  // they used is gone, and an info line for everybody else. ("On" as the
+  // schema it had read it: `true`, and "true" in quotes as well.)
+  {
+    const gone = [];
+    const wasOn = Joi.boolean().validate(programData.autoBootServerAudio).value === true;
+    if (programData.autoBootServerAudio !== undefined) {
+      gone.push(wasOn ? 'autoBootServerAudio=true' : 'autoBootServerAudio');
+      delete programData.autoBootServerAudio;
+    }
+    if (programData.rustPlayerPort !== undefined) { gone.push('rustPlayerPort'); delete programData.rustPlayerPort; }
+    if (gone.length > 0) {
+      const msg = `[config] Server Audio was removed from mStream; dropping ${gone.join(', ')} from the config file. `
+        + 'The /server-remote page and /api/v1/server-playback are gone with it.';
+      if (wasOn) { winston.warn(msg); } else { winston.info(msg); }
       await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
     }
   }

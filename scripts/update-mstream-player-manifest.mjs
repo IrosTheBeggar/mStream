@@ -18,10 +18,10 @@
 // terminal mstream-player-<plat>-<arch>[.exe] and the desktop
 // mstream-player-desktop-<plat>-<arch>[.exe], each under its own file-name
 // key (scripts/mstream-player-asset.mjs; bundles stage the desktop one, the
-// runtime fetch reads the terminal one) — then DOWNLOADS each one to verify
+// fetch script reads the terminal one) — then DOWNLOADS each one to verify
 // its sha256 against the release manifest and to measure its byte size (the
 // release manifest carries no sizes; the committed pin does, so the bundler
-// and the runtime fetch can cap and cross-check downloads). Nothing is
+// and the fetch script can cap and cross-check downloads). Nothing is
 // pinned unverified.
 //
 // The release must be PUBLISHED — draft assets have no public URLs, which is

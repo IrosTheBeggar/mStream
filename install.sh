@@ -63,7 +63,7 @@ esac
 
 # Linux: glibc or musl? The glibc bundles cannot exec on Alpine/musl; the
 # static musl bundles run anywhere but ship no desktop launcher and no
-# server-audio sidecar, so they are only picked when they are the ones that
+# player, so they are only picked when they are the ones that
 # will actually run. Decide POSITIVELY for glibc first: a glibc box that has
 # the `musl` package installed (musl-tools for Rust/Go cross builds, Arch's
 # musl) carries /lib/ld-musl-*.so.1 too, and picking musl there installs a

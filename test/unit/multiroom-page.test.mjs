@@ -128,7 +128,7 @@ describe('rewriteIndexForGroup, against the real index.html', () => {
 
   test('everything else is as it was, and the files the page names are there', () => {
     // What this page hides is hidden by the group player's own style sheet: the markup stays.
-    for (const panel of ['autoDjPanel', 'setupTranscodePanel', 'setupServerAudioPanel']) {
+    for (const panel of ['autoDjPanel', 'setupTranscodePanel']) {
       assert.ok(out.includes(`changeView(${panel}`), `${panel}'s sidebar item must survive the rewrite`);
     }
     assert.equal(rewriteIndexForGroup('<html></html>', 'default'), '<html></html>', 'no anchors, no change');
@@ -182,7 +182,7 @@ describe('the player\'s own page (index.html as it is)', () => {
     assert.match(m, /document\.getElementById\('nav-speakers'\)\?\.classList\.toggle\('super-hide', MSTREAMAPI\.currentServer\.multiroom < 1\);/);
     // The live playlist replaces the queue as the page opens. On a group's
     // page the queue is the server's and shared: it must not be read there.
-    assert.match(m, /if \(\(typeof serverAudioMode === 'undefined' \|\| serverAudioMode !== true\) && typeof groupMode === 'undefined'\) \{\s*VUEPLAYERCORE\.livePlaylist\.name = localStorage\.getItem\('live-playlist-auto-start'\)/);
+    assert.match(m, /if \(typeof groupMode === 'undefined'\) \{\s*VUEPLAYERCORE\.livePlaylist\.name = localStorage\.getItem\('live-playlist-auto-start'\)/);
   });
 });
 

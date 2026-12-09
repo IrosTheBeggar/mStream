@@ -13,9 +13,9 @@
 // same server. That is audio the group plays to every speaker at once, not
 // a player of this page's own.
 //
-// Not in group mode, as on the server-audio page before it: Auto DJ,
-// ReplayGain, playback speed, the visualizer, the live playlist, and a
-// track of a connected server (the engine plays this server's library).
+// Not in group mode: Auto DJ, ReplayGain, playback speed, the visualizer,
+// the live playlist, and a track of a connected server (the engine plays
+// this server's library).
 
 const MSTREAMPLAYER = (() => {
   const core = MULTIROOMCORE;
@@ -786,13 +786,12 @@ const MSTREAMPLAYER = (() => {
   // ── what this page does not show ──────────────────────────────────────
   //
   // Hidden by a style sheet put in while the page is still being read, so
-  // that nothing flashes: the sidebar's Server Audio, Auto DJ and Transcode, the
+  // that nothing flashes: the sidebar's Auto DJ and Transcode, the
   // player bar's Auto DJ switch, the visualizer, ReplayGain, playback speed
   // and the live playlist. The server only swaps the scripts
   // (src/api/multiroom-page.js).
   const hideCSS = document.createElement('style');
   hideCSS.textContent =
-    '[onclick*="setupServerAudioPanel"],' +
     '[onclick*="autoDjPanel"],' +
     '[onclick*="setupTranscodePanel"]' +
     '{ display: none !important; }' +

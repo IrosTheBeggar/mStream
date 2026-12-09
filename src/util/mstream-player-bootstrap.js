@@ -1,12 +1,22 @@
 /**
  * mstream-player-bootstrap.js
  *
- * Fetches the prebuilt mstream-player binary (the server-audio engine, née
- * rust-server-audio) on first use, with SHA256 verification against a
- * manifest COMMITTED to this repo. The player's source and releases live in
- * their own repo — IrosTheBeggar/mstream-terminal-player — whose CI attaches
- * the platform binaries to each versioned release; the in-tree crate this
- * replaces was a stale 0.1.0 fork of that living project.
+ * Fetches the prebuilt mstream-player binary, with SHA256 verification
+ * against a manifest COMMITTED to this repo. The player's source and releases
+ * live in their own repo — IrosTheBeggar/mstream-terminal-player — whose CI
+ * attaches the platform binaries to each versioned release; the in-tree crate
+ * this replaces (rust-server-audio) was a stale 0.1.0 fork of that living
+ * project.
+ *
+ * WHO ASKS. The binary is the terminal setup wizard, the Quick Connect page
+ * and the desktop player. It was also Server Audio's engine, and Server Audio
+ * was what fetched it on first use; Server Audio is gone (docs/multiroom-plan.md,
+ * section 6), so nothing in the server calls ensurePlayer() at the moment.
+ * The fetch is still reached by hand (scripts/fetch-mstream-player.mjs), the
+ * binary bundles stage the player at build time (scripts/build-bun.mjs), and
+ * multiroom's server speaker is to be the next caller (plan, section 5.3).
+ * What the server uses of this module today is installedPlayerPath() and
+ * playerLoadableHere(), for the line about the wizard at boot.
  *
  * The mechanics — token-validated pins, a derived URL, the size cap, the
  * hash check, the execution probe, the rename-aside swap, the receipt, the
@@ -27,18 +37,16 @@
  *     without our install receipt) are never overwritten or second-guessed —
  *     the receipt's absence IS the marker that a human put the file there;
  *     only what this module installed itself is refreshed when the manifest
- *     moves on. A dev cargo build of the player repo wins before this module
- *     is consulted at all (see src/state/server-audio.js findRustBinary()).
+ *     moves on.
  *   - The probe: `--version` is clap's built-in one-shot — print
  *     "mstream-player X.Y.Z" and exit, with no audio device, no sockets, no
  *     config. That matters: the engine opens the audio device eagerly in
  *     serve mode, so a /status-style probe would fail on every headless host
  *     that most needs the fetch path.
  *
- * There is no musl build of the player (server audio is opt-in and needs a
- * sound device — not an Alpine-container feature). On musl hosts the key
- * carries a -musl suffix, the manifest lookup finds nothing, and server
- * audio is simply unavailable there: the engine is the only backend.
+ * There is no musl build of the player (it plays through a sound device —
+ * not an Alpine-container feature). On musl hosts the key carries a -musl
+ * suffix and the manifest lookup finds nothing: no player there.
  *
  * MSTREAM_PLAYER_BASE overrides the derived URL's BASE (sha256 pins still
  * apply) for air-gapped mirrors and the unit tests' loopback server.
@@ -60,11 +68,11 @@ const player = createPinnedBinary({
     scratchDir: false,
   },
   noun: 'player',
-  unpublishedMeans: 'server audio is unavailable here',
+  unpublishedMeans: 'the terminal player is unavailable here',
 });
 
 // The manifest is keyed by the full binary filename, so there is zero mapping
-// logic to drift between this module and the resolver in server-audio.js.
+// logic to drift between this module and whoever looks the binary up.
 // It is always the TERMINAL name (mstream-player-<plat>-<arch>[.exe]): the
 // manifest also pins the desktop family (mstream-player-desktop-*), which
 // only the binary bundles stage (scripts/build-bun.mjs); this fetch looks
@@ -128,11 +136,11 @@ export function playerLoadableHere() {
  *   - absent + manifest has an entry → downloaded, verified, probed,
  *     installed.
  *   - absent + no manifest entry for this platform (musl hosts today) →
- *     null; server audio is unavailable there.
+ *     null; there is no player there.
  *
- * Throws on download/verification/probe failures — the caller
- * (src/state/server-audio.js boot()) logs what that means and leaves
- * server audio off. `probe` is injectable for the unit tests.
+ * Throws on download/verification/probe failures — the caller says what
+ * that means for what it wanted the player for. `probe` is injectable for
+ * the unit tests.
  */
 export const ensurePlayer = player.ensure;
 

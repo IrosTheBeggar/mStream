@@ -251,7 +251,6 @@ try {
   await check('GET /db/waveform for /private/ → 403 access denied (own catch, unchanged)', () => call('GET', `/api/v1/db/waveform?filepath=${encodeURIComponent('/private/secret.mp3')}`, undefined, bobJwt), 403, b => b.error === 'access denied');
   await check('GET /transcode/private/secret.mp3 → 404 file not found (own catch, unchanged)', () => call('GET', '/transcode/private/secret.mp3', undefined, bobJwt), 404, b => b.error === 'file not found');
   await check('GET /torrent/preflight?path=/private/x → 200 with reason = the access message', () => call('GET', `/api/v1/torrent/preflight?path=${encodeURIComponent('/private/x')}`, undefined, bobJwt), 200, b => b.reason === ACCESS('private'));
-  await check('POST /server-playback/play (admin, ungranted file) → 400 with the message (own catch)', () => call('POST', '/api/v1/server-playback/play', { file: '/private/secret.mp3' }, adminJwt), 400, b => b.error === ACCESS('private'));
 
   // ── E. rate-song ────────────────────────────────────────────────────
   section('POST /api/v1/db/rate-song applies the caller\'s library access');

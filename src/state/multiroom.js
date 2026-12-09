@@ -14,7 +14,7 @@
 // request starts it; it then stays up until the server stops or reboots. An
 // install that never uses multiroom never pays for it.
 //
-// SHAPE: the same as server-audio.js and discovery-p2p.js. Module-level state
+// SHAPE: the same as discovery-p2p.js. Module-level state
 // behind createController(deps) so the unit tests can drive it with a fake
 // spawner; one start in flight shared by concurrent callers; a stop generation
 // that a start re-checks, so a stop() landing mid-start wins; and per-spawn
@@ -53,8 +53,8 @@ export const STABLE_AFTER_MS = 60000;
 export const MAIN_LAG_WARN_MS = 1000;
 
 // Every way of not getting an answer means the same thing to a caller: the
-// engine is not there. One typed 503, as server-audio.js does it, so a route
-// can tell "engine down" from "bad request" by type instead of by message.
+// engine is not there. One typed 503, so a route can tell "engine down" from
+// "bad request" by type instead of by message.
 function unavailable(message) {
   return new WebError(message, 503);
 }

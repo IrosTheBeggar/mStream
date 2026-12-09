@@ -1,6 +1,8 @@
 /**
- * mstream-player-bootstrap: fetch-on-first-use of the player binary from the
- * player repo's release assets, verified against the COMMITTED manifest.
+ * mstream-player-bootstrap: the fetch of the player binary from the player
+ * repo's release assets, verified against the COMMITTED manifest. (Nothing in
+ * the server asks for it since Server Audio went: scripts/fetch-mstream-player.mjs
+ * does.)
  *
  * The player lives in its own repo (IrosTheBeggar/mstream-terminal-player) and
  * nothing binary lives in git on either side; what remains in this tree is

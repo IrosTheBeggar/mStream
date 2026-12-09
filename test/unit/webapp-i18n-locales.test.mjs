@@ -20,9 +20,8 @@
  *     Genres drawer's); the redone panel's retired words, the old inline
  *     genre editor's among them, are in no file; the seeds' own words
  *     read exactly as the boards have them, and the Genres drawer's as
- *     the phone has them; the removed Jukebox's keys are in no file, and
- *     the three the way to Server Audio keeps are in all twelve and are
- *     the ones the web app asks for;
+ *     the phone has them; the keys of the removed Jukebox and of the
+ *     removed Server Audio are in no file, and no page asks for one;
  *   - plural objects: each carries every form its own language's
  *     Intl.PluralRules picks for a whole number, plus `other`, and no form
  *     that language never picks (no `two` in Russian or Polish); a form
@@ -220,22 +219,30 @@ describe('the locale files', () => {
     });
   });
 
-  test('the Jukebox took its words with it; the way to Server Audio keeps its three, in all twelve files, and they are the ones the web app asks for', () => {
-    const retired = ['nav.jukebox', 'nav.jukeboxMode', 'panel.jukeboxMode', 'jukebox.title', 'jukebox.description', 'jukebox.connect'];
-    // What the sidebar item and its panel say until Server Audio goes too. (They keep the names they had in the Jukebox's panel.)
-    const kept = ['jukebox.serverAudio', 'jukebox.serverAudioDescription', 'jukebox.openServerAudio'];
-    const blank = (v) => formsOf(v).some((s) => typeof s !== 'string' || !s.trim());
+  test('the Jukebox and Server Audio took their words with them: no file has one, and no page asks for one', () => {
+    const retired = [
+      // The Jukebox: its sidebar item and its panel.
+      'nav.jukebox', 'nav.jukeboxMode', 'panel.jukeboxMode', 'jukebox.title', 'jukebox.description', 'jukebox.connect',
+      // Server Audio: the sidebar item and its panel (their keys had the Jukebox's name: they began in its panel),
+      'jukebox.serverAudio', 'jukebox.serverAudioDescription', 'jukebox.openServerAudio',
+      // the admin panel's card,
+      'admin.settings.serverAudio', 'admin.settings.autoBoot', 'admin.settings.rustPlayerPort',
+      'admin.settings.disableAutoBoot', 'admin.settings.enableAutoBoot', 'admin.settings.autoBootHint',
+      // and the port's modal.
+      'admin.modal.changeRustPort', 'admin.modal.rustPort', 'admin.modal.nextBoot',
+    ];
+    assert.equal(new Set(retired).size, 18);
     LANGS.forEach((l) => {
       assert.deepEqual(retired.filter((k) => hasOwn(DICTS[l], k)), [], `${l}.json`);
-      assert.deepEqual(kept.filter((k) => !hasOwn(DICTS[l], k) || blank(DICTS[l][k])), [], `${l}.json lacks these, or has them empty`);
-      assert.deepEqual(Object.keys(DICTS[l]).filter((k) => /jukebox/i.test(k)).sort(), [...kept].sort(), `${l}.json: no other key is named for it`);
+      assert.deepEqual(Object.keys(DICTS[l]).filter((k) => /jukebox|serverAudio|rustPlayer|rustPort|autoBoot/i.test(k)), [], `${l}.json: no other key is named for either`);
     });
-    // Each of the three is asked for, and nothing asks for one that went.
-    const page = fs.readFileSync(path.join(ROOT, 'webapp', 'index.html'), 'utf8');
-    const app = fs.readFileSync(path.join(ROOT, 'webapp', 'alpha', 'm.js'), 'utf8');
-    assert.ok(page.includes('data-i18n="jukebox.serverAudio"'), 'the sidebar item');
-    kept.forEach((k) => assert.ok(app.includes(`t('${k}')`), `the panel asks for ${k}`));
-    retired.forEach((k) => assert.ok(!page.includes(k) && !app.includes(k), `${k} is asked for nowhere`));
+    // What the modals around the port's still say.
+    ['admin.modal.portFailed', 'admin.settings.enableButton', 'admin.settings.disableButton'].forEach((k) => assert.ok(hasOwn(EN, k), `en.json ${k}`));
+    // Nothing asks for one that went: not the web app's page, its script, nor the admin panel.
+    for (const rel of [['index.html'], ['alpha', 'm.js'], ['admin', 'index.js'], ['admin', 'index.html'], ['remote', 'group.html'], ['remote', 'group.js']]) {
+      const text = fs.readFileSync(path.join(ROOT, 'webapp', ...rel), 'utf8');
+      retired.forEach((k) => assert.ok(!text.includes(`'${k}'`) && !text.includes(`"${k}"`), `${k} is asked for in webapp/${rel.join('/')}`));
+    }
   });
 
   test('the genre kind words (the Genres page\'s switch and the Genres drawer\'s) are in all twelve files, not empty', () => {

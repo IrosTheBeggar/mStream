@@ -59,8 +59,6 @@ import * as dlnaApi from './api/dlna.js';
 import * as dlnaSsdp from './dlna/ssdp.js';
 import * as dlnaServer from './dlna/dlna-server.js';
 import * as mdns from './discovery/mdns.js';
-import * as serverPlaybackApi from './api/server-playback.js';
-import * as serverAudio from './state/server-audio.js';
 import * as multiroom from './state/multiroom.js';
 import * as multiroomApi from './api/multiroom.js';
 import * as multiroomControlApi from './api/multiroom-control.js';
@@ -447,10 +445,10 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // Every request refreshes the clock EXCEPT the admin card's own
   // update-status poll (GET /api/v1/admin/update, every 5s while the About
   // page is open): the surface that DISPLAYS an update must never be the
-  // reason it cannot apply. An idle player tab makes no periodic requests
-  // (the server-audio poll only runs while that mode is in use — which
-  // genuinely is activity), so an open-but-abandoned tab goes quiet on its
-  // own.
+  // reason it cannot apply. An idle player tab makes no periodic requests,
+  // so an open-but-abandoned tab goes quiet on its own. (A group's page does
+  // wait on the multiroom state, a request every 25 s while nothing changes:
+  // a page somebody keeps open on a group is in use.)
   mstream.use((req, res, next) => {
     if (!(req.method === 'GET' && req.path === '/api/v1/admin/update')) {
       lastUserRequestAt = Date.now();
@@ -731,7 +729,6 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // trash-retention timers. Idempotent — safe to call on every boot
   // and on reboot().
   backupManager.init();
-  serverPlaybackApi.setup(mstream);
 
   // album art folder
   mstream.get('/album-art/:file', albumArtApi.serveAlbumArtFile);
@@ -987,10 +984,6 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       mdns.start();
     }
 
-    // Boot server audio — the mstream-player engine, and only when
-    // autoBootServerAudio is on; otherwise this starts nothing.
-    serverAudio.boot().catch(() => {});
-
     // Multiroom: the playback engine is NOT started here, it waits for its
     // first request. This only makes the main thread's stall monitor follow
     // the multiroom.enabled setting just read.
@@ -1173,7 +1166,6 @@ export function reboot() {
     // no second chance: the secondary server stayed dead until the next
     // restart.
     mdns.stop();
-    serverAudio.stop().catch(() => {});
     // Whoever is waiting on the multiroom state is answered first: a request
     // that woke up to an engine that has gone would start it again, in the
     // middle of this. (What counts plays is not stopped with it: the engine

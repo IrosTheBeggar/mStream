@@ -215,9 +215,9 @@ if (launcherSrc) {
 // see findRustParser()/tryMuslRetry() in src/db/task-queue.js), keeping
 // native-speed scanning on older-glibc distros (Ubuntu 18.04, Amazon Linux 2,
 // Debian 9) instead of the ~16x-slower JS fallback.
-// Each entry is skipped gracefully if not committed. (mstream-player — the
-// server-audio engine — is not in this list: like the p2p sidecar it left
-// git and is fetched from its pinned release below.)
+// Each entry is skipped gracefully if not committed. (mstream-player is not
+// in this list: like the p2p sidecar it left git and is fetched from its
+// pinned release below.)
 //
 // SIGN-LOAD-BEARING LAYOUT (darwin): build-bun.yml's sign step walks
 // Contents/MacOS for Mach-Os (these sidecars + the iroh .node), signs
@@ -430,19 +430,21 @@ for (const m of [
   }
 }
 
-// mstream-player (server audio): the crate left git for its own repo
+// mstream-player (the terminal setup wizard, the Quick Connect page, the
+// desktop player): the crate left git for its own repo
 // (IrosTheBeggar/mstream-terminal-player — the in-tree rust-server-audio
 // was a stale fork of it) and bundles BAKE the target's binary in at build
 // time, fetched from the release assets the committed manifest pins (fetch
 // -> sha256+size verify -> stage; one download in CI instead of one per
-// user machine). The runtime resolver (src/api/server-playback.js) finds
-// it at appRoot/bin/mstream-player/<name>; npm/source installs keep
-// fetch-on-first-use. No musl build exists — server audio is opt-in and
+// user machine). The server and the launcher find it at
+// appRoot/bin/mstream-player/<name>; npm/source installs fetch it by hand
+// (scripts/fetch-mstream-player.mjs). No musl build exists — the player
 // needs a sound device — so musl bundles ship without it, exactly as they
 // always have. The Windows copy is VersionInfo-stamped (verify happens
 // BEFORE the stamp) and joins the same $known set. CI without the asset =
 // a broken release, fail loud; local/offline builds warn and ship without
-// — the runtime fetch is the fallback. MSTREAM_PLAYER_BASE mirrors apply
+// it (nothing fetches it at run time: such a bundle has no terminal wizard
+// and no desktop player). MSTREAM_PLAYER_BASE mirrors apply
 // (pins still hold); MSTREAM_ALLOW_MISSING_PLAYER is the deliberate
 // escape hatch.
 //
@@ -452,8 +454,9 @@ for (const m of [
 // manifest pins one for this target, else the terminal one (arm Linux has
 // no desktop build) — and stage it under the TERMINAL file name either way,
 // so the launcher's lookup (rust-launcher/src/paths.rs), the server's
-// resolver and the CI checks see one name. npm/source/Docker installs keep
-// the terminal binary (the runtime fetch reads the terminal key only).
+// and the CI checks see one name. npm/source/Docker installs keep the
+// terminal binary (the fetch, scripts/fetch-mstream-player.mjs, reads the
+// terminal key only).
 if (!t.musl) {
   const plName = `mstream-player-${t.plat}-${t.arch}${t.ext}`;
   const plManifest = join(root, 'bin', 'mstream-player', 'manifest.json');
@@ -462,7 +465,7 @@ if (!t.musl) {
       console.error(`  FATAL: mstream-player staging failed for ${key}: ${why} (set MSTREAM_ALLOW_MISSING_PLAYER=1 to bundle without it on purpose)`);
       process.exit(1);
     }
-    console.warn(`  mstream-player not staged (${why}) — bundle falls back to runtime fetch`);
+    console.warn(`  mstream-player not staged (${why}) — this bundle ships without the player`);
   };
   let entry = null;
   let pick = null;
@@ -477,7 +480,7 @@ if (!t.musl) {
     skip(`no manifest entry for ${plName} (nor its desktop twin)`);
   } else {
     console.log(`  mstream-player: ${pick.note}`);
-    // Same URL shape the runtime fetch uses — one derivation, no drift.
+    // Same URL shape the fetch script uses — one derivation, no drift.
     const { deriveAssetUrl } = await import('../src/util/mstream-player-bootstrap.js');
     const base = (process.env.MSTREAM_PLAYER_BASE || '').replace(/\/+$/, '');
     const url = base ? `${base}/${entry.file}` : deriveAssetUrl(entry);

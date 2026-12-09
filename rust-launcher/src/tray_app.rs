@@ -126,10 +126,7 @@ pub fn run(args: LauncherArgs) -> ! {
     // (--server-bin against an older tree, a stale managed copy in the
     // data home); those get the web player, and the log says why once.
     // The same probe decides whether the player takes the instance lock
-    // that keeps it to one window (paths::desktop_player_lock), and whether
-    // its GUI hosts the control face the server adopts as its server-audio
-    // engine — on the server's configured player port, always
-    // (paths::rust_player_port).
+    // that keeps it to one window (paths::desktop_player_lock).
     // The same run's second line says which build it is (paths::PlayerProbe):
     // a desktop build opens straight into a window of its own where this
     // session can show one, a terminal build in a terminal as before — and
@@ -145,17 +142,9 @@ pub fn run(args: LauncherArgs) -> ! {
                     if platform::window_display_available() { "" } else { " once there is a display (none in this session: the terminal route)" }
                 ));
             }
-            if !paths::player_has_control_face(v) {
-                log.line(&format!(
-                    "player {} has no control face (needs {}) - server audio keeps its headless engine while the player is open",
-                    paths::version_label(v),
-                    paths::version_label(paths::CONTROL_FACE_MIN_PLAYER_VERSION)
-                ));
-            }
             Some(DesktopPlayer {
                 bin: p.to_path_buf(),
                 instance_lock: paths::player_has_instance_lock(v).then(|| paths::desktop_player_lock(&data_home)),
-                serve_port: paths::player_has_control_face(v).then(|| paths::rust_player_port(&config)),
                 desktop,
                 pages,
             })
@@ -1157,19 +1146,15 @@ fn open_player_from_tray(
 /// The desktop player this install can open: the GUI-capable binary and,
 /// when its release takes the instance lock, the lock path in the data
 /// home (paths::desktop_player_lock) — handed to the player on every open
-/// and tried before one (desktop_player_running) — and, when its GUI hosts
-/// the control face, the port to host it on (paths::rust_player_port):
-/// the server's player port, so the server can adopt the open player as
-/// its server-audio engine. `desktop`: the probe named a desktop build
-/// (paths::PlayerProbe), which opens in a window of its own (the window
-/// route) wherever this session can show one. `pages`: the probe named
-/// `window-pages` too, so Setup and Quick Connect take a window route of
-/// their own (open_player_page).
+/// and tried before one (desktop_player_running). `desktop`: the probe
+/// named a desktop build (paths::PlayerProbe), which opens in a window of
+/// its own (the window route) wherever this session can show one. `pages`:
+/// the probe named `window-pages` too, so Setup and Quick Connect take a
+/// window route of their own (open_player_page).
 #[derive(Clone)]
 struct DesktopPlayer {
     bin: PathBuf,
     instance_lock: Option<PathBuf>,
-    serve_port: Option<u16>,
     desktop: bool,
     pages: bool,
 }
@@ -1178,7 +1163,7 @@ impl DesktopPlayer {
     /// The player page every route opens — the window route adds only
     /// `--window` to it (platform::player_words).
     fn page(&self) -> platform::PlayerPage {
-        platform::PlayerPage::Player { instance_lock: self.instance_lock.clone(), serve_port: self.serve_port }
+        platform::PlayerPage::Player { instance_lock: self.instance_lock.clone() }
     }
 }
 

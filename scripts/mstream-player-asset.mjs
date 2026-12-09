@@ -8,16 +8,16 @@
 //   - DESKTOP   mstream-player-desktop-<plat>-<arch>-raw[.exe]  (no arm Linux; the
 //               -raw suffix keeps the bare file from being taken for a package)
 // The desktop binary is a strict CLI superset of the terminal one (every
-// explicit argv means the same; `--port N` is still the server-audio
-// engine) that additionally opens the GUI in its own window on an empty
-// argv. mStream's BINARY BUNDLES ship the desktop one; every other install
-// (npm, source checkout, Docker — the runtime fetch in
-// src/util/mstream-player-bootstrap.js) keeps the terminal one, by looking
-// up the terminal key only.
+// explicit argv means the same) that additionally opens the GUI in its own
+// window on an empty argv. mStream's BINARY BUNDLES ship the desktop one;
+// every other install (npm, source checkout, Docker — the fetch in
+// src/util/mstream-player-bootstrap.js, run by hand) keeps the terminal
+// one, by looking up the terminal key only.
 //
 // The bundle stages whichever it took under the TERMINAL file name, so the
-// launcher's lookup (rust-launcher/src/paths.rs), the server's resolver
-// (src/state/server-audio.js) and the CI checks never see a second name.
+// launcher's lookup (rust-launcher/src/paths.rs), the server's
+// (src/util/mstream-player-bootstrap.js) and the CI checks never see a
+// second name.
 
 // Every bare platform binary of either family. Deliberately excludes the
 // release's packages (deb/rpm, the web tarball, the desktop .app.zip /
@@ -76,8 +76,10 @@ export function choosePlayerAsset(manifest, { plat, arch, ext = '', prefer = 'de
 // Windows FileDescription for the staged player (Task Manager shows it as
 // the process name; the desktop one also titles a window). Asserted only as
 // non-empty by scripts/check-win-versioninfo.ps1, so either value passes.
+// (The terminal one was 'mStream Server Audio' while it was that feature's
+// engine.)
 export function playerFileDescription(family) {
-  return family === 'desktop' ? 'mStream Player' : 'mStream Server Audio';
+  return family === 'desktop' ? 'mStream Player' : 'mStream Terminal Player';
 }
 
 // The bundler's one line for what it staged.

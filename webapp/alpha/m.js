@@ -903,10 +903,10 @@ async function init() {
   } catch (e) {}
 
   try{
-    // Not on the server-audio page, and not on a group's page (/group): the
-    // queue there is the server's, and on a group's page it is shared.
-    // Opening the page must not put a playlist of this browser's over it.
-    if ((typeof serverAudioMode === 'undefined' || serverAudioMode !== true) && typeof groupMode === 'undefined') {
+    // Not on a group's page (/group): the queue there is the server's, and
+    // it is shared. Opening the page must not put a playlist of this
+    // browser's over it.
+    if (typeof groupMode === 'undefined') {
       VUEPLAYERCORE.livePlaylist.name = localStorage.getItem('live-playlist-auto-start') ? localStorage.getItem('live-playlist-auto-start') : false;
     }
 
@@ -4297,7 +4297,7 @@ function ytdlOpenPanel(opts) {
 
 // The folder the explorer shows, when it is on screen and this server's:
 // '/Music/Daft Punk/', else null. programState alone can't say: Auto DJ,
-// Transcode, Apps, Sonic Path, Server Audio and Config leave it on the explorer
+// Transcode, Apps, Sonic Path and Config leave it on the explorer
 // with the folder they left — but every one of them hides the bar. An
 // open .m3u (onFilePlaylistClick) is a playlist's songs, no folder.
 function ytdlExplorerFolder() {
@@ -9432,20 +9432,6 @@ async function autoDjPanel(opts) {
     && MSTREAMAPI.currentServer.discovery === true && AUTODJ.state.sonicEnabled === true) {
     autoDjSeedsOpen({ list: o.seeds, focus: 'add' });
   }
-}
-
-////////////// Server Audio
-// The way to the server-audio player (/server-remote). What is left of the
-// panel that also held the Jukebox, and it goes when Server Audio does.
-// (Its three texts keep the names they had there.)
-function setupServerAudioPanel() {
-  setBrowserRootPanel(t('jukebox.serverAudio'), false);
-
-  document.getElementById('filelist').innerHTML = `
-      <div class="pad-6">
-        <p style="color:#aaa;">${t('jukebox.serverAudioDescription')}</p>
-        <a class="btn blue" href="./server-remote" target="_blank">${t('jukebox.openServerAudio')}</a>
-      </div>`;
 }
 
 //////////////////////// Local Search

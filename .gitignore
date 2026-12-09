@@ -37,7 +37,7 @@ bin/rust-launcher/*
 # writes it; build-bun.yml's tag build asserts it matches the tag's source).
 !bin/rust-launcher/.source-tree
 
-# mstream-player (server audio) binaries are FETCHED, not committed — the
+# mstream-player binaries are FETCHED, not committed — the
 # crate left git for IrosTheBeggar/mstream-terminal-player (the in-tree
 # rust-server-audio was a stale fork of it). Only the committed pin
 # manifest and the README live in git; .fetched.json is the runtime
@@ -101,7 +101,8 @@ rust-launcher/target/
 # exclusion that file negations cannot pierce — and silently swallowed the
 # committed manifests (caught by a post-commit ls-tree check).
 /p2p-sidecar/
-# Same dev-loop rule for the player repo (see bin/mstream-player/README.md).
+# A checkout of the player repo inside this one stays out of git as well.
+# (Nothing prefers a build in it any more: Server Audio did.)
 /mstream-terminal-player/
 
 save/waveforms/*

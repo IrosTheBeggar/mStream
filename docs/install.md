@@ -212,16 +212,7 @@ re-click of the app icon, or a second launch brings the open player forward
 instead of opening another: on macOS the player's own window is activated
 by its pid, or Terminal.app when the player fell back to it; on Windows
 the player's own window is raised, else the window with the player's title;
-and on Linux `wmctrl` or `xdotool` does it when one is installed. With
-server audio on
-(`autoBootServerAudio`), the open desktop player is also the server-audio
-engine — one player per server: the launcher hands the player the server's
-player port (`rustPlayerPort`, default 3333; player 0.9.0 and later host
-their control API there whenever they run), the server stops its headless
-engine and drives the desktop player instead while it is open, and starts
-the headless engine again when it closes. The switch decides only whether
-the server takes the desktop player up on it; the server remote's queue
-starts empty on either hand-over.
+and on Linux `wmctrl` or `xdotool` does it when one is installed.
 
 **Terminal users lose nothing.** The same desktop binary run from a terminal
 behaves exactly like the server itself (same flags, output, and exit codes) —

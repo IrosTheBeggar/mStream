@@ -18,7 +18,6 @@ import * as discoveryExport from '../db/discovery-export.js';
 import { EMBEDDING_MODELS } from '../db/discovery-features-lib.js';
 import * as discoveryP2p from '../state/discovery-p2p.js';
 import * as sidecarBootstrap from '../util/p2p-sidecar-bootstrap.js';
-import * as playerBootstrap from '../util/mstream-player-bootstrap.js';
 import * as discoveryCatalog from '../state/discovery-catalog.js';
 import * as discoverySeeds from '../state/discovery-seeds.js';
 import * as discoveryStack from '../state/discovery-p2p-stack.js';
@@ -32,7 +31,6 @@ import { joiValidate } from '../util/validation.js';
 import { expandHomeDir } from '../util/esm-helpers.js';
 import { isAdminAllowed } from '../util/admin-network.js';
 import WebError from '../util/web-error.js';
-import * as serverAudio from '../state/server-audio.js';
 import * as lyricsLrclib from './lyrics-cache.js';
 import { warmScrobbleUser } from './scrobbler.js';
 // Torrent admin endpoints live in their own module — see
@@ -1470,9 +1468,11 @@ export function setup(mstream) {
       admin: Joi.boolean().optional().default(false),
       allowMkdir: Joi.boolean().optional().default(true),
       allowUpload: Joi.boolean().optional().default(true),
-      // Server-audio access is opt-in per user — admins always bypass
-      // the gate in server-playback.js, everyone else must be granted
-      // explicitly via the admin panel.
+      // The permission Server Audio had, opt-in per user. Server Audio is
+      // gone and nothing asks for the flag at the moment. It is kept, under
+      // its name: it is to become the permission for a speaker that is not
+      // the account's own (docs/multiroom-plan.md, decision 9), and the
+      // terminal player's user screens send it with every user they save.
       allowServerAudio: Joi.boolean().optional().default(false),
     });
     const input = joiValidate(schema, req.body);
@@ -1566,9 +1566,10 @@ export function setup(mstream) {
       allowMkdir: Joi.boolean().required(),
       allowUpload: Joi.boolean().required(),
       allowFileModify: Joi.boolean().optional().default(true),
-      // Opt-in per user. A PATCH that doesn't name allowServerAudio
-      // leaves the user without access — clients that want to update
-      // only one field must read the current value first and echo it.
+      // Opt-in per user, and kept though Server Audio is gone (see PUT
+      // /api/v1/admin/users above). A request that doesn't name
+      // allowServerAudio leaves the user without it — clients that want to
+      // update only one field must read the current value first and echo it.
       allowServerAudio: Joi.boolean().optional().default(false)
     });
     joiValidate(schema, req.body);
@@ -1603,8 +1604,6 @@ export function setup(mstream) {
       discoveryPlugins: config.program.discoveryPlugins,
       // The job runner's gate and caps (acquire / hand-off plug-ins).
       discoveryJobs: config.program.discoveryJobs,
-      autoBootServerAudio: config.program.autoBootServerAudio,
-      rustPlayerPort: config.program.rustPlayerPort,
       dbSynchronous: config.program.db?.synchronous || 'FULL',
       dbCacheSizeMb: config.program.db?.cacheSizeMb || 64,
       compression: config.program.compression?.mode || 'none',
@@ -1899,46 +1898,26 @@ export function setup(mstream) {
     res.json({});
   });
 
-  mstream.post("/api/v1/admin/config/auto-boot-server-audio", async (req, res) => {
+  // Server Audio is gone (docs/multiroom-plan.md, section 6), and this was
+  // its switch. The route is kept for one caller. The terminal player's setup
+  // wizard, in the release this server ships with (0.16) and the ones before
+  // it, sends its "server audio" choice here along with its other choices,
+  // whichever way that choice went, and stops at the first one the server
+  // does not take. "Off" is what this server is, so it is answered as done.
+  // "On" cannot be had: it is refused. The wizard shows its user the words
+  // of the refusal and waits, and switching the choice off is the one way
+  // on from there, so the words say so. This goes when the players that ask
+  // have gone.
+  mstream.post("/api/v1/admin/config/auto-boot-server-audio", (req, res) => {
     const schema = Joi.object({
       autoBootServerAudio: Joi.boolean().required()
     });
-    joiValidate(schema, req.body);
-
-    await admin.editAutoBootServerAudio(req.body.autoBootServerAudio);
-
-    // The flag is server audio's on/off switch, applied live: restart()
-    // stops the engine and boots it again only if the flag now says so. It
-    // waits for the old engine to exit first, so a re-enable spawns into a
-    // free port.
-    await serverAudio.restart();
-
+    // (A request with no body at all has none to judge: it is judged as an empty one.)
+    const { value } = joiValidate(schema, req.body ?? {});
+    if (value.autoBootServerAudio === true) {
+      throw new WebError('Server Audio is no longer part of mStream. Turn it off to continue.', 400);
+    }
     res.json({});
-  });
-
-  mstream.post("/api/v1/admin/config/rust-player-port", async (req, res) => {
-    const schema = Joi.object({
-      rustPlayerPort: Joi.number().integer().min(1).max(65535).required()
-    });
-    joiValidate(schema, req.body);
-
-    await admin.editRustPlayerPort(req.body.rustPlayerPort);
-    res.json({});
-  });
-
-  mstream.get("/api/v1/admin/server-audio/info", (req, res) => {
-    const active = serverAudio.getActiveBackend();
-    res.json({
-      backend: active.backend,
-      player: active.player,
-      // Which face answers: 'headless' for the engine this server spawned,
-      // 'desktop' for the open desktop player it adopted, null when none.
-      engine: active.engine,
-      // Whether a missing player binary could be fetched for this platform
-      // (npm/source installs download it on first autoBoot; musl hosts
-      // have no build and report false).
-      binaryFetchable: playerBootstrap.canAutoFetch(),
-    });
   });
 
   mstream.post("/api/v1/admin/config/secret", async (req, res) => {
