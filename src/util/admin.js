@@ -377,13 +377,16 @@ export async function editUserVPaths(username, vpaths) {
   db.invalidateCache();
 }
 
-export async function editUserAccess(username, admin, allowMkdir, allowUpload, allowFileModify = true, allowServerAudio = false) {
+// allowFileModify left undefined keeps the user's stored value (NULL into
+// the COALESCE below).
+export async function editUserAccess(username, admin, allowMkdir, allowUpload, allowFileModify, allowServerAudio = false) {
   const user = db.getUserByUsername(username);
   if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
+  const fileModify = allowFileModify === undefined ? null : (allowFileModify ? 1 : 0);
   db.getDB().prepare(
-    'UPDATE users SET is_admin = ?, allow_mkdir = ?, allow_upload = ?, allow_file_modify = ?, allow_server_audio = ? WHERE id = ?'
-  ).run(admin ? 1 : 0, allowMkdir ? 1 : 0, allowUpload ? 1 : 0, allowFileModify ? 1 : 0, allowServerAudio ? 1 : 0, user.id);
+    'UPDATE users SET is_admin = ?, allow_mkdir = ?, allow_upload = ?, allow_file_modify = COALESCE(?, allow_file_modify), allow_server_audio = ? WHERE id = ?'
+  ).run(admin ? 1 : 0, allowMkdir ? 1 : 0, allowUpload ? 1 : 0, fileModify, allowServerAudio ? 1 : 0, user.id);
 
   db.invalidateCache();
 }
