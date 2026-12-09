@@ -9,6 +9,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { findFreePort } from './free-port.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -165,11 +166,57 @@ const UNANSWERED_TELLS_MS = 1000;
 const cutAfter = ms => AbortSignal.timeout(Math.min(Math.max(1, Math.ceil(ms)), 2 ** 31 - 1));
 
 // The start of a response body on one line, for an error message.
-async function bodyExcerpt(res) {
-  const text = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim();
-  return text ? `: ${text.slice(0, 200)}` : '';
+function excerpt(text) {
+  const line = text.replace(/\s+/g, ' ').trim();
+  return line ? `: ${line.slice(0, 200)}` : '';
 }
 
+async function bodyExcerpt(res) {
+  return excerpt(await res.text().catch(() => ''));
+}
+
+const idOrNull = id => (typeof id === 'string' && id !== '' ? id : null);
+
+// The id the server answers /api/ with: config.js makes it up at the first
+// boot and writes it into the server's config file before the server
+// listens. null until it has (a read halfway through that write is a "not
+// yet" too).
+async function instanceIdIn(configPath) {
+  try {
+    return idOrNull(JSON.parse(await fs.readFile(configPath, 'utf8')).discovery?.mdns?.instanceId);
+  } catch {
+    return null;
+  }
+}
+
+// Whether the server has said it is listening on `port`: src/server.js
+// writes "Access mStream locally: <protocol>://localhost:<port>" through its
+// logger, which writes to stdout, once its listen has succeeded.
+function listensOn(stdout, port) {
+  const said = new RegExp(`Access mStream locally: https?://localhost:${port}\\r?\\n`);
+  const decoder = new StringDecoder('utf8');
+  let heard = false;
+  let line = '';   // the line that was being written when the last chunk ended
+  stdout.on('data', (chunk) => {
+    if (heard) { return; }
+    const text = line + decoder.write(chunk);
+    heard = said.test(text);
+    line = text.slice(text.lastIndexOf('\n') + 1);
+  });
+  return () => heard;
+}
+
+// Ready means THIS server answered. Until it has its port, something else can
+// hold that port and answer in its place (see "a port taken" below). An
+// answer is the server's own when it carries the instance id written into the
+// config file the harness gave it (instanceIdIn), or, carrying no id, when the
+// server had said it was listening on its port before the request went out
+// (listensOn): a server that boots with users answers a request without a
+// token 401, with no id in it. Any other answer is waited past like a
+// refusal, and named for what it was if the time runs out. Without the
+// server's stdout (captureLogs) an answer with no id is taken, as it always
+// was.
+//
 // Running out of time says what the server last did with a request: refused
 // the connection (it is not listening), answered 5xx (it is listening and
 // not serving: the 503 it gives while its app is being rebuilt), or took the
@@ -181,17 +228,30 @@ async function bodyExcerpt(res) {
 // cause's message when it has none. "bad port" is such a cause: fetch sending
 // nothing, because the port is on its list of ones it refuses (free-port.mjs).
 // The port the harness finds for a server never is; one a caller names can be.
-async function waitForReady(baseUrl, { timeoutMs = READY_TIMEOUT_MS, getExitError = () => null } = {}) {
+async function waitForReady(baseUrl, {
+  timeoutMs = READY_TIMEOUT_MS, getExitError = () => null, configPath, saidListening = () => null,
+} = {}) {
   const start = Date.now();
   let last = null;
   while (Date.now() - start < timeoutMs) {
     const exitErr = getExitError();
     if (exitErr) { throw new Error(exitErr); }
     const asked = Date.now();
+    // Read before the request goes out: true, false, or null for "cannot know".
+    const listening = saidListening();
     try {
       const r = await fetch(`${baseUrl}/api/`, { signal: cutAfter(timeoutMs - (asked - start)) });
-      if (r.status < 500) { return; }
-      last = `it answered HTTP ${r.status}${await bodyExcerpt(r)}`;
+      if (r.status >= 500) {
+        last = `it answered HTTP ${r.status}${await bodyExcerpt(r)}`;
+      } else {
+        const text = await r.text();
+        let answered = null;
+        try { answered = idOrNull(JSON.parse(text)?.instanceId); } catch { /* not JSON: not an mStream /api/ */ }
+        if (answered ? answered === await instanceIdIn(configPath) : listening !== false) { return; }
+        last = answered
+          ? `another server answered on its port (instance ${answered})`
+          : `an answer with no instance id came before the server said it was listening on its port: HTTP ${r.status}${excerpt(text)}`;
+      }
     } catch (err) {
       const waited = Date.now() - asked;
       if (err.name !== 'TimeoutError') {
@@ -277,6 +337,39 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
     `initial scan did not complete within ${timeoutMs}ms; last seen: ${JSON.stringify(last)}`);
 }
 
+// ── a port taken before the server binds it ──────────────────────────────────
+//
+// The harness finds a port by asking the OS for a free one and closing its
+// probe (findFreePort). The server binds that number a second or more later,
+// once it has booted that far, and `node --test` runs files side by side,
+// each starting servers: in between, something else can take the number.
+// The server then exits 1, saying so on stderr ("mStream fatal: port <n>
+// already in use", src/server.js). Until it does, whatever holds the port
+// answers the harness's requests: in the CI run that showed this (PR #1180,
+// 2026-12-08, port 39561) it passed this server's readiness and scan waits,
+// which only another mStream server can, before the PUT of the suite's user
+// failed.
+//
+// So readiness goes by what only this server can show: its instance id, or
+// its own word that it holds the port (waitForReady). And a server that dies
+// of a port the harness picked is started again on another, up to
+// PORT_ATTEMPTS times in all. Each try has a temp folder of its own: a failed
+// one's goes the way of any failed boot's (fail() below), and the next starts
+// as a first boot does. A port the caller named is not given up for another:
+// that caller wants that port, and gets the server's own message. Nor is the
+// port of a server whose stderr the harness does not keep (captureLogs): the
+// line it goes by is not there to see.
+//
+// The separate DLNA port is picked the same way and is not covered: the
+// server does not die of it. Its listener logs the EADDRINUSE and the server
+// serves on without it (util/kept-listener.js).
+const PORT_ATTEMPTS = 3;
+
+// The line the server writes to stderr when `port` is taken.
+const portTakenLine = port => new RegExp(`^mStream fatal: port ${port} already in use$`, 'm');
+
+// The error of a try that lost a port the harness picked → that port.
+const lostPorts = new WeakMap();
 
 /**
  * Start an mStream instance. Returns { baseUrl, port, stop }.
@@ -295,8 +388,16 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
  *                                                 own tests shorten it.
  * @param {number}  [opts.port]                    Port to start the server on. A free
  *                                                 one that fetch will talk to is found
- *                                                 when omitted, which is what a suite
- *                                                 wants; the harness's own tests name one.
+ *                                                 when omitted (another if that one is
+ *                                                 taken before the server binds it),
+ *                                                 which is what a suite wants; the
+ *                                                 harness's own tests name one. A named
+ *                                                 port that is taken fails the boot.
+ * @param {Function} [opts.pickPort]               How a port is found when none is named:
+ *                                                 an async function that returns one
+ *                                                 (default: findFreePort). For the
+ *                                                 harness's own tests, which hand it a
+ *                                                 port they hold.
  * @param {boolean} [opts.captureLogs=false]       Pipe stdout/stderr to the test process
  * @param {string[]} [opts.extraArgs]              Extra CLI args after `-j <config>`
  *                                                 (e.g. ['--supervised'])
@@ -311,6 +412,19 @@ async function waitForScanComplete(baseUrl, timeoutMs = 90_000) {
  *   Each entry: { username, password, admin?, vpaths? }.
  */
 export async function startServer(opts = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await startOnce(opts, attempt);
+    } catch (err) {
+      const port = lostPorts.get(err);
+      if (port === undefined || attempt >= PORT_ATTEMPTS) { throw err; }
+      console.warn(`test harness: port ${port} was taken before the server could bind it; starting the server again on another`);
+    }
+  }
+}
+
+// One try of startServer(): a server on one port, from one temp folder.
+async function startOnce(opts, attempt) {
   const {
     dlnaMode      = 'same-port',
     browseMode    = 'dirs',
@@ -319,6 +433,7 @@ export async function startServer(opts = {}) {
     waitForScan   = true,
     readyTimeoutMs = READY_TIMEOUT_MS,
     port: namedPort,
+    pickPort      = findFreePort,
     captureLogs   = false,
     extraArgs     = [],
     stdin         = 'ignore',
@@ -344,11 +459,11 @@ export async function startServer(opts = {}) {
 
   const musicDir = await ensureFixtures();
   const tmpDir   = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-test-'));
-  const port     = namedPort ?? await findFreePort();
+  const port     = namedPort ?? await pickPort();
 
   // Separate-port DLNA needs its own free port if the caller didn't pick one.
   const dPort = dlnaMode === 'separate-port'
-    ? (dlnaPort ?? await findFreePort())
+    ? (dlnaPort ?? await pickPort())
     : null;
 
   const config = {
@@ -481,6 +596,9 @@ export async function startServer(opts = {}) {
   // and Joi's reason) and of how far a stalled one got is on stdout.
   const stderrTail = captureLogs ? () => '' : keepTail(proc.stderr);
   const stdoutTail = captureLogs ? () => '' : keepTail(proc.stdout);
+  // Whether the server has said it holds its port (waitForReady); null when
+  // its stdout is the test's console and not the harness's to read.
+  const saidListening = captureLogs ? () => null : listensOn(proc.stdout, port);
   // Empty when captureLogs is true (stdio inherited — the server already
   // printed to the test's own console) or when the child wrote nothing.
   const outputTail = () => [['stderr', stderrTail()], ['stdout', stdoutTail()]]
@@ -524,11 +642,19 @@ export async function startServer(opts = {}) {
     await flushOutput();
     release(proc);
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    throw exitedOnItsOwn ? new Error(exitedOnItsOwn + outputTail()) : withOutput(err, outputTail());
+    // Died of a port the harness picked, which something else held by the
+    // time the server got to it: startServer() tries another while it may
+    // ("a port taken" above). With its last try spent it says so.
+    const lostPort = exitedOnItsOwn !== null && namedPort == null && portTakenLine(port).test(stderrTail());
+    const allTaken = lostPort && attempt >= PORT_ATTEMPTS
+      ? ` (the harness picked ${PORT_ATTEMPTS} ports, and each was taken before the server could bind it)` : '';
+    const report = exitedOnItsOwn ? new Error(exitedOnItsOwn + allTaken + outputTail()) : withOutput(err, outputTail());
+    if (lostPort) { lostPorts.set(report, port); }
+    throw report;
   };
 
   try {
-    await waitForReady(baseUrl, { timeoutMs: readyTimeoutMs, getExitError: () => exitedEarly });
+    await waitForReady(baseUrl, { timeoutMs: readyTimeoutMs, getExitError: () => exitedEarly, configPath, saidListening });
   } catch (err) {
     await fail(err);
   }

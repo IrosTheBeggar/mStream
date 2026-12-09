@@ -34,6 +34,7 @@ test('WebError carries the message and is a real Error', () => {
 // day from one credential-less client being correctly told 401, burying the
 // signal a real 500 would need.
 import { classifyError, urlForLog } from '../../src/util/web-error.js';
+import { addressForLog } from '../../src/util/log-text.js';
 
 // ── urlForLog: a request's address, as a log line may hold it ────────────────
 //
@@ -98,16 +99,35 @@ test('urlForLog leaves an address with no token in it as it is', () => {
 
 test('the server writes no request\'s address into its log as it came: every one goes through urlForLog', () => {
   // (src/server.js, read as text: its last handler writes a line for every request it refuses or
-  // fails at. One that wrote `req.originalUrl` or `req.url` as it is would write tokens and codes.)
-  const server = fs.readFileSync(new URL('../../src/server.js', import.meta.url), 'utf8');
-  const logged = server.split('\n').filter((line) => /winston\.\w+\(/.test(line) && /req\.(?:originalUrl|url)\b/.test(line));
-  assert.equal(logged.length, 4, 'the four lines of the last handler');
-  for (const line of logged) {
-    assert.equal((line.match(/req\.(?:originalUrl|url)\b/g) || []).length, (line.match(/urlForLog\(req\.originalUrl\)/g) || []).length, line.trim());
-  }
+  // fails at. One that wrote `req.originalUrl` or `req.url` as it is would write tokens and codes.
+  // The handler cleans the address once, for all four lines: urlForLog for the code in a remote's
+  // path, then addressForLog (util/log-text.js) for the credentials of a query string.)
+  const lines = fs.readFileSync(new URL('../../src/server.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n').split('\n');
+  const logs = (line) => /winston\.\w+\(/.test(line);
+  assert.deepEqual(lines.filter((line) => logs(line) && /req\.(?:originalUrl|url)\b/.test(line)), [], 'no log line names the address as it came');
+  assert.deepEqual(lines.filter((line) => /\bconst address\b/.test(line)).map((line) => line.trim()),
+    ['const address = addressForLog(urlForLog(req.originalUrl));'], 'the address is cleaned once, by both');
+  const logged = lines.filter((line) => logs(line) && line.includes('${address}'));
   assert.deepEqual(logged.map((line) => /winston\.(\w+)\(`([A-Za-z ]+)/.exec(line).slice(1, 3).map((part) => part.trim())), [
     ['warn', 'Rejected'], ['error', 'Request failed'], ['warn', 'Rejected'], ['error', 'Server error on route'],
   ]);
+});
+
+test('the two cleaners, one after the other as the server calls them: neither undoes the other', () => {
+  for (const [url, shown] of [
+    // The path's code is urlForLog's; the query's credentials end as addressForLog writes them.
+    ['/remote/abcdefghjkmn?x=1&token=abc&code=def&__lt=ghi', '/remote/(hidden)?x=1&token=<redacted>&code=<redacted>&__lt=<redacted>'],
+    ['/album-art/x.jpg?compress=s&token=eyJhbGciOi.payload.sig', '/album-art/x.jpg?compress=s&token=<redacted>'],
+    ['/x?%74oken=abc&token[]=def#frag', '/x?%74oken=<redacted>&token[]=<redacted>#frag'],
+    // A key urlForLog reads as a token's and the query parser does not: hidden all the same.
+    ['/x?TOKEN=abc&keep=this', '/x?TOKEN=(hidden)&keep=this'],
+    // Nothing of an address with no credential in it changes.
+    ['/api/v1/db/search?a=1&b=2', '/api/v1/db/search?a=1&b=2'],
+    ['/remotes/abcdefghjkmn', '/remotes/abcdefghjkmn'],
+  ]) {
+    assert.equal(addressForLog(urlForLog(url)), shown, url);
+    assert.equal(/abc|def|ghi|eyJ/.test(addressForLog(urlForLog(url)).replace('/remotes/abcdefghjkmn', '')), false, url);
+  }
 });
 
 test('urlForLog: a name that does not decode is left as written, and nothing is thrown', () => {

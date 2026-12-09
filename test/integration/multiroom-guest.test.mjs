@@ -559,10 +559,12 @@ function scenario(execPath) {
       const text = await readLog(server);
       return ['refused-audio', 'refused-cover', 'refused-request', 'ended-cover'].every((mark) => text.includes(mark)) ? text : null;
     }, 'the four refusals to be in the log');
-    assert.match(log, /Rejected GET \/media\/rooms\/Long%20Player\.mp3\?token=\(hidden\)&mark=refused-audio \(.*403: Forbidden/);
-    assert.match(log, /Rejected GET \/album-art\/a\/b\.jpg\?mark=refused-cover&token=\(hidden\) \(.*403: Forbidden/);
-    assert.match(log, /Rejected POST \/api\/v1\/db\/album-songs\?token=\(hidden\)&mark=refused-request \(.*400: /);
-    assert.match(log, /Rejected GET \/album-art\/x\.jpg\?token=\(hidden\)&mark=ended-cover \(.*401: This invite has ended/);
+    // (What stands in a token's place is what the server writes for every credential of a query
+    // string: util/log-text.js.)
+    assert.match(log, /Rejected GET \/media\/rooms\/Long%20Player\.mp3\?token=<redacted>&mark=refused-audio \(.*403: Forbidden/);
+    assert.match(log, /Rejected GET \/album-art\/a\/b\.jpg\?mark=refused-cover&token=<redacted> \(.*403: Forbidden/);
+    assert.match(log, /Rejected POST \/api\/v1\/db\/album-songs\?token=<redacted>&mark=refused-request \(.*400: /);
+    assert.match(log, /Rejected GET \/album-art\/x\.jpg\?token=<redacted>&mark=ended-cover \(.*401: This invite has ended/);
     // What became of the guests of an account that was removed is said, once, to whoever runs the server.
     assert.equal((log.match(/deleting user temp: ended 1 guest invite\(s\)/g) || []).length, 1);
     // Every token a guest was handed in this run, wherever it rode: a header, an address, a body, a socket's.

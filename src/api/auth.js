@@ -9,6 +9,7 @@ import * as federationAuth from './federation-auth.js';
 import * as federationGuest from '../state/federation-guest.js';
 import * as multiroomGuest from './multiroom-guest.js';
 import WebError from '../util/web-error.js';
+import { quoteForLog, quoteNameForLog } from '../util/log-text.js';
 
 export function setup(mstream) {
   // When admin API is locked, force all server-level write permissions off.
@@ -24,7 +25,7 @@ export function setup(mstream) {
       const schema = Joi.object({
         username: Joi.string().required(),
         password: Joi.string().required()
-      });
+      }).required();   // a request with no JSON body has no req.body at all
       await schema.validateAsync(req.body);
 
       const user = db.getUserByUsername(req.body.username);
@@ -46,7 +47,17 @@ export function setup(mstream) {
 
       res.json({ vpaths, token });
     } catch (err) {
-      winston.warn(`Failed login attempt from ${req.ip}. Username: ${req.body.username}`, { stack: err });
+      // Failing a login takes no login, so the name and the reason are text
+      // anybody can choose (Joi's message quotes the keys it was sent): both
+      // are quoted for the log, and stay on this line.
+      const name = typeof req.body?.username === 'string' ? quoteNameForLog(req.body.username) : '(none)';
+      const refused = loginRefusal(err);
+      if (refused !== null) {
+        // A wrong name or password is the caller's doing: the reason, no stack.
+        winston.warn(`Failed login attempt from ${req.ip}. Username: ${name} (${quoteForLog(refused)})`);
+      } else {
+        winston.error(`Login could not be checked for ${req.ip}. Username: ${name}`, { stack: err });
+      }
       setTimeout(() => { res.status(401).json({ error: 'Login Failed' }); }, 800);
     }
   });
@@ -115,12 +126,11 @@ export function setup(mstream) {
     if (decoded.shareToken && decoded.shareToken === true) {
       const playlistItem = shared.lookupPlaylist(decoded.playlistId);
 
-      if (
-        req.path !== '/api/v1/download/shared' &&
-        req.path !== '/api/v1/db/metadata' &&
-        req.path.substring(0, 11) !== '/album-art/' &&
-        playlistItem.playlist.indexOf(decodeURIComponent(req.path).slice(7)) === -1
-      ) {
+      const refused = shareRefusal(req, playlistItem.playlist);
+      if (refused !== null) {
+        // The reason and where it came from; never the token or the share's
+        // id, which is all it takes to fetch the token.
+        winston.warn(`Refused a share link's ${req.method} ${req.path} from ${req.ip}: ${refused}`);
         throw new WebError('Authentication Error', 401);
       }
 
@@ -129,6 +139,41 @@ export function setup(mstream) {
 
     next();
   });
+}
+
+// Why a login was turned down, when that is the caller's doing: a body the
+// schema refuses, a name that is no account's, a wrong password (the string
+// util/auth.js rejects with). Null for anything else, which is a failure of
+// the server's own and is logged as one.
+function loginRefusal(err) {
+  if (err instanceof Joi.ValidationError) { return err.message; }
+  if (err instanceof Error) { return err.message === 'user not found' ? err.message : null; }
+  return typeof err === 'string' && err.startsWith('Authentication Error') ? err : null;
+}
+
+// What a share link's token may ask for, given the playlist it was made for:
+// null, or why not. The request runs as the account that shared (the user
+// is built above), so everything let through here is read with that
+// account's eyes, and a share is meant to open one playlist.
+//   - the playlist's files under /media/, by the path as the playlist has it;
+//   - the metadata of one of those files. The shared page asks for each
+//     entry by the string the playlist holds, so that string is what is
+//     compared. Without this the route answered for any file the account
+//     can see, with the account's own rating of it;
+//   - the playlist as a download: the route takes the files from the share
+//     itself (api/download.js);
+//   - cover art by file name. A name is the hash of the image, learned from
+//     a track's metadata, so it is not something to guess or list.
+function shareRefusal(req, playlist) {
+  if (req.path === '/api/v1/download/shared' || req.path.startsWith('/album-art/')) { return null; }
+  if (req.path === '/api/v1/db/metadata') {
+    const filepath = req.body?.filepath;
+    if (typeof filepath !== 'string') { return 'metadata with no file named'; }
+    return playlist.includes(filepath) ? null : `the metadata of a file that is not in its playlist (${quoteNameForLog(filepath)})`;
+  }
+  // decodeURIComponent throws for an escape that does not decode: the
+  // terminal handler answers that with 400, as it does for any such address.
+  return playlist.includes(decodeURIComponent(req.path).slice(7)) ? null : 'not one of its playlist\'s files';
 }
 
 // The token slots, in precedence order.
@@ -198,7 +243,10 @@ function verifyToken(token, req) {
       winston.debug(`Rejected a guest's token whose time is up, from ${req.ip} on ${req.path}`);
       throw new WebError(multiroomGuest.ENDED, 401);
     }
-    winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${err.message}`);
+    // Not the message as it comes. For a payload that is not JSON it is the
+    // JSON parser's own, which quotes the sender's text back, line breaks and
+    // all: quoted for the log, it stays on this line.
+    winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${quoteForLog(err.message)}`);
     throw new WebError('Authentication Error', 401);
   }
 }
