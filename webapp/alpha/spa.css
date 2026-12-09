@@ -2025,7 +2025,7 @@ select {
 .dj-row { display: flex; align-items: center; gap: 16px; min-height: 48px; margin: 0; padding: 0; box-sizing: border-box; border-bottom: 1px solid #383c47; cursor: pointer; font-size: 14px; color: #f5f7fa; }
 .dj-row-label { flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 500; line-height: 20px; color: #f5f7fa; }
 .dj-row.is-disabled { cursor: default; }
-.dj-row.is-disabled .dj-row-label { color: #8c919a; }
+.dj-row.is-disabled .dj-row-label, .dj-row.is-disabled .dj-sub-title { color: #8c919a; }
 .dj-block { border-bottom: 1px solid #383c47; }
 .dj-block > .dj-row, .dj-sub > .dj-row, .dj-editor .dj-row { border-bottom: 0; }
 .dj-amount { display: flex; align-items: center; gap: 16px; padding: 0 0 6px; }

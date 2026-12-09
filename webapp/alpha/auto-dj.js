@@ -338,6 +338,14 @@
     ADD_SECTION_MAX: 20,
   });
   const DEFAULT_SONIC_MIN_SIMILARITY = 0.55;
+  // Mix-ins (random-songs' mixFrequentlyPlayed / mixRecentlyAdded): each
+  // weight is the share of picks steered toward its pool, kept in
+  // MIX_WEIGHT_STEP steps from MIX_WEIGHT_MIN to 1. The picker takes the
+  // keys from generation MIX_IN_SINCE (the ping's `autoDj`).
+  const MIX_WEIGHT_DEFAULT = 0.25;
+  const MIX_WEIGHT_MIN = 0.05;
+  const MIX_WEIGHT_STEP = 0.05;
+  const MIX_IN_SINCE = 2;
   const ARTIST_COOLDOWN_LIMIT = 15;     // last-N artists to exclude
   const COUNTED_FILEPATHS_LIMIT = 50;   // ring of "BPM-history-counted" filepaths
   const FILTER_WORDS_LIMIT = 50;        // sanity cap on the user-supplied skip list
@@ -405,6 +413,16 @@
     const n = Number(raw);
     if (!Number.isFinite(n)) { return defaultVal; }
     return Math.max(min, Math.min(max, n));
+  }
+
+  // A mix-in weight on its scale: a number, clamped to MIX_WEIGHT_MIN..1
+  // and rounded to the MIX_WEIGHT_STEP grid (no float tail: 0.15, not
+  // 0.15000000000000002); anything else is the default.
+  function cleanMixWeight(raw) {
+    const n = Number(raw);
+    if (raw === null || raw === '' || typeof raw === 'boolean' || !Number.isFinite(n)) { return MIX_WEIGHT_DEFAULT; }
+    const steps = Math.round(Math.max(MIX_WEIGHT_MIN, Math.min(1, n)) / MIX_WEIGHT_STEP);
+    return Number((steps * MIX_WEIGHT_STEP).toFixed(2));
   }
 
   // Hydrate state from localStorage on module load. Every field has a
@@ -545,6 +563,14 @@
       // "Clear pins when the queue is cleared" (off by default): a user's
       // clear of a queue that held a row takes the pinned seeds too.
       clearPinsOnQueueClear: _read('clearPinsOnQueueClear', false) === true,
+      // Mix in frequently played / recently added (off by default): each a
+      // switch and its weight (cleanMixWeight's scale). Preferences: reset()
+      // leaves them. Only an explicit true reads as on; the wire also needs a
+      // server whose picker takes them (mixInWeights).
+      djMixFrequentEnabled: _read('djMixFrequentEnabled', false) === true,
+      djMixFrequentWeight:  cleanMixWeight(_read('djMixFrequentWeight', MIX_WEIGHT_DEFAULT)),
+      djMixRecentEnabled:   _read('djMixRecentEnabled', false) === true,
+      djMixRecentWeight:    cleanMixWeight(_read('djMixRecentWeight', MIX_WEIGHT_DEFAULT)),
       // Cross-server session (mStream #929): ask this server AND every
       // federated peer that shares its discovery model, seed as a vector,
       // best cosine wins. A preference like sonicEnabled; the panel only
@@ -1243,6 +1269,36 @@
   function genreSourceFor(server) {
     if (!genreFilterOn() || !GENRE_KINDS.includes(state.djGenreSource)) { return null; }
     return takesGenreSource(server) ? state.djGenreSource : null;
+  }
+
+  // ── Mix-ins (frequently played / recently added) ─────────────────
+  //
+  // Whether [server] (MSTREAMAPI.currentServer, or a peer with the `autoDj`
+  // of its federation health) takes random-songs' mix-in weights: a picker
+  // generation of at least MIX_IN_SINCE. Unknown is no: the route's schema
+  // is strict, so an older server would 400 every pick.
+  function takesMixIns(server) {
+    return !!server && Number(server.autoDj) >= MIX_IN_SINCE;
+  }
+
+  // Whether [server]'s ping answered a generation below MIX_IN_SINCE: the
+  // two rows read "Needs a newer server". Before the ping answers, false.
+  function mixInsNeedNewerServer(server) {
+    return !!server && typeof server.autoDj === 'number' && server.autoDj < MIX_IN_SINCE;
+  }
+
+  // The mix-in keys for a random-songs body to [server]: each one that is
+  // switched on with a weight above 0, and only to a server that takes them
+  // (takesMixIns). {} when none rides.
+  function mixInWeights(server) {
+    const out = {};
+    if (!takesMixIns(server)) { return out; }
+    const w = (on, weight) => (on === true && Number.isFinite(weight) && weight > 0 ? weight : null);
+    const frequent = w(state.djMixFrequentEnabled, state.djMixFrequentWeight);
+    const recent = w(state.djMixRecentEnabled, state.djMixRecentWeight);
+    if (frequent !== null) { out.mixFrequentlyPlayed = frequent; }
+    if (recent !== null) { out.mixRecentlyAdded = recent; }
+    return out;
   }
 
   // ── Track-length window ──────────────────────────────────────────
@@ -2991,6 +3047,17 @@
     takesGenreSource,
     genreSourceFor,
     GENRES_MAX: GENRE_LIST_LIMIT,
+
+    // Mix-ins (switches on state.djMixFrequentEnabled / djMixRecentEnabled,
+    // weights on djMixFrequentWeight / djMixRecentWeight, stored through
+    // cleanMixWeight's scale). The wire asks mixInWeights; the panel's rows
+    // ask takesMixIns / mixInsNeedNewerServer.
+    cleanMixWeight,
+    takesMixIns,
+    mixInsNeedNewerServer,
+    mixInWeights,
+    MIX_WEIGHT_MIN,
+    MIX_WEIGHT_STEP,
 
     // Track-length window (toggle on state.djDurationEnabled, unknown
     // policy on state.djAllowUnknownDuration — both plain setState
