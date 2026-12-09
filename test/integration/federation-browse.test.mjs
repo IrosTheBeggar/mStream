@@ -33,6 +33,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 import { buildFederationTicket, parseFederationGuestTicket, FEDERATION_ALPN } from '../../src/state/federation.js';
 import http from 'node:http';
 
@@ -315,6 +316,9 @@ describe('federation browse proxy over iroh (B reads A)', {
       extraFolders: { ashared: sharedA, aprivate: privateA },
       extraConfig: { federation: { enabled: true, serverName: 'Server A' } },
     });
+    // Each server starts its endpoint after it starts listening: a key A
+    // mints before then has no ticket, and B cannot dial before then.
+    await waitForFederationEndpoint(srvA, { name: 'server A' });
 
     // A is in public mode (no users), so minting needs no token.
     const mint = await fetch(`${srvA.baseUrl}/api/v1/admin/federation/keys`, {
@@ -328,6 +332,7 @@ describe('federation browse proxy over iroh (B reads A)', {
 
     // ── B: the browser. Pairs with A exactly as the admin UI would. ──
     srvB = await startServer({ extraConfig: { federation: { enabled: true, serverName: 'Server B' } } });
+    await waitForFederationEndpoint(srvB, { name: 'server B' });
 
     const add = await fetch(`${srvB.baseUrl}/api/v1/admin/federation/peers`, {
       method: 'POST',

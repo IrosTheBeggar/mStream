@@ -23,6 +23,7 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 import { fetchRefuses } from '../helpers/free-port.mjs';
 import { whileTheOsHandsOut } from '../helpers/fake-os-ports.mjs';
 
@@ -43,6 +44,9 @@ describe('federation dial side (B reads A over iroh)', { skip: available ? false
       extraFolders: { shared: sharedDir },
       extraConfig: { federation: { enabled: true } },
     });
+    // A starts its endpoint after it starts listening: a key minted before
+    // then comes back without a ticket.
+    await waitForFederationEndpoint(srvA, { name: 'server A' });
 
     // Public mode on A — mint without a token.
     const mint = await fetch(`${srvA.baseUrl}/api/v1/admin/federation/keys`, {

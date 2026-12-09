@@ -41,6 +41,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 
 let available = true;
 try { await import('@number0/iroh'); } catch { available = false; }
@@ -257,7 +258,9 @@ describe('discovery taste over federation: the peers section from a real paired 
     seedVectors(srvB, B_SONGS.map(([file, , , v]) => ['peerlib', `${file}.mp3`, v]));
 
     // B → A: a key granted peerlib only; A adds it from the ticket alone,
-    // so the peer row is named by B (federation.serverName).
+    // so the peer row is named by B (federation.serverName). B starts its
+    // endpoint after it starts listening, and mints no ticket before then.
+    await waitForFederationEndpoint(srvB, { name: 'server B' });
     const mint = await call(srvB, 'POST', '/api/v1/admin/federation/keys', { name: 'for-a', vpaths: ['peerlib'] });
     assert.equal(mint.status, 200, JSON.stringify(mint.body));
     assert.ok(mint.body.ticket, 'B must issue a ticket (endpoint up)');

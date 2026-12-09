@@ -40,6 +40,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 import { appendId3TextFrames } from '../helpers/id3.mjs';
 
 let available = true;
@@ -195,6 +196,9 @@ describe('discovery federation-copy (B copies from A over iroh)', { skip: availa
       }),
     ]);
 
+    // A starts its endpoint after it starts listening: a key minted before
+    // then comes back without a ticket.
+    await waitForFederationEndpoint(srvA, { name: 'server A' });
     const mint = await api(srvA, 'POST', '/api/v1/admin/federation/keys', { name: 'copier', vpaths: ['shared'] });
     assert.equal(mint.status, 200);
     assert.ok(mint.body.ticket, 'A must issue a ticket (endpoint up)');
