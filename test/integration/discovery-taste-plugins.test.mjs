@@ -73,6 +73,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 
 let available = true;
 try { await import('@number0/iroh'); } catch { available = false; }
@@ -381,6 +382,12 @@ describe('Discover\'s connected-server rows through the discovery plug-ins, unch
     seedVectors(srvB, B_SONGS.map((s) => ['peerlib', s.rel, s.vec]));
     seedVectors(srvC, C_SONGS.map((s) => ['ceelib', s.rel, s.vec]));
 
+    // B and C start their endpoints after they start listening, and mint no
+    // tickets before then.
+    await Promise.all([
+      waitForFederationEndpoint(srvB, { name: 'server B' }),
+      waitForFederationEndpoint(srvC, { name: 'server C' }),
+    ]);
     const mint = await call(srvB, 'POST', '/api/v1/admin/federation/keys', { name: 'for-a', vpaths: ['peerlib'] });
     assert.equal(mint.status, 200, JSON.stringify(mint.body));
     assert.ok(mint.body.ticket, 'B must issue a ticket (endpoint up)');

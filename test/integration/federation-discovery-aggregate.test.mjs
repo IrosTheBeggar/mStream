@@ -39,6 +39,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 import { mergePeerAnswers, createPeerStatusRecorder, recordPeerStatus } from '../../src/api/discovery-federation.js';
 import { isNovel, norm } from '../../src/db/discovery-novelty.js';
 
@@ -411,7 +412,9 @@ describe('discovery federation aggregate (B queries A over iroh)', { skip: avail
     seedDiscoveryDb(srvB, [['Be Somebody', SEED, null, null]]);
 
     // Two keys on A → two peer rows on B (same endpoint) = the cross-peer
-    // dedupe fixture. Public mode, so minting needs no token.
+    // dedupe fixture. Public mode, so minting needs no token. A starts its
+    // endpoint after it starts listening, and mints no ticket before then.
+    await waitForFederationEndpoint(srvA, { name: 'server A' });
     for (const name of ['peer-one', 'peer-two']) {
       const mint = await api(srvA, 'POST', '/api/v1/admin/federation/keys', { name, vpaths: ['shared'] });
       assert.equal(mint.status, 200);

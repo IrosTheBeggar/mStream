@@ -33,6 +33,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 import jwt from 'jsonwebtoken';
 import { parseFederationTicket, buildFederationTicket } from '../../src/state/federation.js';
 
@@ -202,8 +203,10 @@ describe('federation keys e2e (server with users)', () => {
       // federation still works (everything above), tickets are just null.
       return;
     }
-    assert.equal(status.running, true, 'boot wiring should have started the endpoint');
-    assert.ok(status.endpointId, 'running endpoint reports its id');
+    // Boot wiring starts the endpoint after the server starts listening, so
+    // it may still be coming up: the wait failing is this test failing.
+    const up = await waitForFederationEndpoint(srv, { token: adminToken });
+    assert.ok(up.endpointId, 'running endpoint reports its id');
 
     const keys = await (await fetch(`${srv.baseUrl}/api/v1/admin/federation/keys`, {
       headers: { 'x-access-token': adminToken },

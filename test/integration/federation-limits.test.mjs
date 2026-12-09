@@ -37,6 +37,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
 import { listenOnFreePort } from '../helpers/free-port.mjs';
 import jwt from 'jsonwebtoken';
 import express from 'express';
@@ -276,6 +277,10 @@ describe('federation bandwidth limits e2e', () => {
   });
 
   test('expiry: rejected in the past, enforced wall-wide, renewable, clearable', async () => {
+    // The ticket read below needs the endpoint up. The server starts it
+    // after it starts listening, and this suite does not wait for the scan.
+    await waitForFederationEndpoint(srv, { token: adminToken });
+
     // A past date never mints.
     const past = await fetch(`${srv.baseUrl}/api/v1/admin/federation/keys`, {
       method: 'POST',
