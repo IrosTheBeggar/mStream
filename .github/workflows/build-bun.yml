@@ -1044,7 +1044,7 @@ jobs:
 
       - name: Submit signing request (PE set)
         if: matrix.key == 'win-x64' && steps.collect-pes.outputs.policy != 'skip'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@v2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 075a387f-6509-4983-be83-cc89fa5ded20
@@ -2423,7 +2423,7 @@ jobs:
 
       - name: Submit signing request (installer)
         if: matrix.key == 'win-x64' && steps.collect-pes.outputs.policy != 'skip'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@v2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 075a387f-6509-4983-be83-cc89fa5ded20
