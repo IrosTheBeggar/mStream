@@ -87,7 +87,21 @@ The desktop app is [open source](https://github.com/IrosTheBeggar/mstream-termin
 
 ## MP3 Player
 
-Coming Soon!
+<p align="center">
+  <img src="docs/designs/mp3-player/gallery-front-now-playing.webp" alt="Now playing screen" height="200" />
+  <img src="docs/designs/mp3-player/gallery-angled-dance.webp" alt="The mStream DAP showing the dance screen" height="200" />
+  <img src="docs/designs/mp3-player/expansion-core2.webp" alt="The M5Stack Core2 board and its expansion slot" height="200" />
+</p>
+
+The mStream DAP is [available here](https://mstream.io/mp3-player/).
+
+The mStream DAP is an [open source firmware](https://github.com/IrosTheBeggar/mstream-mp3-player) built to run on the M5Stack Core2. It's a small MP3 player with some big features:
+
+* Supports up to 2TB SD cards
+* Tracks playback stats and syncs with your server
+* Bluetooth Classic (works with all headphones and Bluetooth speakers)
+* The [Desktop app](#desktop-client) can update the player firmware and sync your library to your SD card
+* Has an expansion slot for future battery and DAC upgrades
 
 
 ## Unique Features
