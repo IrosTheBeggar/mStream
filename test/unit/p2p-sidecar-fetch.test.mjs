@@ -13,10 +13,13 @@
  *   - a body larger than the pinned size is aborted mid-flight
  *   - malformed pins (repo/tag/file that aren't plain tokens) are treated
  *     as unfetchable, never interpolated into a URL
- *   - binaries the operator placed themselves (no receipt entry) are never
- *     re-fetched or replaced
- *   - installs the module made itself ARE refreshed when the manifest moves
- *     on (receipt-gated)
+ *   - the pin is law at the managed path: a binary there that does not hash
+ *     to the pin is replaced whoever put it there (the receipt is
+ *     provenance only), and an install is refreshed when the manifest moves
+ *     on
+ *   - a release bundle's staged copy, whose bytes the bundle changed on
+ *     purpose (VersionInfo stamp, code signing), is used as-is while the
+ *     bundler's staging marker records the current pin, and only then
  *   - concurrent ensures share one download (the ffmpeg-bootstrap
  *     single-flight lesson)
  *   - MSTREAM_SIDECAR_BASE swaps the URL base, not the verification
@@ -34,7 +37,10 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-import { ensureSidecar, manifestEntry, canAutoFetch, deriveAssetUrl, sidecarKey, reset } from '../../src/util/p2p-sidecar-bootstrap.js';
+import {
+  ensureSidecar, acquireSidecar, manifestEntry, canAutoFetch, deriveAssetUrl, sidecarKey, reset,
+  STAGED_MARKER, stagedMarker,
+} from '../../src/util/p2p-sidecar-bootstrap.js';
 
 const KEY = sidecarKey();
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -343,5 +349,145 @@ describe('p2p-sidecar-bootstrap: manifest-pinned fetch', () => {
     assert.equal(
       deriveAssetUrl(entry),
       `https://github.com/example-owner/example-repo/releases/download/v9.9.9/${entry.file}`);
+  });
+
+  // A release bundle stages this platform's sidecar beside the manifest at
+  // build time and then CHANGES its bytes on purpose: the bundler stamps
+  // Windows VersionInfo into it, and CI signs it (Authenticode on Windows,
+  // codesign on macOS). The staged copy therefore never hashes to the pin;
+  // scripts/build-bun.mjs records the pin it verified BEFORE the change in a
+  // staging marker. Two install layouts:
+  //   - same dir: appRoot is writable, so dataRoot == appRoot and the
+  //     bundle's bin/p2p-sidecar/ IS the managed install dir (the Windows
+  //     installer's %LOCALAPPDATA%\Programs\mStream, an unzipped bundle);
+  //   - read-only appRoot: the managed dir lives elsewhere, under dataRoot
+  //     (an .app in /Applications, a bundle under a system prefix).
+  describe('a bundle-staged copy whose bytes the bundle changed (acquireSidecar)', () => {
+    // The pinned bytes, then what the bundle did to them.
+    const STAMPED_BODY = Buffer.concat([GOOD_BODY, Buffer.from('VS_VERSION_INFO mStream 6.36.0, then signed')]);
+    const OTHER_KEY = KEY === 'p2p-sidecar-darwin-arm64' ? 'p2p-sidecar-win32-x64.exe' : 'p2p-sidecar-darwin-arm64';
+
+    // A bundle's bin/p2p-sidecar/: the manifest, the staged copy, and the
+    // marker as `marker` says: 'pin' is what the bundler writes, the rest
+    // are the ways a marker can fail to vouch for this copy under this pin.
+    function bundleDirs(label, { layout, marker = 'pin', body = STAMPED_BODY }) {
+      const { manifestDir, installDir: elsewhere } = freshDirs(label);
+      writeManifest(manifestDir);
+      const entry = manifestEntry({ manifestDir });
+      const staged = path.join(manifestDir, KEY);
+      fs.writeFileSync(staged, body);
+      const markers = {
+        'pin': stagedMarker(KEY, entry, { stagedBy: 'mStream 6.36.0' }),
+        'other-pin': stagedMarker(KEY, { ...entry, tag: 'v0.9.9-older', sha256: sha256(Buffer.from('an older build')), size: 14 }),
+        'other-sha': stagedMarker(KEY, { ...entry, sha256: sha256(Buffer.from('another build under the same tag')) }),
+        'other-tag': stagedMarker(KEY, { ...entry, tag: 'v0.9.9-retagged' }),
+        'other-key': stagedMarker(OTHER_KEY, entry),
+        'malformed': '{"staged": {',
+        'none': null,
+      };
+      const doc = markers[marker];
+      if (doc !== null) {
+        fs.writeFileSync(path.join(manifestDir, STAGED_MARKER), typeof doc === 'string' ? doc : JSON.stringify(doc, null, 2));
+      }
+      return { manifestDir, installDir: layout === 'same-dir' ? manifestDir : elsewhere, staged };
+    }
+
+    test('same dir (the Windows installer layout): the stamped copy is used as-is, never replaced by a download', async () => {
+      const { manifestDir, installDir, staged } = bundleDirs('staged-same', { layout: 'same-dir' });
+      const got = await acquireSidecar({ candidate: staged, bundle: true, manifestDir, installDir, probe: okProbe });
+      assert.equal(got, staged);
+      assert.deepEqual(hits, [], 'the bundled copy must not be re-fetched');
+      assert.deepEqual(fs.readFileSync(staged), STAMPED_BODY, 'the stamped (and signed) bytes stay on disk');
+      assert.equal(fs.existsSync(path.join(installDir, '.fetched.json')), false, 'no receipt: nothing was installed');
+    });
+
+    test('read-only appRoot: the stamped copy is used, and no managed install is fetched beside it', async () => {
+      const { manifestDir, installDir, staged } = bundleDirs('staged-ro', { layout: 'read-only' });
+      const got = await acquireSidecar({ candidate: staged, bundle: true, manifestDir, installDir, probe: okProbe });
+      assert.equal(got, staged);
+      assert.deepEqual(hits, [], 'the unsigned release asset must not be fetched in its place');
+      assert.equal(fs.existsSync(path.join(installDir, KEY)), false);
+    });
+
+    test('offline: a bundle runs the sidecar it ships, with the release store unreachable', async () => {
+      process.env.MSTREAM_SIDECAR_BASE = 'http://127.0.0.1:9'; // refused at once, locally
+      for (const layout of ['same-dir', 'read-only']) {
+        reset();
+        const { manifestDir, installDir, staged } = bundleDirs(`staged-offline-${layout}`, { layout });
+        const got = await acquireSidecar({ candidate: staged, bundle: true, manifestDir, installDir, probe: okProbe });
+        assert.equal(got, staged, `${layout}: the bundled copy runs without a download`);
+      }
+    });
+
+    // Every way a marker can fail to vouch for THIS copy under THIS pin in a
+    // compiled bundle. Each must leave pin-is-law exactly as it was.
+    const NOT_VOUCHED = [
+      { name: 'no marker (a bundle from before markers)', marker: 'none' },
+      { name: 'a marker for another pin (the manifest moved on)', marker: 'other-pin' },
+      { name: 'a marker for another build under the same tag', marker: 'other-sha' },
+      { name: 'a marker for the same build under another tag', marker: 'other-tag' },
+      { name: 'a marker for another platform key', marker: 'other-key' },
+      { name: 'a malformed marker', marker: 'malformed' },
+      { name: 'a marker outside a compiled bundle (a Node-run checkout)', marker: 'pin', bundle: false },
+    ];
+
+    test('same dir: a copy the marker does not vouch for is replaced with the pinned build', async () => {
+      for (const v of NOT_VOUCHED) {
+        reset();
+        hits.length = 0;
+        const { manifestDir, installDir, staged } = bundleDirs(`nv-same-${NOT_VOUCHED.indexOf(v)}`, { layout: 'same-dir', marker: v.marker });
+        const got = await acquireSidecar({ candidate: staged, bundle: v.bundle ?? true, manifestDir, installDir, probe: okProbe });
+        assert.equal(got, staged, v.name);
+        assert.equal(hits.length, 1, `${v.name}: exactly one fetch of the pinned build`);
+        assert.deepEqual(fs.readFileSync(staged), GOOD_BODY, `${v.name}: the pinned bytes replace it`);
+      }
+    });
+
+    test('read-only appRoot: a copy the marker does not vouch for is bypassed for the managed install', async () => {
+      for (const v of NOT_VOUCHED) {
+        reset();
+        hits.length = 0;
+        const { manifestDir, installDir, staged } = bundleDirs(`nv-ro-${NOT_VOUCHED.indexOf(v)}`, { layout: 'read-only', marker: v.marker });
+        const got = await acquireSidecar({ candidate: staged, bundle: v.bundle ?? true, manifestDir, installDir, probe: okProbe });
+        assert.equal(got, path.join(installDir, KEY), v.name);
+        assert.equal(hits.length, 1, `${v.name}: exactly one fetch of the pinned build`);
+        assert.deepEqual(fs.readFileSync(got), GOOD_BODY, `${v.name}: the managed install is the pinned build`);
+        assert.deepEqual(fs.readFileSync(staged), STAMPED_BODY, `${v.name}: the read-only copy is left as it was`);
+      }
+    });
+
+    test('a marker vouches only for the copy beside it: not for the managed install, not for another candidate', async () => {
+      // The managed install, read-only layout: a drifted binary there with a
+      // marker of its own beside it. Markers count only in the bundle's dir.
+      const ro = bundleDirs('beside-managed', { layout: 'read-only', marker: 'none' });
+      fs.rmSync(ro.staged);
+      const managed = path.join(ro.installDir, KEY);
+      fs.writeFileSync(managed, STAMPED_BODY);
+      fs.writeFileSync(path.join(ro.installDir, STAGED_MARKER), JSON.stringify(stagedMarker(KEY, manifestEntry({ manifestDir: ro.manifestDir }))));
+      const got = await acquireSidecar({ candidate: managed, bundle: true, manifestDir: ro.manifestDir, installDir: ro.installDir, probe: okProbe });
+      assert.equal(got, managed);
+      assert.equal(hits.length, 1, 'the drifted managed install is replaced');
+      assert.deepEqual(fs.readFileSync(managed), GOOD_BODY);
+
+      // Another candidate path, while the bundle's marker vouches for the
+      // (absent) copy beside it: that candidate must hash to the pin.
+      reset();
+      hits.length = 0;
+      const other = bundleDirs('other-candidate', { layout: 'read-only' });
+      fs.rmSync(other.staged);
+      const elsewhere = path.join(tmpRoot, 'other-candidate-elsewhere', KEY);
+      fs.mkdirSync(path.dirname(elsewhere), { recursive: true });
+      fs.writeFileSync(elsewhere, STAMPED_BODY);
+      const got2 = await acquireSidecar({ candidate: elsewhere, bundle: true, manifestDir: other.manifestDir, installDir: other.installDir, probe: okProbe });
+      assert.equal(got2, path.join(other.installDir, KEY), 'bypassed for the managed install');
+      assert.equal(hits.length, 1);
+    });
+
+    test('a staged copy that is still the release asset needs no marker (Linux bundles)', async () => {
+      const { manifestDir, installDir, staged } = bundleDirs('linux-staged', { layout: 'read-only', marker: 'none', body: GOOD_BODY });
+      const got = await acquireSidecar({ candidate: staged, bundle: true, manifestDir, installDir, probe: okProbe });
+      assert.equal(got, staged);
+      assert.deepEqual(hits, []);
+    });
   });
 });

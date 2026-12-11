@@ -226,13 +226,15 @@ export function killSidecarForRestart() {
   return true;
 }
 
-// Acquire a binary to spawn. A dev build or an operator-placed prebuilt wins
-// untouched; otherwise the bootstrap fetches (or refreshes) the managed
-// install from the manifest-pinned release assets — so the first start on a
-// fresh checkout downloads ~20 MB once, with every byte sha256-verified
-// against the committed manifest, instead of every clone carrying all nine
-// platforms' binaries forever. Failures reject with the bootstrap's own
-// actionable cause (checksum refused, no build published, download failed).
+// Acquire a binary to spawn. A dev build wins untouched; everything else is
+// the manifest-pinned build, and the bootstrap decides which copy that is
+// (acquireSidecar): one already on disk that is the pinned build, else the
+// managed install, fetched (or refreshed) from the manifest-pinned release
+// assets — so the first start on a fresh checkout downloads ~20 MB once, with
+// every byte sha256-verified against the committed manifest, instead of every
+// clone carrying all nine platforms' binaries forever. Failures reject with
+// the bootstrap's own actionable cause (checksum refused, no build published,
+// download failed).
 async function acquireSidecarBinary() {
   // resolveSidecarBinary() answering null is not enough on its own: the
   // managed install below would still find (or fetch) the pinned binary.
@@ -251,26 +253,8 @@ async function acquireSidecarBinary() {
     return bin;
   }
 
-  // A prebuilt that is NOT the managed path (read-only appRoot: a bundle's
-  // staged binary, a system-prefix install) can't be replaced in place —
-  // verify it against the pin where one exists: a match (the normal bundle
-  // case — staged from the same pinned release at build time) is used
-  // as-is; a mismatch falls through to ensureSidecar, which fetches the
-  // pinned build into the writable managed dir instead.
-  if (bin && bin !== sidecarBootstrap.managedSidecarPath()) {
-    const entry = sidecarBootstrap.manifestEntry();
-    if (!entry) { return bin; } // nothing pinned for this platform — nothing to enforce
-    const actual = await sidecarBootstrap.computeFileChecksum(bin);
-    if (actual === entry.sha256) { return bin; }
-    winston.warn(`[p2p-sidecar] staged binary at ${bin} does not match the manifest pin `
-      + `(${actual.slice(0, 12)}… vs ${entry.sha256.slice(0, 12)}…) — using the managed install instead`);
-  }
-
-  // The managed path: ensureSidecar hash-verifies what exists against the
-  // pin and downloads/replaces as needed (or throws with the cause).
-  const ensured = await sidecarBootstrap.ensureSidecar();
-  if (ensured) { return ensured; }
-  if (bin) { return bin; } // on disk but unmanaged coverage — still spawnable
+  const acquired = await sidecarBootstrap.acquireSidecar({ candidate: bin });
+  if (acquired) { return acquired; }
   throw new Error(
     'p2p-sidecar binary not found and no downloadable build is pinned for this platform — ' +
     'clone+build the sidecar repo into this checkout (the dev build overrides the pin; ' +

@@ -890,6 +890,11 @@ jobs:
       # presence, valid JSON, and — for ffmpeg — a pin for this leg's own
       # platform. The p2p-sidecar manifest backs its runtime-fetch fallback
       # rung; presence + JSON is enough (musl legs ship manifest-musl.json).
+      # Where the bundle staged the sidecar AND changes its bytes (win-x64:
+      # VersionInfo stamp + Authenticode; darwin: codesign), it must also
+      # ship bin/p2p-sidecar/staged.json naming the manifest's pin: without
+      # it the runtime cannot tell the signed copy from drift and swaps in an
+      # unsigned download (src/util/p2p-sidecar-bootstrap.js acquireSidecar).
       - name: Assert the pin manifests shipped
         shell: bash
         run: |
@@ -916,7 +921,20 @@ jobs:
               console.error('::error::bin/ffmpeg/manifest.json in the bundle has no pin for ' + process.argv[2]);
               process.exit(1);
             }
-            read(process.argv[1] + '/p2p-sidecar/' + process.argv[3]);
+            const sm = read(process.argv[1] + '/p2p-sidecar/' + process.argv[3]);
+            if (process.argv[2] === 'win32-x64' || process.argv[2].startsWith('darwin-')) {
+              const skey = 'p2p-sidecar-' + process.argv[2] + (process.argv[2] === 'win32-x64' ? '.exe' : '');
+              if (fs.existsSync(process.argv[1] + '/p2p-sidecar/' + skey)) {
+                const pin = (sm.assets || {})[skey];
+                const marker = process.argv[1] + '/p2p-sidecar/staged.json';
+                const rec = fs.existsSync(marker) ? (read(marker).staged || {})[skey] : null;
+                if (!pin || !rec || rec.repo !== sm.repo || rec.tag !== sm.tag || rec.file !== pin.file
+                    || rec.sha256 !== pin.sha256 || rec.size !== pin.size) {
+                  console.error('::error::bin/p2p-sidecar/staged.json is missing from the bundle or does not name the manifest pin for ' + skey);
+                  process.exit(1);
+                }
+              }
+            }
             // mstream-player: no musl build, so only glibc/darwin/win legs
             // ship its manifest — and it must pin this leg's own binary.
             if (process.argv[4] !== 'musl') {

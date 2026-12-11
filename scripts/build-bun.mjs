@@ -311,6 +311,26 @@ for (const [dir, file] of sidecars) {
   }
 }
 
+// A small data file for bin/<family>/ in the bundle: a pin manifest, the
+// sidecar's staging marker. macOS: real file in Contents/Resources, relative
+// symlink from MacOS/bin/<family>/ — codesign's nested-code scan rejects
+// loose non-Mach-O files under MacOS (the same rule that put webapp/ and
+// install.sh in Resources), a symlink is sealed as a symlink, and the
+// runtime's appRoot-relative read resolves through it unchanged.
+function shipBinDataFile(family, file, data) {
+  const destDir = join(contentRoot, 'bin', family);
+  mkdirSync(destDir, { recursive: true });
+  if (isMac) {
+    const resRoot = join(stageDir, 'mStream.app', 'Contents', 'Resources');
+    const resName = `${family}-${file}`;
+    mkdirSync(resRoot, { recursive: true });
+    writeFileSync(join(resRoot, resName), data);
+    symlinkSync(join('..', '..', '..', 'Resources', resName), join(destDir, file));
+  } else {
+    writeFileSync(join(destDir, file), data);
+  }
+}
+
 // p2p-sidecar (discovery network): the crate lives in its own repo
 // (IrosTheBeggar/mstream-p2p-sidecar) and the binaries left git — bundles
 // BAKE the target's binary in at build time, fetched from the release
@@ -321,7 +341,16 @@ for (const [dir, file] of sidecars) {
 // installs never fetch; npm/source/Docker installs keep fetch-on-first-use.
 // The Windows copy is VersionInfo-stamped like the other sidecars (the
 // staged bytes then legitimately differ from the manifest sha — verify
-// happens BEFORE the stamp) and gets Authenticode-signed with the PE set.
+// happens BEFORE the stamp) and gets Authenticode-signed with the PE set;
+// the macOS copy is codesigned by the bundle's sign walk. Those copies
+// never hash to the pin, so the bundle also ships a staging marker beside
+// them (bin/p2p-sidecar/staged.json): the pin these bytes were verified
+// against before anything changed them. The runtime uses the staged copy
+// as-is while that marker names the manifest's pin, and enforces the pin by
+// hash everywhere else (src/util/p2p-sidecar-bootstrap.js acquireSidecar).
+// Without it, every Windows and macOS bundle threw its stamped, signed
+// sidecar away for an unsigned download. Any NEW step that changes the
+// staged bytes on another platform needs the marker there too.
 // CI without the asset = a broken release, fail loud (launcher precedent);
 // local/offline builds warn and ship without — the runtime fetch is the
 // fallback. MSTREAM_SIDECAR_BASE mirrors apply here too (pins still hold).
@@ -390,6 +419,16 @@ for (const [dir, file] of sidecars) {
           console.warn(`  WARN: ${msg}`);
         }
       }
+      // The staging marker (see the block comment): what was verified, not a
+      // hash of the final bytes — signing happens after this script is done.
+      // Linux copies stay the release asset byte for byte; the runtime's
+      // hash check covers them, so they get none.
+      if (t.plat === 'win32' || isMac) {
+        const { STAGED_MARKER, stagedMarker } = await import('../src/util/p2p-sidecar-bootstrap.js');
+        shipBinDataFile('p2p-sidecar', STAGED_MARKER,
+          `${JSON.stringify(stagedMarker(scName, entry, { stagedBy: `mStream ${pkg.version}` }), null, 2)}\n`);
+        console.log(`  wrote bin/p2p-sidecar/${STAGED_MARKER}: the ${entry.tag} pin these bytes were verified against`);
+      }
     }
   }
 }
@@ -405,29 +444,15 @@ for (const [dir, file] of sidecars) {
 // offline local builds) — the "falls back to runtime fetch" promise above
 // holds only if the pins ship. yt-dlp is never baked: it is fetched on first
 // use and kept current daily (src/util/yt-dlp-bootstrap.js), so a bundle
-// only ever carries its pins. macOS: real file in Contents/Resources,
-// relative symlink from MacOS/bin/<family>/ — codesign's nested-code scan
-// rejects loose non-Mach-O files under MacOS (the same rule that put
-// webapp/ and install.sh in Resources), a symlink is sealed as a symlink,
-// and the runtime's appRoot-relative read resolves through it unchanged.
+// only ever carries its pins. macOS: shipBinDataFile puts each in
+// Contents/Resources behind a symlink.
 for (const m of [
   { family: 'ffmpeg', file: 'manifest.json' },
   { family: 'p2p-sidecar', file: t.musl ? 'manifest-musl.json' : 'manifest.json' },
   { family: 'yt-dlp', file: t.musl ? 'manifest-musl.json' : 'manifest.json' },
   ...(t.musl ? [] : [{ family: 'mstream-player', file: 'manifest.json' }]),
 ]) {
-  const src = join(root, 'bin', m.family, m.file);
-  const destDir = join(contentRoot, 'bin', m.family);
-  mkdirSync(destDir, { recursive: true });
-  if (isMac) {
-    const resRoot = join(stageDir, 'mStream.app', 'Contents', 'Resources');
-    const resName = `${m.family}-${m.file}`;
-    mkdirSync(resRoot, { recursive: true });
-    cpSync(src, join(resRoot, resName));
-    symlinkSync(join('..', '..', '..', 'Resources', resName), join(destDir, m.file));
-  } else {
-    cpSync(src, join(destDir, m.file));
-  }
+  shipBinDataFile(m.family, m.file, readFileSync(join(root, 'bin', m.family, m.file)));
 }
 
 // mstream-player (server audio): the crate left git for its own repo
