@@ -67,6 +67,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## Einzigartige Funktionen
+
+* **Schnellverbindung (Quick Connect) über Iroh** - Verbinde Server und Clients, ohne Portweiterleitung, SSL-Zertifikate, DNS usw. einzurichten.
+* **P2P-Musikempfehlungen** - Basiert auf dem Netzwerkprotokoll Iroh Gossip. Erhalte Musikempfehlungen von anderen mStream-Nutzern.
+* **Föderation** - mehrere mStream-Server miteinander verbinden
+* **Auto DJ** - endlose Playlists, die Musik von jedem Server in einem föderierten Netzwerk einbeziehen können. Nutzt das lokale Deep-Learning-KI-Modell Discogs effNet, um ähnlich klingende Titel zu finden.
+
+
 ## Mobile Clients
 
 [<img src="../../webapp/assets/img/play-store-logo.png" alt="mStream bei Google Play" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="../../webapp/assets/img/app-store-logo.png" alt="mStream im App Store" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -88,15 +96,21 @@ Die Desktop-App ist [Open Source](https://github.com/IrosTheBeggar/mstream-termi
 
 ## MP3-Player
 
-Demnächst verfügbar!
+<p align="center">
+  <img src="../designs/mp3-player/gallery-front-now-playing.webp" alt="Bildschirm „Wiedergabe“" height="200" />
+  <img src="../designs/mp3-player/gallery-angled-dance.webp" alt="Der mStream DAP mit dem Tanzbildschirm" height="200" />
+  <img src="../designs/mp3-player/expansion-core2.webp" alt="Die M5Stack-Core2-Platine und ihr Erweiterungssteckplatz" height="200" />
+</p>
 
+Der mStream DAP ist [hier erhältlich](https://mstream.io/mp3-player/).
 
-## Einzigartige Funktionen
+Der mStream DAP ist eine [Open-Source-Firmware](https://github.com/IrosTheBeggar/mstream-mp3-player), die für den M5Stack Core2 entwickelt wurde. Ein kleiner MP3-Player mit großen Funktionen:
 
-* **Schnellverbindung (Quick Connect) über Iroh** - Verbinde Server und Clients, ohne Portweiterleitung, SSL-Zertifikate, DNS usw. einzurichten.
-* **P2P-Musikempfehlungen** - Basiert auf dem Netzwerkprotokoll Iroh Gossip. Erhalte Musikempfehlungen von anderen mStream-Nutzern.
-* **Föderation** - mehrere mStream-Server miteinander verbinden
-* **Auto DJ** - endlose Playlists, die Musik von jedem Server in einem föderierten Netzwerk einbeziehen können. Nutzt das lokale Deep-Learning-KI-Modell Discogs effNet, um ähnlich klingende Titel zu finden.
+* Unterstützt SD-Karten mit bis zu 2 TB
+* Erfasst Wiedergabestatistiken und synchronisiert sie mit deinem Server
+* Bluetooth Classic (funktioniert mit allen Kopfhörern und Bluetooth-Lautsprechern)
+* Die [Desktop-App](#desktop-client) kann die Firmware des Players aktualisieren und deine Bibliothek auf die SD-Karte synchronisieren
+* Hat einen Erweiterungssteckplatz für künftige Akku- und DAC-Upgrades
 
 
 ## Weitere Funktionen

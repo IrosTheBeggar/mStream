@@ -67,6 +67,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## Уникальные возможности
+
+* **Быстрое подключение (Quick Connect) через Iroh** - Подключайте клиенты к серверу без настройки проброса портов, SSL-сертификатов, DNS и т. д.
+* **Музыкальные рекомендации P2P** - Работают на сетевом протоколе Iroh Gossip. Получайте музыкальные рекомендации от других пользователей mStream.
+* **Федерация** - объединяйте несколько серверов mStream
+* **Авто-DJ** - бесконечные плейлисты, в которые может попадать музыка с любого сервера федеративной сети. Использует локальную ИИ-модель глубокого обучения Discogs effNet, чтобы находить похожие по звучанию треки.
+
+
 ## Мобильные клиенты
 
 [<img src="../../webapp/assets/img/play-store-logo.png" alt="mStream в Google Play" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="../../webapp/assets/img/app-store-logo.png" alt="mStream в App Store" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -88,15 +96,21 @@ irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 |
 
 ## MP3-плеер
 
-Скоро!
+<p align="center">
+  <img src="../designs/mp3-player/gallery-front-now-playing.webp" alt="Экран воспроизведения" height="200" />
+  <img src="../designs/mp3-player/gallery-angled-dance.webp" alt="mStream DAP с экраном танца" height="200" />
+  <img src="../designs/mp3-player/expansion-core2.webp" alt="Плата M5Stack Core2 и её слот расширения" height="200" />
+</p>
 
+mStream DAP [можно приобрести здесь](https://mstream.io/mp3-player/).
 
-## Уникальные возможности
+mStream DAP — это [прошивка с открытым исходным кодом](https://github.com/IrosTheBeggar/mstream-mp3-player) для M5Stack Core2. Это маленький MP3-плеер с большими возможностями:
 
-* **Быстрое подключение (Quick Connect) через Iroh** - Подключайте клиенты к серверу без настройки проброса портов, SSL-сертификатов, DNS и т. д.
-* **Музыкальные рекомендации P2P** - Работают на сетевом протоколе Iroh Gossip. Получайте музыкальные рекомендации от других пользователей mStream.
-* **Федерация** - объединяйте несколько серверов mStream
-* **Авто-DJ** - бесконечные плейлисты, в которые может попадать музыка с любого сервера федеративной сети. Использует локальную ИИ-модель глубокого обучения Discogs effNet, чтобы находить похожие по звучанию треки.
+* Поддерживает SD-карты объёмом до 2 ТБ
+* Ведёт статистику прослушивания и синхронизирует её с вашим сервером
+* Bluetooth Classic (работает со всеми наушниками и Bluetooth-колонками)
+* [Приложение для компьютера](#клиент-для-компьютера) умеет обновлять прошивку плеера и синхронизировать вашу библиотеку с SD-картой
+* Есть слот расширения для будущих улучшений аккумулятора и ЦАП
 
 
 ## Другие возможности

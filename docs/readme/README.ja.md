@@ -67,6 +67,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## 独自の機能
+
+* **Iroh によるクイック接続 (Quick Connect)** - ポートフォワーディング、SSL 証明書、DNS などを設定せずに、サーバーとクライアントを接続できます。
+* **P2P の音楽おすすめ** - Iroh Gossip ネットワークプロトコルを基盤としています。ほかの mStream ユーザーからおすすめの音楽が届きます。
+* **フェデレーション** - 複数の mStream サーバーを相互に接続できます
+* **Auto DJ** - フェデレーションネットワーク内のどのサーバーからでも音楽を取り込める、終わりのないプレイリストです。ローカルで動作するディープラーニング AI モデル Discogs effNet を使って、似たサウンドの曲を見つけます。
+
+
 ## モバイルクライアント
 
 [<img src="../../webapp/assets/img/play-store-logo.png" alt="Google Play で mStream を入手" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="../../webapp/assets/img/app-store-logo.png" alt="App Store で mStream を入手" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -88,15 +96,21 @@ irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 |
 
 ## MP3 プレーヤー
 
-近日公開！
+<p align="center">
+  <img src="../designs/mp3-player/gallery-front-now-playing.webp" alt="再生中の画面" height="200" />
+  <img src="../designs/mp3-player/gallery-angled-dance.webp" alt="ダンス画面を表示した mStream DAP" height="200" />
+  <img src="../designs/mp3-player/expansion-core2.webp" alt="M5Stack Core2 の基板と拡張スロット" height="200" />
+</p>
 
+mStream DAP は[こちらで入手できます](https://mstream.io/mp3-player/)。
 
-## 独自の機能
+mStream DAP は、M5Stack Core2 で動作する[オープンソースのファームウェア](https://github.com/IrosTheBeggar/mstream-mp3-player)です。小さな MP3 プレーヤーですが、大きな機能を備えています。
 
-* **Iroh によるクイック接続 (Quick Connect)** - ポートフォワーディング、SSL 証明書、DNS などを設定せずに、サーバーとクライアントを接続できます。
-* **P2P の音楽おすすめ** - Iroh Gossip ネットワークプロトコルを基盤としています。ほかの mStream ユーザーからおすすめの音楽が届きます。
-* **フェデレーション** - 複数の mStream サーバーを相互に接続できます
-* **Auto DJ** - フェデレーションネットワーク内のどのサーバーからでも音楽を取り込める、終わりのないプレイリストです。ローカルで動作するディープラーニング AI モデル Discogs effNet を使って、似たサウンドの曲を見つけます。
+* 最大 2TB の SD カードに対応
+* 再生統計を記録し、サーバーと同期
+* Bluetooth Classic（すべてのヘッドホンと Bluetooth スピーカーで動作）
+* [デスクトップアプリ](#デスクトップクライアント)でプレーヤーのファームウェアを更新し、ライブラリを SD カードに同期可能
+* 将来のバッテリーや DAC のアップグレードに対応する拡張スロットを搭載
 
 
 ## その他の機能
