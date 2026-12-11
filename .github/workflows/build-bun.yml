@@ -424,9 +424,15 @@ jobs:
     # a failure. Every smoke curl also carries --max-time. A full build+smoke
     # is ~2 minutes today — but the darwin legs' notarize path waits on Apple
     # for up to 20 minutes (notarytool --timeout below) BEFORE staple, re-zip,
-    # and the smoke battery run, so those legs get the headroom to match; the
-    # tight cap stays for every other leg.
-    timeout-minutes: ${{ startsWith(matrix.key, 'darwin') && 50 || 30 }}
+    # and the smoke battery run, so those legs get the headroom to match. The
+    # win-x64 leg under the release-signing policy (tags, and dispatches with
+    # signing-policy=release-signing) waits on TWO manual SignPath approvals
+    # — the PE set, then the setup.exe — each with a 2-hour wait budget
+    # (wait-for-completion-timeout-in-seconds: 7200), so it gets 2 x 120
+    # minutes plus the build+smoke time; under 30 minutes a slow approval
+    # would kill the leg and skip the release job. The tight cap stays for
+    # every other leg (test-signing dispatches auto-approve).
+    timeout-minutes: ${{ startsWith(matrix.key, 'darwin') && 50 || (matrix.key == 'win-x64' && (github.ref_type == 'tag' || inputs.signing-policy == 'release-signing')) && 270 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -974,12 +980,17 @@ jobs:
       # everything downstream — smoke battery included — exercises the
       # SIGNED binaries. Mirrors the darwin posture: tags sign with the
       # Foundation cert behind a manual approval (the job waits; approve
-      # promptly — a paused Windows runner still burns minutes); dispatches
-      # prove the pipeline with the auto-approved test certificate; PRs and
-      # forks ship unsigned; a tag with the token missing fails LOUDLY.
+      # promptly — both approvals, this one and the installer's, must land
+      # inside the job's timeout-minutes, raised for signing builds at the
+      # top of this job); dispatches prove the pipeline with the
+      # auto-approved test certificate; PRs and forks ship unsigned; a tag
+      # with the token missing fails LOUDLY.
       # Only the PE set is uploaded (not the whole stage): the artifact
       # configuration (build/signpath/win-bundle-pes.xml, live copy in the
-      # SignPath UI) describes exactly these five files.
+      # SignPath UI) describes exactly these six files — the same set
+      # scripts/check-win-versioninfo.ps1 accounts for ($known + $upstream).
+      # Staging another PE means changing all four places in one change:
+      # that script, this step, the apply step below, and the XML (+ UI).
       - name: Collect Windows PEs for signing (win-x64)
         if: matrix.key == 'win-x64'
         id: collect-pes
@@ -1014,10 +1025,10 @@ jobs:
           VER4=$(node --input-type=module -e "import {windowsVersion} from './scripts/win-versioninfo.mjs'; import {readFileSync} from 'node:fs'; console.log(windowsVersion(JSON.parse(readFileSync('package.json','utf8')).version))")
           echo "ver4=$VER4" >> "$GITHUB_OUTPUT"
           D=$(ls -d dist/stage/mStream-*-win-x64)
-          mkdir -p signing/pe-set/bin/rust-parser signing/pe-set/bin/rust-server-audio signing/pe-set/bin/p2p-sidecar signing/pe-set/bin/iroh
+          mkdir -p signing/pe-set/bin/rust-parser signing/pe-set/bin/mstream-player signing/pe-set/bin/p2p-sidecar signing/pe-set/bin/iroh
           cp "$D/mStream.exe" "$D/mstream-server.exe" signing/pe-set/
           cp "$D/bin/rust-parser/rust-parser-win32-x64.exe" signing/pe-set/bin/rust-parser/
-          cp "$D/bin/rust-server-audio/rust-server-audio-win32-x64.exe" signing/pe-set/bin/rust-server-audio/
+          cp "$D/bin/mstream-player/mstream-player-win32-x64.exe" signing/pe-set/bin/mstream-player/
           cp "$D/bin/p2p-sidecar/p2p-sidecar-win32-x64.exe" signing/pe-set/bin/p2p-sidecar/
           cp "$D/bin/iroh/iroh.win32-x64-msvc.node" signing/pe-set/bin/iroh/
           echo "collected 6 PEs for $mode (version $VER4)"
@@ -1033,7 +1044,7 @@ jobs:
 
       - name: Submit signing request (PE set)
         if: matrix.key == 'win-x64' && steps.collect-pes.outputs.policy != 'skip'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 075a387f-6509-4983-be83-cc89fa5ded20
@@ -1077,7 +1088,7 @@ jobs:
             @('signing/pe-signed/mStream.exe', "$D/mStream.exe"),
             @('signing/pe-signed/mstream-server.exe', "$D/mstream-server.exe"),
             @('signing/pe-signed/bin/rust-parser/rust-parser-win32-x64.exe', "$D/bin/rust-parser/rust-parser-win32-x64.exe"),
-            @('signing/pe-signed/bin/rust-server-audio/rust-server-audio-win32-x64.exe', "$D/bin/rust-server-audio/rust-server-audio-win32-x64.exe"),
+            @('signing/pe-signed/bin/mstream-player/mstream-player-win32-x64.exe', "$D/bin/mstream-player/mstream-player-win32-x64.exe"),
             @('signing/pe-signed/bin/p2p-sidecar/p2p-sidecar-win32-x64.exe', "$D/bin/p2p-sidecar/p2p-sidecar-win32-x64.exe"),
             @('signing/pe-signed/bin/iroh/iroh.win32-x64-msvc.node', "$D/bin/iroh/iroh.win32-x64-msvc.node")
           )
@@ -2357,8 +2368,9 @@ jobs:
       # artifact at all. ISCC ships on the windows-latest image; per-user
       # install to {localappdata}\Programs\mStream (same location
       # install.ps1 uses); design notes live in build/windows-installer.iss.
-      # When SignPath lands, PE signing slots in before the snapshot and
-      # setup.exe signing after this step.
+      # On signing builds the snapshot holds the SignPath-signed PEs (signing
+      # runs before it), and the setup.exe gets its own signing request
+      # right after this step.
       - name: Build Windows installer (win-x64)
         if: matrix.key == 'win-x64'
         shell: pwsh
@@ -2411,7 +2423,7 @@ jobs:
 
       - name: Submit signing request (installer)
         if: matrix.key == 'win-x64' && steps.collect-pes.outputs.policy != 'skip'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 075a387f-6509-4983-be83-cc89fa5ded20
