@@ -63,6 +63,7 @@
   <script src="assets/js/lib/hyst-modal.js"></script>
   <link rel="stylesheet" href="assets/css/modal.css">
 
+  <script src="assets/js/mstream.play-session.js"></script>
   <script src="assets/js/mstream.player.js"></script>
 
   <!-- Lazy Loading Polyfill-->
@@ -95,15 +96,16 @@
   <form id="downform" action="" target="frameframe" method="POST"></form>
   <iframe id="downframe" src="" width="0" height="0" tabindex="-1" title="empty" hidden name="frameframe"></iframe>
 
-  <!-- Sonic Path: save-as-playlist name modal -->
-  <div class="hystmodal" id="spathSaveModal" aria-hidden="true">
+  <!-- Save-as-playlist name modal: the Sonic Path and the Discover page
+       (m.js openSavePlaylistModal) -->
+  <div class="hystmodal" id="savePlaylistModal" aria-hidden="true">
       <div class="hystmodal__wrap">
         <div class="hystmodal__window" role="dialog" aria-modal="true">
           <a data-hystclose class="hystmodal__close" data-i18n="modal.close">Close</a>
           <div class="hystmodal__styled">
             <h5 data-i18n="sonicPath.saveAsPlaylist">Save as Playlist</h5>
-            <form action="javascript:sonicPathSavePlaylist()">
-              <input id="spath_playlist_name" autocomplete="off" type="text" required placeholder="Enter your playlist name" pattern="[a-zA-Z0-9 _-]+" data-i18n="playlist.namePlaceholder" data-i18n-attr="placeholder">
+            <form action="javascript:savePlaylistFromModal()">
+              <input id="save_playlist_name" autocomplete="off" type="text" required placeholder="Enter your playlist name" pattern="[a-zA-Z0-9 _-]+" data-i18n="playlist.namePlaceholder" data-i18n-attr="placeholder">
               <button type="submit" class="button2" data-i18n="modal.save">Save</button>
             </form>
           </div>
@@ -266,7 +268,6 @@
         <div class="hystmodal__styled">
           <div style="display:flex; gap:0; margin-bottom:16px; border-bottom:1px solid rgba(255,255,255,0.2);">
             <button id="tab_upload" onclick="switchUploadTab('upload')" style="flex:1; padding:10px; background:none; border:none; color:#fff; cursor:pointer; font-size:14px; font-weight:bold; border-bottom:2px solid transparent;" data-i18n="upload.tabFiles">Upload Files</button>
-            <button id="tab_ytdl" onclick="switchUploadTab('ytdl')" style="flex:1; padding:10px; background:none; border:none; color:#fff; cursor:pointer; font-size:14px; font-weight:bold; border-bottom:2px solid transparent;" data-i18n="upload.tabYoutube">Youtube DL</button>
             <button id="tab_torrent" onclick="switchUploadTab('torrent')" style="flex:1; padding:10px; background:none; border:none; color:#fff; cursor:pointer; font-size:14px; font-weight:bold; border-bottom:2px solid transparent;">Torrent</button>
           </div>
           <p style="color:#fff; margin: 0 0 12px; opacity: 0.7;"><b data-i18n="upload.location">Location:</b> <span id="upload_filepath"></span></p>
@@ -281,27 +282,6 @@
               <span data-i18n="upload.chooseFiles">Choose Files</span>
               <input id="upload_file_input" type="file" multiple style="display:none;" onchange="handleFileUpload(this.files)">
             </label>
-          </div>
-
-          <!-- Youtube DL Tab -->
-          <div id="tab_content_ytdl" class="super-hide">
-            <p><span data-i18n="upload.ytdlDescription">Download youtube videos to your server.</span> <b data-i18n="upload.ytdlRequirement">You must have yt-dlp installed for this to work!</b></p>
-            <p id="ytdl_transcode_warning" class="super-hide" style="color:#e57373;" data-i18n="upload.ytdlTranscodeWarning">Transcoding needs to be enabled for this feature</p>
-            <form action="javascript:submitYtdl()">
-              <input id="ytdl_url" autocomplete="off" type="url" required placeholder="Enter URL" style="color:#fff;" data-i18n="upload.urlPlaceholder" data-i18n-attr="placeholder">
-              <select id="ytdl_codec"></select>
-              <div id="ytdl_metadata" class="super-hide" style="display:flex; align-items:flex-start; gap:14px; margin:12px 0; color:#fff;">
-                <img id="ytdl_meta_thumb" src="" style="width:80px; height:80px; object-fit:cover; border-radius:4px; flex-shrink:0;">
-                <div style="flex:1; line-height:1.6;">
-                  <div><b data-i18n="upload.metaTitle">Title:</b> <span id="ytdl_meta_title" contenteditable="true" style="display:inline-block; min-width:120px; border-bottom:1px solid rgba(255,255,255,0.3);"></span></div>
-                  <div><b data-i18n="upload.metaArtist">Artist:</b> <span id="ytdl_meta_artist" contenteditable="true" style="display:inline-block; min-width:120px; border-bottom:1px solid rgba(255,255,255,0.3);"></span></div>
-                  <div><b data-i18n="upload.metaAlbum">Album:</b> <span id="ytdl_meta_album" contenteditable="true" style="display:inline-block; min-width:120px; border-bottom:1px solid rgba(255,255,255,0.3);"></span></div>
-                  <div><b data-i18n="upload.metaYear">Year:</b> <span id="ytdl_meta_year" contenteditable="true" style="display:inline-block; min-width:60px; border-bottom:1px solid rgba(255,255,255,0.3);"></span></div>
-                </div>
-              </div>
-              <div id="ytdl_meta_loading" class="super-hide" style="color:#fff; opacity:0.5; margin:12px 0;" data-i18n="upload.loadingMetadata">Loading metadata...</div>
-              <input id="ytdl_submit" type="submit" class="btn green" value="Download" data-i18n="upload.downloadButton" data-i18n-attr="value">
-            </form>
           </div>
 
           <!-- Torrent Tab — the "dumb" path. Pick a vpath in the file
@@ -478,6 +458,13 @@
     </div>
     <div id="scan-progress-wrap" class="spc-wrap"></div>
     <div class="nav-bar-right">
+      <!-- Server picker — hidden until the ping advertises federationBrowse
+           (federation on, at least one paired peer). Choosing a federated
+           server points the WHOLE app at it; see the switcher in m.js. -->
+      <div id="server-select-wrap" class="nav-server-wrap super-hide">
+        <select id="server-select" class="nav-server-select" onchange="onServerChange(this);"
+          aria-label="Server" title="Server"></select>
+      </div>
       <!-- Quick Connect (Iroh) — hidden until quick-connect.js confirms the
            server publishes a pairing code (GET /api/v1/iroh/code). Demo-only. -->
       <button type="button" id="quick-connect-btn" onclick="QUICKCONNECT.open()"
@@ -562,75 +549,106 @@
     <div style="display: none;" class="side-nav-header">
       <button class="my-waves" data-i18n="nav.nowPlaying">Now Playing</button>
     </div>
+    <div id="nav-readonly-note" class="side-nav-note"></div>
     <div class="side-nav-header">
       <span data-i18n="nav.music">Music</span>
     </div>
-    <div class="side-nav-item select my-waves" onclick="changeView(loadFileExplorer, this)">
+    <div class="side-nav-item select my-waves" onclick="changeView(loadFileExplorer, this)" data-panel="fileExplorer">
       <?xml version="1.0" encoding="utf-8"?><svg width="24" height="24" xmlns="http://www.w3.org/2000/svg" viewBox="6 6 40 40" style="enable-background:new 0 0 48 48"><path d="M16.516 20.688C16.266 21.25 12 31.906 12 31.906V17c0-.55.45-1 1-1h1.334l.35-1.052C14.857 14.427 15.45 14 16 14h5c.55 0 1.143.427 1.316.948l.35 1.052H32c.55 0 1 .45 1 1v3H17.5c-.275 0-.734.125-.984.688zM41 21H19c-.55 0-1.167.418-1.371.929l-5.258 13.143c-.204.51.079.928.629.928h22c.55 0 1.167-.418 1.371-.929l5.258-13.143c.204-.51-.079-.928-.629-.928z"/></svg>
       <span data-i18n="nav.fileExplorer">File Explorer</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(getAllPlaylists, this)">
+    <div class="local-only side-nav-item my-waves" onclick="changeView(getAllPlaylists, this)" data-panel="allPlaylists">
       <?xml version="1.0" encoding="utf-8"?><svg width="24" height="24" xmlns="http://www.w3.org/2000/svg" viewBox="8 5 38 38" style="enable-background:new 0 0 48 48"><path d="M37.192 23.032c-.847.339-.179-.339-.179-.339s1.422-2.092.406-3.786c-.793-1.321-3.338-1.075-4.42-1.669v14.154c0 .037-.016.07-.022.106-.154 1.504-1.607 3.034-3.696 3.712-2.559.829-5.102.063-5.678-1.711-.574-1.774 1.034-3.887 3.595-4.717.66-.189 2.207-.439 2.801-.193V12.607a.609.609 0 0 1 .608-.607h1.785c.336 0 .608.273.608.607v.549c1.542 1.004 6.18 1.455 6.851 4.139.805 3.225-1.813 5.398-2.659 5.737zM12.5 20H28v-3H12.5c-.275 0-.5.225-.5.5v2c0 .275.225.5.5.5zm0 6H28v-3H12.5c-.275 0-.5.225-.5.5v2c0 .275.225.5.5.5zm10.125 3H12.5c-.275 0-.5.225-.5.5v2c0 .275.225.5.5.5h8.551c.176-1.075.728-2.113 1.574-3z"/></svg>
       <span data-i18n="nav.playlists">Playlists</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(getAllAlbums, this)">
+    <div class="side-nav-item my-waves" onclick="changeView(getAllAlbums, this)" data-panel="allAlbums">
       <?xml version="1.0" encoding="utf-8"?><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="10 12 28 28" style="enable-background:new 0 0 48 48"><path d="M11 17v14a1 1 0 0 1-1-1V18a1 1 0 0 1 1-1zM37 17v14a1 1 0 0 0 1-1V18a1 1 0 0 0-1-1zM13 16h1v16h-1a1 1 0 0 1-1-1V17a1 1 0 0 1 1-1zM35 16h-1v16h1a1 1 0 0 0 1-1V17a1 1 0 0 0-1-1zM32 15H16c-.55 0-1 .45-1 1v16c0 .55.45 1 1 1h16c.55 0 1-.45 1-1V16c0-.55-.45-1-1-1zm-3 12c0 1.469-2.022 1.71-2.301 1.71-.846 0-1.55-.395-1.752-1.02-.276-.852.461-1.796 1.607-2.218.649-.238 1.446-.155 1.446-.146v-4.407l-6 1.369V28c0 1.813-2.102 2.057-2.417 2.057-.816 0-1.44-.374-1.629-.955-.271-.835.441-1.77 1.603-2.174.646-.225 1.443-.137 1.443-.131v-6.604c0-.245.072-.469.291-.529l7.491-1.854-.039-.01c.218 0 .257.169.257.393V27z"/></svg>
       <span data-i18n="nav.albums">Albums</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(getAllArtists, this)">
+    <div class="side-nav-item my-waves" onclick="changeView(getAllArtists, this)" data-panel="allArtists">
       <?xml version="1.0" encoding="utf-8"?><svg width="24" height="24" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><path d="M611.4 34.4c92-46.8 206.7-25.7 276.3 58.1 66.9 80.5 71.4 193.8 18.5 278.4-13.2.1-27-2.3-41.2-6.6-56-17.1-114.7-64.1-161.8-122.1-47.3-58.2-82-126-90.1-184.6-1-8-1.6-15.7-1.7-23.2zM146.8 678c-.7 41.6 19.8 64.6 59 71l431.9-297.1C578.1 413.3 527.3 349.7 501 282.7L146.8 678zm14.1 94.3c-35.9 38.4-46.8 78.1-38.3 107.7 3.5 12.1 10.4 22.5 20.2 30.3 10.4 8.3 24.5 13.8 41.6 15.3 58.5 5.1 146-33.6 248.3-150.9 102.8-118 195.4-173.9 271.3-187.5 45.9-8.2 86.3-1.4 119.7 16.6 33.4 18 59.4 47 76.7 83.1 27 56.4 32.6 130.2 12 205.2l-60-17.2c16.3-59.8 12.6-117.4-7.9-160-11.5-24-28.4-43.1-49.8-54.6-21.5-11.5-48.3-15.8-79.9-10.1-63.2 11.4-143 61-235.4 167-117.5 134.9-224.8 178.7-300 172.2-29.6-2.6-54.8-12.8-74.6-28.4-20.4-16.1-34.7-37.9-41.9-63.2-14.3-50.1.3-113.2 53.1-169.7l44.9 44.2zM871.5 412c-69.8-23.6-139.6-79.4-194.4-146.8-49.9-61.3-88.3-133.3-103.8-200.3-41 51.7-57.7 118-48.6 181.6 25.1 77.2 90.1 157.1 162.7 191.2 60.8 18 127.9 10 184.1-25.7z"/></svg>
       <span data-i18n="nav.artists">Artists</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(getAllGenres, this)">
+    <div class="side-nav-item my-waves" onclick="changeView(getAllGenres, this)" data-panel="allGenres">
       <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#FFF"><path d="M0 0h24v24H0z" fill="none"/><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/></svg>
       <span data-i18n="nav.genres">Genres</span>
     </div>
-    <div onclick="changeView(getRecentlyAdded, this)" class="side-nav-item my-waves">
+    <div onclick="changeView(getRecentlyAdded, this)" data-panel="recentlyAdded" class="side-nav-item my-waves">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="22" height="22"><path d="M256 8C119 8 8 119 8 256s111 248 248 248 248-111 248-248S393 8 256 8zm0 448c-110.5 0-200-89.5-200-200S145.5 56 256 56s200 89.5 200 200-89.5 200-200 200zm61.8-104.4l-84.9-61.7c-3.1-2.3-4.9-5.9-4.9-9.7V116c0-6.6 5.4-12 12-12h32c6.6 0 12 5.4 12 12v141.7l66.8 48.6c5.4 3.9 6.5 11.4 2.6 16.8L334.6 349c-3.9 5.3-11.4 6.5-16.8 2.6z"/></svg>
       <span data-i18n="nav.recentAdded">Recent Added</span>
     </div>
-    <div onclick="changeView(getRecentlyPlayed, this)" class="side-nav-item my-waves">
+    <div onclick="changeView(getRecentlyPlayed, this)" data-panel="recentlyPlayed" class="local-only side-nav-item my-waves">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="22" height="22"><path d="M256 8C119 8 8 119 8 256s111 248 248 248 248-111 248-248S393 8 256 8zm0 448c-110.5 0-200-89.5-200-200S145.5 56 256 56s200 89.5 200 200-89.5 200-200 200zm61.8-104.4l-84.9-61.7c-3.1-2.3-4.9-5.9-4.9-9.7V116c0-6.6 5.4-12 12-12h32c6.6 0 12 5.4 12 12v141.7l66.8 48.6c5.4 3.9 6.5 11.4 2.6 16.8L334.6 349c-3.9 5.3-11.4 6.5-16.8 2.6z"/></svg>
       <span data-i18n="nav.recentlyPlayed">Recently Played</span>
     </div>
-    <div onclick="changeView(getMostPlayed, this)" class="side-nav-item my-waves">
+    <div onclick="changeView(getMostPlayed, this)" data-panel="mostPlayed" class="local-only side-nav-item my-waves">
       <svg xmlns="http://www.w3.org/2000/svg" height="22px" viewBox="0 0 24 24" width="22px" fill="#FFFFFF"><path d="M0 0h24v24H0z" fill="none"/><path d="M3.5 18.49l6-6.01 4 4L22 6.92l-1.41-1.41-7.09 7.97-4-4L2 16.99z"/></svg>
       <span data-i18n="nav.mostPlayed">Most Played</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(getRatedSongs, this)">
+    <!-- Discover — the history-seeded page (m.js discoveryPanel). Hidden
+         until the ping advertises discovery && discoveryTaste >= 1. -->
+    <div id="nav-discover" class="local-only side-nav-item my-waves super-hide" onclick="changeView(discoveryPanel, this);" data-panel="discovery">
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#DDD" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" fill="none"/><path d="M15 9l-2 5-4 1 2-5z" fill="#DDD"/></svg>
+      <span data-i18n="nav.discover">Discover</span>
+    </div>
+    <!-- Peer Recommendations — the p2p network's leads (m.js peerRecsPanel).
+         Hidden until the ping advertises discoveryP2p, discoveryTaste >= 3
+         and discoveryP2pPeers >= 1 (DISCOVERYPAGE.peerRecsAvailable). -->
+    <div id="nav-peer-recs" class="local-only side-nav-item my-waves super-hide" onclick="changeView(peerRecsPanel, this);" data-panel="peerRecs">
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#DDD" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M3 10h14"/><path d="M10 3c-2.2 2-3.2 4.4-3.2 7s1 5 3.2 7"/><path d="M10 3c2.2 2 3.2 4.4 3.2 7s-1 5-3.2 7"/><circle cx="17.6" cy="17.6" r="2.6"/><path d="M19.5 19.5 22 22"/></svg>
+      <span data-i18n="nav.peerRecs">Peer Recommendations</span>
+    </div>
+    <div class="local-only side-nav-item my-waves" onclick="changeView(getRatedSongs, this)" data-panel="allRated">
       <?xml version="1.0" encoding="iso-8859-1"?><svg width="24" height="24" xmlns="http://www.w3.org/2000/svg" viewBox="-3 0 62 62" style="enable-background:new 0 0 53.867 53.867"><path style="fill:#efce4a" d="M26.934 1.318l8.322 16.864 18.611 2.705L40.4 34.013l3.179 18.536-16.645-8.751-16.646 8.751 3.179-18.536L0 20.887l18.611-2.705z"/></svg>
       <span data-i18n="nav.rated">Rated</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(setupSearchPanel, this)">
+    <div class="side-nav-item my-waves" onclick="changeView(setupSearchPanel, this)" data-panel="searchPanel">
       <svg viewBox="-150 -50 1224 1174" height="24" width="24" xmlns="http://www.w3.org/2000/svg"><path d="M960 832L710.875 582.875C746.438 524.812 768 457.156 768 384 768 171.969 596 0 384 0 171.969 0 0 171.969 0 384c0 212 171.969 384 384 384 73.156 0 140.812-21.562 198.875-57L832 960c17.5 17.5 46.5 17.375 64 0l64-64c17.5-17.5 17.5-46.5 0-64zM384 640c-141.375 0-256-114.625-256-256s114.625-256 256-256 256 114.625 256 256-114.625 256-256 256z"></path></svg>
       <span data-i18n="nav.search">Search</span>
     </div>
     <div class="side-nav-header">
       <span data-i18n="nav.system">System</span>
     </div>
-    <div onclick="changeView(getMobilePanel, this);" class="side-nav-item my-waves">
+    <div onclick="changeView(getMobilePanel, this);" class="local-only side-nav-item my-waves">
       <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M15.5 1h-8C6.12 1 5 2.12 5 3.5v17C5 21.88 6.12 23 7.5 23h8c1.38 0 2.5-1.12 2.5-2.5v-17C18 2.12 16.88 1 15.5 1zm-4 21c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zm4.5-4H7V4h9v14z"/><path d="M0 0h24v24H0z" fill="none"/></svg>
       <span data-i18n="nav.apps">Apps</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(setupAddTorrentPanel, this);">
+    <div class="local-only side-nav-item my-waves" onclick="changeView(setupAddTorrentPanel, this);">
       <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#DDD" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/><line x1="12" y1="3" x2="12" y2="15"/><path d="M3 17v2a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-2"/></svg>
       <span>Add Torrent</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(autoDjPanel, this);">
+    <!-- Add from YouTube — this server's: hidden until the ping says this
+         account may add files (uploads on, conversion ready, a library;
+         m.js ytdlApplyGates). The state pill and its words in place sit
+         beside the label, never inside it (translatePage() rewrites the
+         label's text); alpha/ytdl-ui.js renderPill fills them. -->
+    <div id="nav-ytdl" class="local-only side-nav-item my-waves super-hide" onclick="changeView(ytdlPanel, this);" data-panel="addFromYoutube">
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" stroke="#DDD" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="3.5" fill="none"/><path d="M10 9.2v5.6l4.8-2.8z" fill="#DDD"/></svg>
+      <span data-i18n="nav.addFromYoutube">Add from YouTube</span>
+      <span id="nav-ytdl-sr" class="dm-sr"></span>
+      <span id="nav-ytdl-pill" class="nav-ytdl-pill super-hide" aria-hidden="true"></span>
+    </div>
+    <div id="nav-auto-dj" class="local-only side-nav-item my-waves" onclick="changeView(autoDjPanel, this);">
       <svg xmlns="http://www.w3.org/2000/svg" fill="#DDD" width="24" height="24" viewBox="0 0 55.334 55.334"><g><circle cx="27.667" cy="27.667" r="3.618"/><path d="M27.667 0C12.387 0 0 12.387 0 27.667s12.387 27.667 27.667 27.667 27.667-12.387 27.667-27.667S42.947 0 27.667 0zM17.118 6.881a23.213 23.213 0 0111.214-2.509c.367.01.619.922.564 2.025l-.282 5.677c-.055 1.103-.289 1.986-.523 1.979a13.577 13.577 0 00-6.027 1.196c-1.007.455-2.212.184-2.774-.767l-2.896-4.897c-.562-.951-.261-2.203.724-2.704zm-1.132 10.414l-4.278-3.742c-.832-.727-.918-1.994-.119-2.756l.057-.053c.802-.76 2.059-.605 2.737.266l3.494 4.484c.679.871.837 1.889.391 2.314-.447.427-1.45.214-2.282-.513zm1.891 10.372c0-5.407 4.383-9.79 9.79-9.79s9.79 4.383 9.79 9.79-4.383 9.79-9.79 9.79-9.79-4.383-9.79-9.79zM38.17 48.476a23.21 23.21 0 01-11.244 2.484c-.409-.013-.692-.929-.632-2.032l.31-5.676c.061-1.103.322-1.981.586-1.972a13.596 13.596 0 005.656-1.01c1.022-.42 2.275-.144 2.877.782l3.101 4.77c.602.925.332 2.155-.654 2.654zm5.449-3.82c-.766.72-2.005.551-2.703-.305l-3.59-4.407c-.698-.856-.876-1.848-.435-2.255.442-.407 1.443-.179 2.274.549l4.28 3.744c.832.727.941 1.954.174 2.674z"/></g></svg>
       <span data-i18n="nav.autoDJ">Auto DJ</span>
     </div>
     <!-- Sonic Path — hidden until the ping advertises discoveryPath
          (server has POST /api/v1/discovery/local/path). -->
-    <div id="nav-sonic-path" class="side-nav-item my-waves super-hide" onclick="changeView(sonicPathPanel, this);">
+    <div id="nav-sonic-path" class="local-only side-nav-item my-waves super-hide" onclick="changeView(sonicPathPanel, this);">
       <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#DDD" d="M19 15.18V7c0-2.21-1.79-4-4-4s-4 1.79-4 4v10c0 1.1-.9 2-2 2s-2-.9-2-2V8.82C8.16 8.4 9 7.3 9 6c0-1.66-1.34-3-3-3S3 4.34 3 6c0 1.3.84 2.4 2 2.82V17c0 2.21 1.79 4 4 4s4-1.79 4-4V7c0-1.1.9-2 2-2s2 .9 2 2v8.18c-1.16.42-2 1.52-2 2.82 0 1.66 1.34 3 3 3s3-1.34 3-3c0-1.3-.84-2.4-2-2.82z"/></svg>
       <span data-i18n="nav.sonicPath">Sonic Path</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(setupTranscodePanel, this);">
+    <!-- Downloads — what the Discover plug-ins brought into the library.
+         Hidden until the ping advertises discoveryPlugins. -->
+    <div id="nav-discover-downloads" class="local-only side-nav-item my-waves super-hide" onclick="changeView(discoverDownloadsPanel, this);" data-panel="discoverDownloads">
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#DDD" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+      <span data-i18n="nav.downloads">Downloads</span>
+    </div>
+    <div class="local-only side-nav-item my-waves" onclick="changeView(setupTranscodePanel, this);">
       <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 48 48"><path id="ffmpeg-logo" fill="none" stroke="#DDD" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" stroke-miterlimit="10" d="M8.5 8.5h9l-9 9v11l20-20h11l-31 31h11l20-20v11l-9 9h9"/></svg>
       <span data-i18n="nav.transcode">Transcode</span>
     </div>
-    <div class="side-nav-item my-waves" onclick="changeView(setupJukeboxPanel, this);">
+    <div class="local-only side-nav-item my-waves" onclick="changeView(setupJukeboxPanel, this);">
       <svg v-bind:class="{ 'aux-button-active-2': jukebox.live }" height="24" width="24" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1" x="0px" y="0px" viewBox="0 0 65 65" enable-background="new 0 0 65 65" xml:space="preserve"><g><path d="M36.1,14.4c-1.4-1.4-3.9-1.4-5.3,0L1.1,44.1c-1.4,1.4-1.4,3.8,0,5.3l14.5,14.5c0.7,0.7,1.6,1.1,2.6,1.1   c1,0,1.9-0.4,2.6-1.1l29.7-29.7c1.5-1.4,1.5-3.8,0-5.3L36.1,14.4z M49.5,33.2L19.8,62.9c-0.8,0.8-2.3,0.8-3.2,0L2.1,48.3   c-0.9-0.9-0.9-2.3,0-3.2l29.7-29.7c0.4-0.4,1-0.7,1.6-0.7c0.6,0,1.2,0.2,1.6,0.7L49.5,30C50.4,30.9,50.4,32.3,49.5,33.2z"></path><rect x="32.4" y="19.5" transform="matrix(0.707 0.7072 -0.7072 0.707 24.3992 -18.4628)" width="4.2" height="1.5"></rect><rect x="42.7" y="29.8" transform="matrix(-0.7072 -0.707 0.707 -0.7072 54.8735 83.7577)" width="4.2" height="1.5"></rect><rect x="14.7" y="37.1" transform="matrix(0.7071 0.7071 -0.7071 0.7071 31.7025 -0.8228)" width="4.2" height="1.5"></rect><rect x="25" y="47.4" transform="matrix(-0.7071 -0.7071 0.7071 -0.7071 12.2855 101.3977)" width="4.2" height="1.5"></rect><rect x="19.9" y="42.3" transform="matrix(0.7071 0.7071 -0.7071 0.7071 36.8513 -2.9555)" width="4.2" height="1.5"></rect><rect x="11.7" y="40.2" transform="matrix(0.7071 0.7071 -0.7071 0.7071 32.9629 2.2207)" width="4.2" height="1.5"></rect><rect x="22" y="50.5" transform="matrix(-0.707 -0.7072 0.7072 -0.707 4.9277 104.4377)" width="4.2" height="1.5"></rect><rect x="16.8" y="45.3" transform="matrix(0.7071 0.7071 -0.7071 0.7071 38.1117 8.766792e-002)" width="4.2" height="1.5"></rect><rect x="8.6" y="43.2" transform="matrix(0.7071 0.7071 -0.7071 0.7071 34.2235 5.2638)" width="4.2" height="1.5"></rect><rect x="18.9" y="53.5" transform="matrix(-0.7072 -0.707 0.707 -0.7072 -2.4064 107.4868)" width="4.2" height="1.5"></rect><rect x="13.8" y="48.3" transform="matrix(-0.707 -0.7072 0.7072 -0.707 -7.5673 95.0498)" width="4.2" height="1.5"></rect><rect x="10.8" y="51.4" transform="matrix(-0.7072 -0.707 0.707 -0.7072 -14.9034 98.0997)" width="4.2" height="1.5"></rect><path d="M35.4,38.8c-1.1,1.1-2.4,1.7-3.9,1.9l0.2,1.5c1.8-0.2,3.5-1,4.8-2.3c1.3-1.3,2.1-3,2.3-4.8l-1.5-0.2   C37.1,36.4,36.5,37.8,35.4,38.8z"></path><path d="M31.7,26.2l-0.2,1.5c1.5,0.2,2.8,0.8,3.9,1.9c1.1,1.1,1.7,2.4,1.9,3.9l1.5-0.2c-0.2-1.8-1-3.5-2.3-4.8   C35.2,27.2,33.5,26.4,31.7,26.2z"></path><path d="M26.2,29.6c1.1-1.1,2.4-1.7,3.9-1.9l-0.2-1.5c-1.8,0.2-3.5,1-4.8,2.3c-1.3,1.3-2.1,3-2.3,4.8l1.5,0.2   C24.5,32,25.1,30.6,26.2,29.6z"></path><path d="M24.3,34.9l-1.5,0.2c0.2,1.8,1,3.5,2.3,4.8c1.3,1.3,3,2.1,4.8,2.3l0.2-1.5c-1.5-0.2-2.9-0.8-3.9-1.9   C25.1,37.8,24.5,36.4,24.3,34.9z"></path><path d="M43.4,0v1.5c11.1,0,20.1,9,20.1,20.1H65C65,9.7,55.3,0,43.4,0z"></path><path d="M43.4,7.4v1.5c7,0,12.7,5.7,12.7,12.7h1.5C57.6,13.8,51.2,7.4,43.4,7.4z"></path><path d="M48.6,21.6h1.5c0-3.7-3-6.7-6.7-6.7v1.5C46.3,16.4,48.6,18.7,48.6,21.6z"></path></g></svg>
       <span data-i18n="nav.jukebox">Jukebox</span>
     </div>
@@ -644,6 +662,12 @@
     </div> -->
     <div class="side-nav-header">
       <span data-i18n="nav.navigation">Navigation</span>
+    </div>
+    <!-- Stats opens in its own tab so playback carries on here. Its "Back to
+         the player" closes that tab again, which needs window.opener: no noopener. -->
+    <div id="nav-stats" class="local-only side-nav-item my-waves super-hide" onclick="window.open('./stats', '_blank');">
+      <svg xmlns="http://www.w3.org/2000/svg" height="24" viewBox="0 0 24 24" width="24" fill="none" stroke="#FFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10"></path><path d="M10 20V4"></path><path d="M16 20v-7"></path><path d="M22 20H2"></path></svg>
+      <span data-i18n="nav.stats">Stats</span>
     </div>
     <div id="admin-side-link" class="side-nav-item my-waves" onclick="window.open('./admin', '_blank');">
       <svg xmlns="http://www.w3.org/2000/svg" enable-background="new 0 0 24 24" height="24" viewBox="0 0 24 24" width="24"><g><rect fill="none" height="24" width="24"/></g><g><g><path d="M17,11c0.34,0,0.67,0.04,1,0.09V6.27L10.5,3L3,6.27v4.91c0,4.54,3.2,8.79,7.5,9.82c0.55-0.13,1.08-0.32,1.6-0.55 C11.41,19.47,11,18.28,11,17C11,13.69,13.69,11,17,11z"/><path d="M17,13c-2.21,0-4,1.79-4,4c0,2.21,1.79,4,4,4s4-1.79,4-4C21,14.79,19.21,13,17,13z M17,14.38c0.62,0,1.12,0.51,1.12,1.12 s-0.51,1.12-1.12,1.12s-1.12-0.51-1.12-1.12S16.38,14.38,17,14.38z M17,19.75c-0.93,0-1.74-0.46-2.24-1.17 c0.05-0.72,1.51-1.08,2.24-1.08s2.19,0.36,2.24,1.08C18.74,19.29,17.93,19.75,17,19.75z"/></g></g></svg>
@@ -715,7 +739,11 @@
             </p>
             <p>
               <b data-i18n="metadata.artist">Artist:</b>
-              <span class="pointer" v-on:click="goToArtist">{{ (meta.artist) ? meta.artist : '' }}</span>
+              <span class="pointer" v-on:click="goToArtist">{{ meta['artist-display'] || meta.artist || '' }}</span>
+            </p>
+            <p v-if="meta.composer">
+              <b data-i18n="metadata.composer">Composer:</b>
+              {{ meta.composer }}
             </p>
             <p>
               <b data-i18n="metadata.album">Album:</b>
@@ -802,25 +830,66 @@
         <div id="directory_bar" class="level-2 flex">
           <svg onclick="onBackButton();" class="pointer" xmlns="http://www.w3.org/2000/svg" height="24" width="24"><title data-i18n="tooltip.goBack">Go Back</title><path d="M0 0h24v24H0z" fill="none"/><path class="icon-path" d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>
           <svg xmlns="http://www.w3.org/2000/svg" id="local_search_btn" class="pointer" onclick="onSearchButtonClick();" height="24" width="24"><title data-i18n="tooltip.search">Search</title><path d="M0 0h24v24H0z" fill="none"/><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
+          <!-- The mood filters' button (m.js showMoodFilters): Albums and
+               Artists show it when the server can filter; it opens
+               #mood_filters under the bar, and turns orange while a filter
+               is set. -->
+          <button type="button" id="mood_filter_btn" class="mood-filter-btn super-hide" aria-expanded="false" aria-controls="mood_filters" aria-label="Filters" data-i18n="moods.filters" data-i18n-attr="aria-label" onclick="toggleMoodPanel();">
+            <svg xmlns="http://www.w3.org/2000/svg" height="22" width="22" viewBox="0 0 24 24"><title data-i18n="moods.filters">Filters</title><path d="M4.25 5.61C6.27 8.2 10 13 10 13v6c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-6s3.72-4.8 5.74-7.39A.998.998 0 0 0 18.95 4H5.04c-.83 0-1.3.95-.79 1.61z"/><circle class="mood-filter-dot" cx="20" cy="4" r="3.5"/></svg>
+          </button>
+          <!-- The Genres panel's tags / generated / both switch (m.js
+               getAllGenres); every other panel hides it. -->
+          <div id="genre_source" class="genre-source super-hide" role="radiogroup" aria-label="Genre source" data-i18n="genres.sourceLabel" data-i18n-attr="aria-label">
+            <button type="button" class="genre-source-btn" data-source="tag" aria-pressed="false" onclick="chooseGenreSource('tag')" data-i18n="genres.sourceTags">Tags</button>
+            <button type="button" class="genre-source-btn" data-source="model" aria-pressed="false" onclick="chooseGenreSource('model')" data-i18n="genres.sourceGenerated">Generated</button>
+            <button type="button" class="genre-source-btn" data-source="both" aria-pressed="false" onclick="chooseGenreSource('both')" data-i18n="genres.sourceBoth">Both</button>
+          </div>
           <div id="directoryName" class=""></div>
           <div id="search_folders" class="super-hide">
             <input id="localSearchBar" onkeyup="runLocalSearch(this)" type="text" placeholder="Search List" autocomplete="off" data-i18n="fileExplorer.searchPlaceholder" data-i18n-attr="placeholder">
           </div>
           <svg id="mkdir_btn" onclick="openMkdirModal();" class="pointer super-hide" xmlns="http://www.w3.org/2000/svg" height="24" width="24"><title data-i18n="tooltip.createFolder">Create Folder</title><path d="M0 0h24v24H0z" fill="none"/><path d="M20 6h-8l-2-2H4c-1.11 0-1.99.89-1.99 2L2 18c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></svg>
           <svg id="upload_btn" onclick="openUploadModal();" class="pointer super-hide" xmlns="http://www.w3.org/2000/svg" height="24" width="24"><title data-i18n="tooltip.upload">Upload</title><path d="M0 0h24v24H0z" fill="none"/><path d="M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z"/></svg>
+          <!-- Add from YouTube here (m.js ytdlOpenWindow): the window for the
+               folder on screen. A real button among the bar's icons; hidden
+               until the explorer shows a folder this account may add to
+               (senddir, ytdlRefreshExplorer) — never greyed. -->
+          <button type="button" id="ytdl_btn" class="ytdl-bar-btn super-hide" aria-haspopup="dialog" aria-label="Add from YouTube here" data-i18n="tooltip.addFromYoutubeHere" data-i18n-attr="aria-label" onclick="ytdlOpenWindow();">
+            <svg xmlns="http://www.w3.org/2000/svg" height="24" width="24" viewBox="0 0 24 24"><title data-i18n="tooltip.addFromYoutubeHere">Add from YouTube here</title><path fill-rule="evenodd" d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zM9.5 16.5v-9l7 4.5-7 4.5z"/></svg>
+          </button>
           <svg onclick="addAll();" class="pointer" xmlns="http://www.w3.org/2000/svg" height="24" width="24"><title data-i18n="tooltip.addAllToQueue">Add All To Queue</title><path d="M0 0h24v24H0V0z" fill="none"/><path d="M21 3H3c-1.11 0-2 .89-2 2v12a2 2 0 0 0 2 2h5v2h8v-2h5c1.1 0 1.99-.9 1.99-2L23 5a2 2 0 0 0-2-2zm0 14H3V5h18v12zm-5-7v2h-3v3h-2v-3H8v-2h3V7h2v3h3z"/></svg>
         </div>
+        <!-- The mood filters (m.js moodPanelHtml), hidden until the bar's
+             Filters button opens them; every other panel hides them. -->
+        <div id="mood_filters" class="mood-filters super-hide" role="region" aria-label="Filters" data-i18n="moods.filters" data-i18n-attr="aria-label"></div>
         <div class="upload-progress-bar">
           <div style="width:0%" id="upload-progress-inner" class="upload-progress-inner"></div>
         </div>
-        <div id="ytdl_download_indicator" class="super-hide" style="display:flex; align-items:center; gap:8px; padding:8px 14px; background:rgba(76,175,80,0.15); border-left:3px solid #4CAF50; color:#fff; font-size:13px;">
-          <svg class="spinner" style="width:18px; height:18px;" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
-          <span id="ytdl_download_text" style="flex:1;" data-i18n="fileExplorer.downloading">Downloading...</span>
-          <a href="/downloads" style="color:#4CAF50; white-space:nowrap;" data-i18n="label.viewDownloads">view downloads</a>
+        <!-- Add from YouTube's strip, in the slot under the bar: while an add
+             of this browser's into the folder on screen runs (m.js
+             ytdlRefreshExplorer → alpha/ytdl-ui.js renderStrip). Above the
+             scroller, so the list's filter never redraws it. -->
+        <div id="ytdl_strip" class="ytdl-strip super-hide" role="status">
+          <span class="ytdl-strip-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M21 12a9 9 0 1 1-6.2-8.56"/></svg></span>
+          <span class="ytdl-strip-text"></span>
+          <span class="ytdl-strip-dot" aria-hidden="true">·</span>
+          <button type="button" class="ytdl-strip-all" data-i18n="ytdl.strip.seeAll" onclick="ytdlOpenPanel();">See all</button>
         </div>
+        <!-- A connected server's album, artist or folder page: its header,
+             with Keep a copy… (m.js browseHeadDraw). Above the scroller, so
+             the list's filter never redraws it; hidden on every other page. -->
+        <div id="browse-head" class="super-hide"></div>
+        <!-- The Discover page's configuration bar and its open options (m.js
+             renderDiscovery): part of the column's chrome, above the scroller,
+             as #directory_bar is for the other panels; hidden elsewhere. -->
+        <div id="dpage-head" class="super-hide"></div>
         <div id="filelist">
           <h4 data-i18n="label.welcomeToMStream">Welcome To mStream!</h4>
         </div>
+        <!-- Peer Recommendations' preview band (m.js peerRecsBandDraw): the
+             clip playing, at the foot of the column, out of the scroller;
+             hidden on every other panel and while nothing previews. -->
+        <div id="dpage-band" class="super-hide"></div>
         <div style="visibility:hidden; position: absolute;" class="pop-f" id="pop-f" role="tooltip">
           <div class="pop-f pop-playlist">Add To Playlist:</div>
         </div>
@@ -863,7 +932,11 @@
                 </p>
                 <p>
                   <b data-i18n="metadata.artist">Artist:</b>
-                  <span class="pointer" v-on:click="goToArtist">{{ (meta.artist) ? meta.artist : '' }}</span>
+                  <span class="pointer" v-on:click="goToArtist">{{ meta['artist-display'] || meta.artist || '' }}</span>
+                </p>
+                <p v-if="meta.composer">
+                  <b data-i18n="metadata.composer">Composer:</b>
+                  {{ meta.composer }}
                 </p>
                 <p>
                   <b data-i18n="metadata.album">Album:</b>
@@ -891,8 +964,8 @@
           <div v-if="discover.available && meta.filepath" class="discover-panel noselect">
             <div class="discover-header pointer" v-on:click="toggleDiscover">
               <svg class="discover-icon" xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2C6.49 2 2 6.49 2 12s4.49 10 10 10 10-4.49 10-10S17.51 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm3-13l-6.5 3.5L5 17l6.5-3.5L15 7zm-3 6.25c-.69 0-1.25-.56-1.25-1.25s.56-1.25 1.25-1.25 1.25.56 1.25 1.25-.56 1.25-1.25 1.25z" transform="rotate(45 12 12)"/></svg>
-              <span class="discover-title" data-i18n="discover.title">Discover</span>
-              <span v-if="discover.seedTitle && !discover.collapsed" class="discover-sub">more like &ldquo;{{ discover.seedTitle }}&rdquo;</span>
+              <span class="discover-title">{{ tt('discover.title') }}</span>
+              <span v-if="discover.seedTitle && !discover.collapsed" class="discover-sub">{{ tt('discover.seedSub', { title: discover.seedTitle }) }}</span>
               <span class="grow"></span>
               <svg class="discover-chevron" v-bind:class="{ 'discover-chevron-open': !discover.collapsed }" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
             </div>
@@ -901,45 +974,71 @@
                 This song hasn&rsquo;t been analyzed yet &mdash; similar songs appear once the discovery scan reaches it.
               </div>
               <template v-else>
-                <div class="discover-rows">
-                  <div v-for="t in discover.tracks" :key="t.filepath" class="discover-row pointer" v-on:click="queueDiscoverTrack(t)" :title="Math.round(t.similarity * 100) + '% match — add to queue'">
-                    <div class="discover-match"><div class="discover-match-fill" :style="{ height: Math.max(15, Math.round(t.similarity * 100)) + '%' }"></div></div>
-                    <div class="discover-row-info">
-                      <div class="discover-row-title">{{ t.metadata.title || t.filepath.split('/').pop() }}</div>
-                      <div class="discover-row-sub">
-                        {{ t.metadata.artist || '' }}<span v-if="discoverTags(t.genreTags)" class="discover-row-tags"> &middot; {{ discoverTags(t.genreTags) }}</span>
+                <!-- One source at a time (docs/designs/discover-panel,
+                     alternate A): the switch names each source the server
+                     has — the library, the network, your peers — with its
+                     colour and its count for this song, and the chosen one
+                     gets the whole slot. With one source there is no switch
+                     and the panel is the library list alone. -->
+                <div v-if="discoverSources().length > 1" class="discover-seg" role="tablist">
+                  <a v-for="s in discoverSources()" :key="s.key" href="javascript:void(0)" role="tab" class="pointer"
+                     v-bind:class="['discover-seg-' + s.key, { 'discover-seg-on': discoverSource() === s.key }]" :aria-selected="discoverSource() === s.key ? 'true' : 'false'"
+                     v-on:click="setDiscoverSource(s.key)"><i></i>{{ tt(s.label) }}<small>{{ discover.loading ? '…' : s.count }}</small></a>
+                </div>
+                <!-- The library: the playable matches, the similar artists
+                     above them, Queue all under them. -->
+                <template v-if="discoverSource() === 'library'">
+                  <div v-if="discover.artists.length" class="discover-artists discover-artists-top">
+                    <span class="discover-artists-label" data-i18n="discover.similarArtists">Similar artists</span>
+                    <span v-for="a in discover.artists" :key="a.artist" class="discover-artist-chip">
+                      <span class="pointer discover-artist-name" v-on:click="goToDiscoverArtist(a)" :title="'Go to ' + a.artist">{{ a.artist }}</span><span v-if="discoverArtistTag(a)" class="discover-artist-tag">{{ discoverArtistTag(a) }}</span><svg v-if="a.entryPoints && a.entryPoints.length" class="pointer discover-artist-play" v-on:click="queueArtistEntryPoints(a)" :title="'Queue ' + a.entryPoints.length + ' songs that fit this vibe'" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+                    </span>
+                  </div>
+                  <div class="discover-rows">
+                    <div v-for="t in discover.tracks" :key="t.filepath" class="discover-row pointer" v-on:click="queueDiscoverTrack(t)" :title="Math.round(t.similarity * 100) + '% match — add to queue'">
+                      <div class="discover-match"><div class="discover-match-fill" :style="{ height: Math.max(15, Math.round(t.similarity * 100)) + '%' }"></div></div>
+                      <div class="discover-row-info">
+                        <div class="discover-row-title">{{ t.metadata.title || t.filepath.split('/').pop() }}</div>
+                        <div class="discover-row-sub">
+                          {{ t.metadata.artist || '' }}<span v-if="discoverTags(t.genreTags)" class="discover-row-tags"> &middot; {{ discoverTags(t.genreTags) }}</span>
+                        </div>
+                      </div>
+                      <div class="discover-add" title="Add to queue">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M13 11h8v2h-8v8h-2v-8H3v-2h8V3h2v8z"/></svg>
                       </div>
                     </div>
-                    <div class="discover-add" title="Add to queue">
-                      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M13 11h8v2h-8v8h-2v-8H3v-2h8V3h2v8z"/></svg>
-                    </div>
                   </div>
-                </div>
-                <div v-if="discover.artists.length" class="discover-artists">
-                  <span class="discover-artists-label" data-i18n="discover.similarArtists">Similar artists</span>
-                  <span v-for="a in discover.artists" :key="a.artist" class="discover-artist-chip">
-                    <span class="pointer discover-artist-name" v-on:click="goToDiscoverArtist(a)" :title="'Go to ' + a.artist">{{ a.artist }}</span><span v-if="discoverArtistTag(a)" class="discover-artist-tag">{{ discoverArtistTag(a) }}</span><svg v-if="a.entryPoints && a.entryPoints.length" class="pointer discover-artist-play" v-on:click="queueArtistEntryPoints(a)" :title="'Queue ' + a.entryPoints.length + ' songs that fit this vibe'" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
-                  </span>
-                </div>
-                <!-- From the network: similar tracks on OTHER servers in the
+                  <div v-if="discover.tracks.length" class="discover-footer">
+                    <span class="discover-queue-all pointer" v-on:click="queueAllDiscover" data-i18n="discover.queueAll">+ Queue all</span>
+                    <span class="grow"></span>
+                    <span class="discover-powered" data-i18n="discover.poweredBy">matched by sound</span>
+                  </div>
+                  <!-- The history-seeded page (m.js openDiscoveryPage); shown
+                       by spa.css only where the ping has it. -->
+                  <div class="discover-footer discover-page-footer">
+                    <a class="discover-page-link pointer" href="javascript:void(0)" onclick="openDiscoveryPage();">{{ tt('discover.openPage') }}</a>
+                  </div>
+                </template>
+                <!-- The network: similar tracks on OTHER servers in the
                      discovery network. Metadata-only leads (not playable) —
-                     row click copies "Artist - Title"; the link-out icon
-                     opens the MusicBrainz recording page when known. -->
-                <div v-if="discover.p2p.available && !discover.p2p.disabled" class="discover-network">
-                  <div class="discover-artists-label discover-network-header">
-                    <span data-i18n="discover.network.label">From the network</span>
+                     a row opens its window; the link-out icon opens the
+                     MusicBrainz recording page when known. -->
+                <div v-else-if="discoverSource() === 'network'" class="discover-view discover-network">
+                  <div class="discover-listbar">
+                    <span>{{ discoverNetworkLine() }}</span>
+                    <span class="grow"></span>
                     <span class="discover-network-toggle pointer" v-bind:class="{ 'discover-network-toggle-on': discover.p2p.newArtistsOnly }"
                           v-on:click="toggleDiscoverNewArtists" data-i18n="discover.network.newArtistsOnly"
                           title="Only show artists your library doesn't have">new artists only</span>
                   </div>
                   <div v-if="discover.p2p.tracks.length" class="discover-rows">
                     <div v-for="pt in discover.p2p.tracks" :key="pt.peer.endpointId + pt.exportId" class="discover-row pointer"
-                         v-on:click="copyDiscoverP2p(pt)" :title="Math.round(pt.similarity * 100) + '% match — on ' + (pt.peer.name || 'a peer server') + '. Click to copy.'">
+                         v-on:click="openDiscoverModal(pt, 'p2p', { opener: $event.currentTarget })" :title="Math.round(pt.similarity * 100) + '% match — on ' + (pt.peer.name || 'a peer server') + ((discover.plugins.available || discover.admin) ? '' : '. Click to copy.')">
                       <div class="discover-match"><div class="discover-match-fill discover-match-fill-p2p" :style="{ height: Math.max(15, Math.round(pt.similarity * 100)) + '%' }"></div></div>
                       <div class="discover-row-info">
                         <div class="discover-row-title">{{ pt.title || '(untitled)' }}</div>
                         <div class="discover-row-sub">
-                          {{ pt.artist || '' }}<span class="discover-row-tags"> &middot; {{ pt.peer.name || 'peer' }}</span>
+                          {{ pt.artist || '' }}<span class="discover-row-tags"><template v-if="pt.album"> &middot; {{ pt.album }}</template> &middot; {{ pt.peer.name || 'peer' }}</span>
                         </div>
                       </div>
                       <a v-if="discoverP2pMbUrl(pt)" class="discover-add discover-mb-link" :href="discoverP2pMbUrl(pt)" target="_blank" rel="noopener"
@@ -954,36 +1053,41 @@
                   <div v-else-if="discover.p2p.searchedPeers > 0" class="discover-hint" data-i18n="discover.network.nothingNew">
                     Nothing new for this song &mdash; the network has no unfamiliar matches.
                   </div>
+                  <div v-if="discover.p2p.tracks.length" class="discover-footer">
+                    <span class="grow"></span>
+                    <span class="discover-powered">{{ tt('discover.rowOpens') }}</span>
+                  </div>
                 </div>
-                <!-- From your peers: live similarity answers from the servers
+                <!-- Your peers: live similarity answers from the servers
                      this one is PAIRED with (Admin → Federation). PLAYABLE —
-                     row click queues the track through this server's
-                     federation stream proxy; the link-out icon opens the
-                     MusicBrainz recording page when known. The
-                     newArtistsOnly toggle is shared with the network section;
-                     it renders here only when that section is hidden. -->
-                <div v-if="discover.fed.available && !discover.fed.disabled" class="discover-network discover-peers">
-                  <div class="discover-artists-label discover-network-header">
-                    <span data-i18n="discover.peers.label">From your peers</span>
-                    <span v-if="!discover.p2p.available || discover.p2p.disabled" class="discover-network-toggle pointer" v-bind:class="{ 'discover-network-toggle-on': discover.p2p.newArtistsOnly }"
+                     a row opens its window, the add icon queues the track
+                     through this server's federation stream proxy; the
+                     link-out icon opens the MusicBrainz recording page when
+                     known. The newArtistsOnly toggle is one knob shared with
+                     the network view. -->
+                <div v-else-if="discoverSource() === 'peers'" class="discover-view discover-network discover-peers">
+                  <div class="discover-listbar">
+                    <span>{{ discoverPeersLine() }}</span>
+                    <span class="grow"></span>
+                    <span class="discover-network-toggle pointer" v-bind:class="{ 'discover-network-toggle-on': discover.p2p.newArtistsOnly }"
                           v-on:click="toggleDiscoverNewArtists" data-i18n="discover.network.newArtistsOnly"
                           title="Only show artists your library doesn't have">new artists only</span>
                   </div>
                   <div v-if="discover.fed.tracks.length" class="discover-rows">
                     <div v-for="ft in discover.fed.tracks" :key="ft.peer.id + ':' + ft.filepath" class="discover-row pointer"
-                         v-on:click="queueDiscoverFed(ft)" :title="Math.round(ft.similarity * 100) + '% match — on ' + (ft.peer.name || 'a paired server') + '. Add to queue.'">
+                         v-on:click="openDiscoverModal(ft, 'federation', { opener: $event.currentTarget })" :title="Math.round(ft.similarity * 100) + '% match — on ' + (ft.peer.name || 'a paired server')">
                       <div class="discover-match"><div class="discover-match-fill discover-match-fill-fed" :style="{ height: Math.max(15, Math.round(ft.similarity * 100)) + '%' }"></div></div>
                       <div class="discover-row-info">
                         <div class="discover-row-title">{{ ft.title || '(untitled)' }}</div>
                         <div class="discover-row-sub">
-                          {{ ft.artist || '' }}<span class="discover-row-tags"> &middot; {{ ft.peer.name || 'peer' }}<span v-if="discoverTags(ft.genreTags)"> &middot; {{ discoverTags(ft.genreTags) }}</span></span>
+                          {{ ft.artist || '' }}<span class="discover-row-tags"><template v-if="ft.album"> &middot; {{ ft.album }}</template> &middot; {{ ft.peer.name || 'peer' }}<span v-if="discoverTags(ft.genreTags)"> &middot; {{ discoverTags(ft.genreTags) }}</span></span>
                         </div>
                       </div>
                       <a v-if="discoverP2pMbUrl(ft)" class="discover-add discover-mb-link" :href="discoverP2pMbUrl(ft)" target="_blank" rel="noopener"
                          v-on:click.stop title="Open on MusicBrainz">
                         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24"><path fill="currentColor" d="M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7zM5 5c-1.11 0-2 .9-2 2v12c0 1.1.89 2 2 2h12c1.1 0 2-.9 2-2v-7h-2v7H5V7h7V5H5z"/></svg>
                       </a>
-                      <div class="discover-add" title="Add to queue">
+                      <div class="discover-add" title="Add to queue" v-on:click.stop="queueDiscoverFed(ft)">
                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M13 11h8v2h-8v8h-2v-8H3v-2h8V3h2v8z"/></svg>
                       </div>
                     </div>
@@ -1000,13 +1104,390 @@
                   <div v-else-if="discover.fed.searchedPeers > 0" class="discover-hint" data-i18n="discover.peers.nothingNew">
                     Nothing new for this song on your peers&rsquo; servers.
                   </div>
-                </div>
-                <div v-if="discover.tracks.length" class="discover-footer">
-                  <span class="discover-queue-all pointer" v-on:click="queueAllDiscover" data-i18n="discover.queueAll">+ Queue all</span>
-                  <span class="grow"></span>
-                  <span class="discover-powered" data-i18n="discover.poweredBy">matched by sound</span>
+                  <div v-if="discover.fed.tracks.length" class="discover-footer">
+                    <span class="discover-queue-all pointer" v-on:click="queueAllDiscoverFed" data-i18n="discover.queueAll">+ Queue all</span>
+                    <span class="grow"></span>
+                    <span class="discover-powered">{{ tt('discover.rowOpens') }}</span>
+                  </div>
                 </div>
               </template>
+            </div>
+            <!-- Downloads strip: the plug-in jobs that still want the user —
+                 running and failed. A job outlives the window
+                 that started it, so the strip sits under the leads it came
+                 from, shows only while there are any, and stays put when the
+                 panel body is folded. Folded, its one line names the running
+                 job and how it is doing; open, a row opens the window its
+                 job came from. What landed is on the Downloads panel (m.js). -->
+            <div v-if="discover.plugins.available && dtRows().length" class="discover-tray">
+              <div class="discover-tray-h pointer" v-on:click="toggleDiscoverTray">
+                <dm-icon name="download" :size="12"></dm-icon>
+                <span v-if="!discover.tray.collapsed">{{ tt('discover.tray.title') }}</span>
+                <span class="discover-tray-count" :title="dtSummary()">{{ discover.tray.collapsed ? dtStripLine() : dtSummary() }}</span>
+                <span class="grow"></span>
+                <svg class="discover-chevron" v-bind:class="{ 'discover-chevron-open': !discover.tray.collapsed }" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24"><path fill="currentColor" d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></svg>
+              </div>
+              <template v-if="!discover.tray.collapsed">
+                <div v-for="tr in dtRows()" :key="tr.job.id" class="discover-job pointer" v-on:click="openDiscoverModalForJob(tr.job, $event.currentTarget)" :title="tr.title">
+                  <span class="discover-job-ic" v-bind:class="{ 'discover-job-ic-on': tr.row.iconCls === 'on' && tr.job.plugin !== 'federation-copy', 'discover-job-ic-peer': tr.row.iconCls === 'on' && tr.job.plugin === 'federation-copy', 'discover-job-ic-ok': tr.row.iconCls === 'ok', 'discover-job-ic-err': tr.row.iconCls === 'err' }"><dm-icon :name="tr.row.icon" :size="13"></dm-icon></span>
+                  <div class="discover-job-t">
+                    <b>{{ tr.title }}</b>
+                    <small>{{ tr.plugin }}<template v-if="tr.kind"> &middot; {{ tt(tr.kind) }}</template><template v-if="dmText(tr.row.sub)"> &middot; {{ dmText(tr.row.sub) }}</template></small>
+                    <div v-if="tr.row.progress !== null" class="dm-progress" v-bind:class="{ 'dm-progress-indet': tr.row.progress === 'indeterminate', 'dm-progress-peer': tr.job.plugin === 'federation-copy' }"><i :style="tr.row.progress === 'indeterminate' ? null : { width: tr.row.progress + '%' }"></i></div>
+                  </div>
+                  <div class="discover-job-act">
+                    <a v-if="tr.row.actions.indexOf('play') !== -1" href="javascript:void(0)" v-on:click.stop="playDiscoverFile(tr.row.filepath)" :title="tt('discover.modal.play')"><dm-icon name="play" :size="14"></dm-icon></a>
+                    <a v-if="tr.row.actions.indexOf('queue') !== -1" href="javascript:void(0)" v-on:click.stop="queueDiscoverFile(tr.row.filepath)" :title="tt('discover.modal.addToQueue')"><dm-icon name="plus" :size="14"></dm-icon></a>
+                    <a v-if="tr.row.actions.indexOf('retry') !== -1" href="javascript:void(0)" v-on:click.stop="dtRetry(tr.job)" :title="tt('discover.job.retry')"><dm-icon name="retry" :size="14"></dm-icon></a>
+                    <a v-if="tr.row.actions.indexOf('cancel') !== -1" href="javascript:void(0)" v-on:click.stop="cancelDiscoverJob(tr.job)" :title="tt('discover.modal.cancel')"><dm-icon name="close" :size="14"></dm-icon></a>
+                  </div>
+                </div>
+                <div class="discover-tray-f">
+                  <a v-if="dtClearable()" class="pointer" href="javascript:void(0)" v-on:click="dtClear">{{ tt('discover.tray.clear') }}</a>
+                  <span class="grow"></span>
+                  <a class="pointer" href="javascript:void(0)" v-on:click="openDiscoverDownloads">{{ tt('discover.tray.all') }} &rsaquo;</a>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <!-- Recommendation modal: one window for a "From the network" row
+               or a connected server's song or album.
+               Rendered by the #playlist Vue root as a fixed overlay, so its
+               place in the DOM is immaterial. One view, no tabs; sections
+               appear only for what exists. A connected server's window:
+               Listen, Keep a copy (or, when the copy is off and another
+               plug-in can fetch the song, Get it in its place), then Find
+               elsewhere. A network row's: its previews, Get it (the admin's
+               invite row first), then Find elsewhere. Keyboard: focus
+               starts on Close and stays in the window (vp.js
+               onDiscoverModalKey); on close it goes back to the opener. -->
+          <div v-if="discover.modal.open && discover.modal.track" class="dmodal-shadow" v-on:click.self="closeDiscoverModal">
+            <div class="dmodal" ref="dmodal" tabindex="-1" v-bind:class="discover.modal.source === 'federation' ? 'dmodal-peer' : 'dmodal-network'" role="dialog" aria-modal="true" aria-labelledby="dmodal-title">
+              <button type="button" class="dmodal-close" ref="dmodalClose" v-on:click="closeDiscoverModal" :aria-label="tt('discover.modal.close')" :title="tt('discover.modal.close')"><dm-icon name="close" :size="16"></dm-icon></button>
+              <div class="dmodal-head">
+                <!-- The art: the cover; an artist's window a person in a
+                     circle; a folder's the file explorer's own folder -->
+                <div class="dmodal-art" aria-hidden="true" v-bind:class="{ 'dmodal-art-real': dmArt(), 'dmodal-art-artist': dmArtistFocus(), 'dmodal-art-folder': dmFolderFocus() }" :style="dmArt() ? { backgroundImage: 'url(' + dmArt() + ')' } : null">
+                  <dm-icon v-if="dmArtistFocus()" name="person" :size="28"></dm-icon>
+                  <svg v-else-if="dmFolderFocus()" xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 48 48"><path fill="#FFA000" d="M38 12H22l-4-4H8c-2.2 0-4 1.8-4 4v24c0 2.2 1.8 4 4 4h31c1.7 0 3-1.3 3-3V16c0-2.2-1.8-4-4-4z"/><path fill="#FFCA28" d="M42.2 18H15.3c-1.9 0-3.6 1.4-3.9 3.3L8 40h31.7c1.9 0 3.6-1.4 3.9-3.3l2.5-14c.5-2.4-1.4-4.7-3.9-4.7z"/></svg>
+                  <svg v-else-if="!dmArt()" xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"><path fill="currentColor" d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+                </div>
+                <div class="dmodal-head-text">
+                  <h2 class="dmodal-title" id="dmodal-title">{{ dmHeadTitle() }}</h2>
+                  <div class="dmodal-artist">{{ dmSubtitle() }}</div>
+                  <!-- One meta line (dmMetaParts): the server's status — its
+                       dot and its words from one answer — the song's format,
+                       how close the match is. Each part after the first
+                       carries its hidden "·", so a wrap takes it along. -->
+                  <div v-if="dmMetaParts().length" class="dmodal-meta">
+                    <span v-for="(p, i) in dmMetaParts()" :key="i" class="dmodal-meta-part"><span v-if="i > 0" aria-hidden="true">&middot;</span><span v-if="p.kind === 'status'" class="dmodal-status"><i v-bind:class="'dmodal-dot-' + p.dot" aria-hidden="true"></i>{{ p.text }}</span><span v-else v-bind:class="{ 'dmodal-isrc': p.kind === 'isrc' }">{{ p.text }}</span></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- The collection destination (where a copy or a download
+                   lands) is the dm-dest component, rendered in the section
+                   whose rows use it: under "Get it" and under "Keep a copy". -->
+
+              <!-- A connected server's song or album. LISTEN: the play row,
+                   then a fact row each for the album and the artist — what
+                   the server reported; whether the library has it is said
+                   once, in Keep a copy. KEEP A COPY: one card for the
+                   federation-copy plug-in's jobs — the choice of what to
+                   copy (song · album · artist; a segment with a state of
+                   its own marks it), under Artist only the albums the
+                   library lacks, then the path bar or the copy's state, then
+                   its actions; the card is the job (dmKeepView). Album
+                   focus (a Discover album card's ⋯, a connected server's
+                   album page or card): the play row plays the album and
+                   takes the album row's place; Keep offers Album and
+                   Artist, Album chosen. Artist focus (its artist page): no
+                   Listen — the page is behind the window — Keep offers
+                   Artist alone. Folder focus (its file explorer): the play
+                   row plays the folder once it is counted (aria-disabled
+                   until then), no fact rows; Keep offers Folder alone, with
+                   where it lands. A fact link the page behind the window
+                   already is (View album on its album page, View artist on
+                   its artist page) is left out (dmHidden). -->
+              <template v-if="discover.modal.source === 'federation'">
+                <section v-if="dmListenShown()" class="dmodal-section">
+                  <div class="dmodal-section-h"><h3 class="dmodal-label">{{ tt('discover.modal.listen') }}</h3></div>
+                  <div v-if="dmFolderFocus()" class="dm-play">
+                    <button type="button" class="dm-play-btn" v-on:click="dmQueueFolder(true)" :aria-disabled="dmFolderReady() ? null : 'true'" :aria-label="tt('discover.modal.playFolder')"><dm-icon name="play" :size="22"></dm-icon></button>
+                    <div class="dm-play-body">
+                      <div class="dm-play-title">{{ tt('discover.modal.playFolder') }}</div>
+                      <div class="dm-play-sub">{{ dmFolderPlaySub() || '\u00a0' }}</div>
+                    </div>
+                    <div class="dm-play-act">
+                      <button type="button" class="dm-btn" v-on:click="dmQueueFolder(false)" :aria-disabled="dmFolderReady() ? null : 'true'"><dm-icon name="plus" :size="14"></dm-icon>{{ tt('discover.modal.addToQueue') }}</button>
+                    </div>
+                  </div>
+                  <div v-else-if="dmAlbumFocus()" class="dm-play">
+                    <button type="button" class="dm-play-btn" v-on:click="dmQueueAlbum(true)" :aria-label="tt('discover.modal.playAlbum')"><dm-icon name="play" :size="22"></dm-icon></button>
+                    <div class="dm-play-body">
+                      <div class="dm-play-title">{{ tt('discover.modal.playAlbum') }}</div>
+                      <div class="dm-play-sub">{{ dmAlbumPlaySub() || '\u00a0' }}</div>
+                    </div>
+                    <div class="dm-play-act">
+                      <button type="button" class="dm-btn" v-on:click="dmQueueAlbum(false)"><dm-icon name="plus" :size="14"></dm-icon>{{ tt('discover.modal.addToQueue') }}</button>
+                      <button v-if="!dmHidden('viewAlbum')" type="button" class="dm-btn dm-btn-ghost" v-on:click="dmViewAlbum">{{ tt('discover.modal.viewAlbum') }}</button>
+                    </div>
+                  </div>
+                  <div v-else class="dm-play">
+                    <button type="button" class="dm-play-btn" v-on:click="dmPlayNow" :aria-label="tt('discover.modal.playNow')"><dm-icon name="play" :size="22"></dm-icon></button>
+                    <div class="dm-play-body">
+                      <div class="dm-play-title">{{ tt('discover.modal.playNow') }}</div>
+                    </div>
+                    <div class="dm-play-act">
+                      <button type="button" class="dm-btn" v-on:click="dmQueueNext">{{ tt('discover.modal.queueNext') }}</button>
+                      <button type="button" class="dm-btn" v-on:click="dmAddToQueue"><dm-icon name="plus" :size="14"></dm-icon>{{ tt('discover.modal.addToQueue') }}</button>
+                    </div>
+                  </div>
+                  <div v-if="(discover.modal.track.album && !dmAlbumFocus()) || discover.modal.track.artist" class="dm-facts">
+                    <div v-if="discover.modal.track.album && !dmAlbumFocus()" class="dm-fact">
+                      <span class="dm-fact-label">{{ tt('discover.modal.album') }}</span>
+                      <div class="dm-fact-body"><span class="dm-fact-name">{{ discover.modal.track.album }}</span><span v-if="dmAlbumFacts()" class="dm-fact-more">{{ dmAlbumFacts() }}</span></div>
+                      <div class="dm-fact-links">
+                        <button type="button" class="dm-link" v-on:click="dmQueueAlbum(true)">{{ tt('discover.modal.playAlbum') }}</button>
+                        <button v-if="!dmHidden('viewAlbum')" type="button" class="dm-link" v-on:click="dmViewAlbum">{{ tt('discover.modal.viewAlbum') }}</button>
+                      </div>
+                    </div>
+                    <div v-if="discover.modal.track.artist" class="dm-fact">
+                      <span class="dm-fact-label">{{ tt('discover.modal.artist') }}</span>
+                      <div class="dm-fact-body"><span class="dm-fact-name">{{ discover.modal.track.artist }}</span><span v-if="dmArtistFacts()" class="dm-fact-more">{{ dmArtistFacts() }}</span></div>
+                      <div class="dm-fact-links">
+                        <button v-if="!dmHidden('viewArtist')" type="button" class="dm-link" v-on:click="dmViewArtist">{{ tt('discover.modal.viewArtist') }}</button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <section v-if="dmKeepShown()" class="dmodal-section">
+                  <div class="dmodal-section-h"><h3 class="dmodal-label">{{ tt('discover.modal.keep') }}</h3><span v-if="dmKeepHint()" class="dmodal-hint">{{ tt('discover.modal.getItLiveHint') }}</span></div>
+                  <div class="dm-keep">
+                    <!-- The section's one live region, there from the start
+                         so its first change is heard: what a state, a
+                         refused start or a lost right says (dmKeepAnnounce;
+                         never the %) -->
+                    <div class="dm-sr" role="status">{{ dmKeepAnnounce() }}</div>
+                    <!-- A right lost while the window was open: this line
+                         alone (at open the section is not there at all) -->
+                    <div v-if="dmKeepLost()" class="dm-keep-plain"><dm-icon name="info" :size="16"></dm-icon><span>{{ tt('discover.keep.lost.' + dmKeepLost()) }}</span></div>
+                    <template v-else>
+                      <!-- What to copy: one radio group (one Tab stop, the
+                           arrows move); the radio comes last in its label,
+                           out of Materialize's "radio + span" drawing. Its
+                           name says the label, the sub and the state, so
+                           the drawn words are not read a second time. -->
+                      <div v-if="dmKeepChoices().length > 1" class="dm-segs" role="radiogroup" :aria-label="tt('discover.keep.what')">
+                        <label v-for="seg in dmKeepSegments()" :key="seg.scope" class="dm-seg" v-bind:class="{ 'dm-on': seg.on }">
+                          <span class="dm-seg-text" aria-hidden="true">
+                            <span class="dm-seg-label"><span v-if="seg.marker" class="dm-seg-mark" v-bind:class="'dm-c-' + seg.marker.tone" aria-hidden="true"><i v-if="seg.marker.glyph === 'dot'"></i><dm-icon v-else :name="seg.marker.glyph" :size="12"></dm-icon></span>{{ seg.label }}</span>
+                            <span class="dm-seg-sub" v-bind:class="seg.marker ? 'dm-c-' + seg.marker.wordTone : null">{{ seg.sub || ' ' }}</span>
+                          </span>
+                          <input type="radio" name="dm-keep-scope" class="dm-seg-input" :value="seg.scope" :checked="seg.on" :aria-label="seg.aria" v-on:change="dmKeepChoose(seg.scope)">
+                        </label>
+                      </div>
+                      <label v-if="dmKeepMissingChoice()" class="dm-check"><input type="checkbox" v-model="discover.modal.keep.onlyMissing">{{ dmKeepMissingLabel() }}</label>
+                      <!-- Under Artist, what an artist copy leaves out (the
+                           albums they only appear on, songs in no album) -->
+                      <div v-if="dmKeepLeftOut()" class="dm-keep-out"><dm-icon name="info" :size="14"></dm-icon><span>{{ dmKeepLeftOut() }}</span></div>
+                      <!-- A folder, idle: where it lands — one radio group
+                           (one Tab stop, the arrows move and choose), each
+                           row its native radio, last in its label — then
+                           the chosen landing's place. As on the peer: its
+                           own folders under the saved library (the layout's
+                           leading folders first), at most 3 files, its path
+                           inside the peer's library; no Change… (the layout
+                           does not apply). Into a folder…: the libraries,
+                           this server's folders (always open; New folder…
+                           names one, the pressed folder's name in it), where
+                           the files go, and that nothing is saved. By your
+                           layout: the path bar (vp.js dm-keep-body). A copy
+                           of the folder shows its own landing in its state,
+                           and past the cap the card holds its line alone. -->
+                      <template v-if="dmLandShown()">
+                        <div class="dm-land-wrap">
+                          <div id="dm-land-l" class="dm-land-label">{{ tt('discover.keep.landing') }}</div>
+                          <div class="dm-land" role="radiogroup" aria-labelledby="dm-land-l">
+                            <label v-for="l in dmLandings()" :key="l.mode" class="dm-land-opt" v-bind:class="{ 'dm-on': l.on }">
+                              <span class="dm-land-text"><span :id="'dm-land-name-' + l.mode" class="dm-land-name">{{ l.label }}</span><span :id="'dm-land-sub-' + l.mode" class="dm-land-sub">{{ l.sub }}</span></span>
+                              <input type="radio" name="dm-land" class="dm-land-radio" :value="l.mode" :checked="l.on" :aria-labelledby="'dm-land-name-' + l.mode" :aria-describedby="'dm-land-sub-' + l.mode" v-on:change="dmLandChoose(l.mode)">
+                            </label>
+                          </div>
+                        </div>
+                        <div v-if="discover.modal.keep.landing === 'mirror' && dmDestPath('folder')" class="dm-dest dm-land-mirror">
+                          <div class="dm-dest-line">
+                            <dm-icon name="folder" :size="14"></dm-icon>
+                            <dm-dest-path :path="dmDestPath('folder')" :prefix="tt('discover.modal.dest.goTo')" variant="bar" :file="false"></dm-dest-path>
+                          </div>
+                          <dm-land-files v-if="dmDestPath('folder').files" :files="dmDestPath('folder').files"></dm-land-files>
+                          <div class="dm-dest-foot"><span class="dm-dest-source">{{ dmMirrorFoot() }}</span></div>
+                        </div>
+                        <div v-else-if="discover.modal.keep.landing === 'folder' && discover.modal.keep.tree" class="dm-land-into" role="group" aria-labelledby="dm-land-l">
+                          <div class="dm-land-field">
+                            <div id="dm-into-lib-l" class="dm-land-label">{{ tt('discover.modal.dest.library') }}</div>
+                            <div class="dm-dest-chips" role="group" aria-labelledby="dm-into-lib-l">
+                              <button v-for="lib in dmIntoLibraries()" :key="lib" type="button" class="dm-dest-chip" v-bind:class="{ 'dm-on': lib === dmFolderInto().vpath }" :aria-pressed="lib === dmFolderInto().vpath ? 'true' : 'false'" :title="lib" v-on:click="dmIntoLibrary(lib)"><dm-icon v-if="lib === dmFolderInto().vpath" name="check" :size="14"></dm-icon><span class="dm-dest-chip-name">{{ lib }}</span></button>
+                            </div>
+                          </div>
+                          <div class="dm-land-field">
+                            <div class="dm-dest-tree" role="group" :aria-label="tt('discover.modal.dest.foldersIn', { library: dmFolderInto().vpath })">
+                              <div class="dm-dest-tree-h"><b>{{ dmIntoCrumbs()[0] }}</b><span v-for="(c, i) in dmIntoCrumbs().slice(1)" :key="i" class="dm-dest-crumb"><i aria-hidden="true">&rsaquo;</i>{{ c }}</span><template v-if="!discover.modal.keep.tree.loading && !discover.modal.keep.tree.failed && discover.modal.keep.tree.dirs.length > 0"><i aria-hidden="true">&middot;</i><span>{{ tt('discover.modal.dest.folderCount', { count: discover.modal.keep.tree.dirs.length }) }}</span></template></div>
+                              <button v-if="dmIntoCrumbs().length > 1" type="button" class="dm-dest-node" v-on:click="dmIntoUp()"><dm-icon name="up" :size="14"></dm-icon>{{ tt('discover.modal.dest.up', { name: dmIntoCrumbs()[dmIntoCrumbs().length - 2] }) }}</button>
+                              <div v-if="discover.modal.keep.tree.loading" class="dm-dest-tree-note">{{ tt('discover.modal.lookingUp') }}</div>
+                              <template v-else>
+                                <div v-if="discover.modal.keep.tree.dirs.length === 0" class="dm-dest-tree-note">{{ tt('discover.modal.dest.noFolders') }}</div>
+                                <button v-for="d in discover.modal.keep.tree.dirs" :key="d" type="button" class="dm-dest-node" v-on:click="dmIntoInto(d)"><dm-icon name="folder" :size="14"></dm-icon>{{ d }}</button>
+                              </template>
+                              <button v-if="!discover.modal.keep.tree.naming" type="button" class="dm-dest-node dm-dest-node-new" data-dm-newfolder v-on:click="dmIntoNewFolder()"><dm-icon name="plus" :size="14"></dm-icon>{{ tt('discover.modal.dest.newFolder') }}</button>
+                              <div v-else class="dm-dest-naming">
+                                <dm-icon name="plus" :size="14"></dm-icon>
+                                <input class="dm-input browser-default" type="text" maxlength="200" ref="dmIntoName" v-model="discover.modal.keep.tree.newName" v-on:keydown.enter.prevent="dmIntoNewFolder()" :placeholder="tt('discover.modal.dest.newFolderName')" :aria-label="tt('discover.modal.dest.newFolderName')">
+                                <button type="button" class="dm-btn" :aria-disabled="dmIntoBraced() ? 'true' : null" v-on:click="dmIntoNewFolder()">{{ tt('discover.modal.dest.newFolderAdd') }}</button>
+                              </div>
+                              <div v-if="dmIntoBraced()" class="dm-dest-tree-note dm-dest-tree-warn" role="alert">{{ tt('discover.modal.dest.folderBraces', { folder: dmIntoBraced() }) }}</div>
+                            </div>
+                            <div v-if="dmIntoMissing()" class="dm-dest-missing">{{ tt('discover.modal.dest.willCreate') }}</div>
+                          </div>
+                          <div v-if="dmDestPath('folder')" class="dm-land-preview">
+                            <dm-icon name="folder" :size="14"></dm-icon>
+                            <div class="dm-land-preview-body">
+                              <dm-dest-path :path="dmDestPath('folder')" :prefix="tt('discover.modal.dest.goTo')" variant="bar" :file="false"></dm-dest-path>
+                              <dm-land-files v-if="dmDestPath('folder').files" :files="dmDestPath('folder').files"></dm-land-files>
+                            </div>
+                          </div>
+                          <div v-if="dmIntoStraight()" class="dm-land-note"><dm-icon name="info" :size="12"></dm-icon><span>{{ dmIntoStraight() }}</span></div>
+                          <div class="dm-land-foot">{{ tt('discover.keep.landing.thisCopyOnly') }}</div>
+                        </div>
+                      </template>
+                      <!-- The path bar and Add, or the copy's state and what
+                           can be done with it (vp.js dm-keep-body) -->
+                      <dm-keep-body v-if="dmKeepView()" :view="dmKeepView()"></dm-keep-body>
+                    </template>
+                  </div>
+                </section>
+              </template>
+
+              <!-- 30-second previews: one tile per provider, the whole tile
+                   the play / stop button. A provider is asked only when its
+                   tile is pressed. Never for a connected server's row: the
+                   whole song already plays (Listen). -->
+              <section v-if="discover.modal.source !== 'federation' && discoverPreviewPlugins().length" class="dmodal-section">
+                <div class="dmodal-section-h"><h3 class="dmodal-label">{{ tt('discover.modal.preview') }}</h3></div>
+                <div class="dm-tiles">
+                  <div v-for="pp in discoverPreviewPlugins()" :key="pp.name" class="dm-opt dm-opt-btn" role="button" tabindex="0"
+                       v-bind:class="{ 'dm-opt-muted': discoverPreviewState(pp.name).status === 'none' || discoverPreviewState(pp.name).status === 'error', 'dm-opt-playing': discover.modal.playing === pp.name }"
+                       :title="tt(discover.modal.playing === pp.name ? 'discover.modal.stop' : 'discover.modal.play')" :aria-pressed="discover.modal.playing === pp.name ? 'true' : 'false'"
+                       v-on:click="toggleDiscoverPreview(pp)" v-on:keydown.enter.prevent="toggleDiscoverPreview(pp)" v-on:keydown.space.prevent="toggleDiscoverPreview(pp)">
+                    <div class="dm-opt-ic" v-bind:class="{ 'dm-opt-ic-on': discover.modal.playing === pp.name }">
+                      <svg v-if="discover.modal.playing === pp.name" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+                      <svg v-else xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+                    </div>
+                    <div class="dm-opt-body">
+                      <div class="dm-opt-title">{{ pp.title }}<span v-if="discoverPreviewState(pp.name).preview && discoverPreviewState(pp.name).preview.match" class="dm-tag dm-tag-ok">match {{ Math.round(discoverPreviewState(pp.name).preview.match * 100) }}%</span></div>
+                      <div class="dm-opt-sub">
+                        <template v-if="discoverPreviewState(pp.name).status === 'loading'">{{ tt('discover.modal.lookingUp') }}</template>
+                        <template v-else-if="discoverPreviewState(pp.name).status === 'none'">{{ tt('discover.modal.previewNone') }}</template>
+                        <template v-else-if="discoverPreviewState(pp.name).status === 'error'">{{ tt('discover.modal.previewFailed') }}</template>
+                        <template v-else-if="discoverPreviewState(pp.name).preview">{{ discoverPreviewState(pp.name).preview.title }}<template v-if="discoverPreviewState(pp.name).preview.artist"> &middot; {{ discoverPreviewState(pp.name).preview.artist }}</template><template v-if="discoverPreviewState(pp.name).preview.album"> &middot; {{ discoverPreviewState(pp.name).preview.album }}</template></template>
+                        <template v-else>{{ tt('discover.modal.previewIdle') }}</template>
+                      </div>
+                      <div v-if="discoverPreviewState(pp.name).preview" class="dm-attrib">{{ discoverPreviewState(pp.name).preview.attribution }}</div>
+                    </div>
+                    <div v-if="discoverPreviewState(pp.name).preview && discoverPreviewState(pp.name).preview.link" class="dm-opt-act">
+                      <a class="dm-btn dm-btn-ghost dm-btn-icon" :href="discoverPreviewState(pp.name).preview.link" target="_blank" rel="noopener" :title="tt('discover.modal.open')" :aria-label="tt('discover.modal.open')" v-on:click.stop v-on:keydown.enter.stop v-on:keydown.space.stop>
+                        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24"><path fill="currentColor" d="M14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7zM5 5c-1.11 0-2 .9-2 2v12c0 1.1.89 2 2 2h12c1.1 0 2-.9 2-2v-7h-2v7H5V7h7V5H5z"/></svg>
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Get it: where a file would land, the admin's invite to
+                   the peer that has the song, then one row per acquire
+                   plug-in (a row IS its job). Absent when none of those
+                   apply: no acquire plug-in listed or this account may not
+                   start jobs, and no invite row. A connected server's
+                   window offers it only in Keep a copy's place
+                   (dmGetItRows): with the copy on, the exact file is one
+                   press away — a download it already has a job for still
+                   shows, under Keep's bar (dmGetItBar). Its own bar draws
+                   a download (dm-dest download): from no server, so the
+                   server's name and folder variables drop out. -->
+              <section v-if="dmGetItRows().length || dmFederateVisible()" class="dmodal-section">
+                <div class="dmodal-section-h"><h3 class="dmodal-label">{{ tt('discover.modal.getIt') }}</h3><span v-if="dmGetItLive()" class="dmodal-hint">{{ tt('discover.modal.getItLiveHint') }}</span></div>
+                <dm-dest v-if="dmGetItBar()" scope="song" download></dm-dest>
+                <!-- Federate: the admin's invite row (network rows only) -->
+                <div v-if="dmFederateVisible()" class="dm-opt" v-bind:class="{ 'dm-opt-wrap': discover.modal.federate.form && discover.modal.federate.state !== 'sent' }">
+                  <div class="dm-opt-ic" v-bind:class="{ 'dm-opt-ic-ok': discover.modal.federate.state === 'paired' || discover.modal.federate.state === 'sent', 'dm-opt-ic-err': discover.modal.federate.state === 'failed' }">
+                    <svg v-if="discover.modal.federate.state === 'paired' || discover.modal.federate.state === 'sent'" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+                    <svg v-else xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="currentColor" d="M20 13H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1zM7 19c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zM20 3H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1V4c0-.55-.45-1-1-1zM7 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>
+                  </div>
+                  <div class="dm-opt-body">
+                    <template v-if="discover.modal.federate.state === 'paired'">
+                      <div class="dm-opt-title">{{ tt('discover.modal.paired', { name: discover.modal.federate.peerName }) }}</div>
+                      <div class="dm-opt-sub">{{ tt('discover.modal.pairedSub') }}</div>
+                    </template>
+                    <template v-else-if="discover.modal.federate.state === 'sent'">
+                      <div class="dm-opt-title">{{ tt('discover.modal.inviteSent', { peer: discover.modal.federate.peerName || tt('discover.modal.anonPeer') }) }}</div>
+                      <div class="dm-opt-sub">{{ tt('discover.modal.inviteSentSub') }}</div>
+                    </template>
+                    <template v-else>
+                      <div class="dm-opt-title">{{ tt('discover.modal.inviteTitle', { peer: discover.modal.federate.peerName || tt('discover.modal.anonPeer') }) }}</div>
+                      <div class="dm-opt-sub">
+                        <template v-if="discover.modal.federate.state === 'checking'">{{ tt('discover.modal.checking') }}</template>
+                        <template v-else-if="discover.modal.federate.state === 'failed'">{{ tt('discover.modal.inviteFailed') }}<template v-if="discover.modal.federate.error"> &middot; {{ discover.modal.federate.error }}</template></template>
+                        <template v-else>{{ tt('discover.modal.inviteSub') }}</template>
+                      </div>
+                    </template>
+                  </div>
+                  <div v-if="discover.modal.federate.state === 'idle' && !discover.modal.federate.form" class="dm-opt-act">
+                    <button type="button" class="dm-btn dm-btn-primary" v-on:click="dmInviteForm(true)">{{ tt('discover.modal.invite') }}</button>
+                  </div>
+                  <div v-else-if="discover.modal.federate.state === 'failed' && !discover.modal.federate.form" class="dm-opt-act">
+                    <button type="button" class="dm-btn" v-on:click="dmInviteForm(true)">{{ tt('discover.modal.retry') }}</button>
+                  </div>
+                  <div v-if="discover.modal.federate.form && discover.modal.federate.state !== 'sent' && discover.modal.federate.state !== 'paired'" class="dm-form">
+                    <input class="dm-input browser-default" type="text" maxlength="500" v-model="discover.modal.federate.message" :placeholder="tt('discover.modal.inviteMessage')" :aria-label="tt('discover.modal.inviteMessage')">
+                    <button type="button" class="dm-btn dm-btn-primary" v-bind:class="{ 'is-busy': discover.modal.federate.state === 'sending' }" :aria-disabled="discover.modal.federate.state === 'sending' ? 'true' : null" v-on:click="dmSendInvite">{{ tt('discover.modal.sendRequest') }}</button>
+                    <button type="button" class="dm-btn dm-btn-ghost" v-on:click="dmInviteForm(false)">{{ tt('discover.modal.cancel') }}</button>
+                  </div>
+                </div>
+                <!-- A plug-in with a lookup shows what it would fetch first
+                     (the card) until a job exists; then the row is its job. -->
+                <template v-for="gr in dmGetItRows()">
+                  <dm-lookup-row v-if="dmLookupRow(gr)" :key="'lookup-' + gr.plugin.name" :plugin="gr.plugin" :lookup="dmLookupState(gr.plugin.name)" :query="dmSearchWords()"
+                                 :busy="discover.modal.jobBusy[gr.plugin.name] === true" :error="discover.modal.jobErrors[gr.plugin.name] || ''"
+                                 v-on:lookup="dmLookup(gr.plugin)" v-on:choose="dmLookupChoose(gr.plugin, $event)" v-on:download="dmJobStart(gr.plugin, $event ? { url: $event } : null)"
+                                 v-on:play="playDiscoverFile($event); closeDiscoverModal()" v-on:queue="queueDiscoverFile($event)"></dm-lookup-row>
+                  <dm-job-row v-else :key="'job-' + gr.plugin.name" :row="gr.row"
+                              :title="gr.plugin.title" :idle-sub="tt('discover.modal.getItSub', { query: dmSearchWords() })" :hint="gr.plugin.description"
+                              :start-label="tt('discover.modal.download')"
+                              :busy="discover.modal.jobBusy[gr.plugin.name] === true"
+                              v-on:start="dmJobStart(gr.plugin)" v-on:cancel="dmJobCancel(gr.plugin)" v-on:play="dmJobPlay(gr.plugin)" v-on:queue="dmJobQueue(gr.plugin)"></dm-job-row>
+                </template>
+              </section>
+
+              <!-- Find elsewhere, last in every window: the links plug-in's
+                   pages — a canonical one first, then "Search" and the
+                   catalogues — and the title to paste anywhere else. In
+                   album focus they are the album's (dmLinksRecommendation);
+                   a server whose plug-in only searches songs has none, and
+                   the section is absent there (dmFindVisible). -->
+              <section v-if="dmFindVisible()" class="dmodal-section">
+                <div class="dmodal-section-h"><h3 class="dmodal-label">{{ tt('discover.modal.findElsewhere') }}</h3><span v-if="!discover.modal.loading && discover.modal.links.length" class="dmodal-hint">{{ tt('discover.modal.findHint') }}</span></div>
+                <div class="dm-chips">
+                  <span v-if="discover.modal.loading" class="dmodal-note">{{ tt('discover.modal.lookingUp') }}</span>
+                  <span v-else-if="discover.modal.error" class="dmodal-note dmodal-note-plain">{{ tt('discover.modal.linksFailed') }}</span>
+                  <template v-else>
+                    <a v-for="l in dmLinks('canonical')" :key="l.id" class="dm-chip dm-chip-canon" :href="l.url" target="_blank" rel="noopener">{{ l.label }}</a>
+                    <span v-if="dmLinks('search').length" class="dm-chips-lead" aria-hidden="true">{{ tt('discover.modal.search') }}</span>
+                    <a v-for="l in dmLinks('search')" :key="l.id" class="dm-chip" :href="l.url" target="_blank" rel="noopener" :aria-label="l.label">{{ dmChipLabel(l) }}</a>
+                  </template>
+                  <button type="button" class="dm-chip" v-on:click="dmCopyTitle"><dm-icon name="copy" :size="12"></dm-icon>{{ tt('discover.modal.copyTitle') }}</button>
+                </div>
+              </section>
             </div>
           </div>
           <div style="visibility:hidden; position: absolute;" class="pop-c" id="pop" role="tooltip">
@@ -1016,6 +1497,9 @@
           <div style="visibility:hidden; position: absolute;" class="pop-d" id="pop-d" role="tooltip">
             <div class="pop-list-item" v-on:click="gsi2" >Song Info</div>
             <div class="pop-list-item" v-on:click="downloadSong2">Download</div>
+            <!-- A connected server's song: the Keep a copy window on it. m.js
+                 shows it for the row the ⋮ was pressed on (onQueueMoreCapture). -->
+            <button type="button" id="pop-d-keep" class="pop-list-item pop-list-btn" style="display: none;" aria-haspopup="dialog" onclick="browseKeepQueue();">{{ tt('browse.keep.button') }}</button>
             <div class="pop-d pop-playlist">Add To Playlist:</div>
             <div v-for="(playlist, index) in playlists" is="popper-playlist-item" :key="index" :index="index" :playlist="playlist"></div>
           </div>
@@ -1034,7 +1518,28 @@
     </a>
   </div>
 
+  <!-- Add from YouTube's windows (alpha/ytdl-ui.js mounts them here), and
+       its words for a screen reader outside them: an add's result (the
+       toast has no live region; ytdl-ui.js announce). -->
+  <div id="ytdl-windows"></div>
+  <div id="ytdl-announce" class="dm-sr" role="status" aria-live="polite"></div>
+
+  <!-- The Discover job rows' pure half (window.DISCOVERJOBS) — vp.js reads it. -->
+  <script src="alpha/discover-jobs.js"></script>
+  <!-- The Discover page's pure half (window.DISCOVERYPAGE) — m.js reads it
+       when the page opens (no load-time dependency). -->
+  <script src="alpha/discovery-page.js"></script>
+  <!-- Add from YouTube's rules (window.YTDLCORE, on DISCOVERJOBS) and this
+       browser's jobs (window.YTDLJOBS) — no DOM, nothing runs at load. -->
+  <script src="alpha/ytdl-core.js"></script>
+  <script src="alpha/ytdl-jobs.js"></script>
+  <!-- Peer Recommendations' pure half (window.PEERRECS) — vp.js (the clip)
+       and m.js (the page) read it. -->
+  <script src="alpha/peer-recs.js"></script>
   <script src="alpha/vp.js"></script>
+  <!-- Add from YouTube's panel and windows (window.YTDLUI): Vue components
+       on top of vp.js's (its focus trap); m.js wires them from init(). -->
+  <script src="alpha/ytdl-ui.js"></script>
   <script src="alpha/scan-progress.js"></script>
 </body>
 </html>

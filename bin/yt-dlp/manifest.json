@@ -1,0 +1,45 @@
+{
+  "family": "yt-dlp",
+  "schema": 2,
+  "repo": "yt-dlp/yt-dlp",
+  "tag": "2026.11.23",
+  "release": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23",
+  "publishedAt": "2026-11-23T23:49:56Z",
+  "assets": {
+    "yt-dlp-win32-x64.exe": {
+      "file": "yt-dlp.exe",
+      "sha256": "622ed48023cac1daa52a3bf3a6ac38f03514de214b5f0fa069389fd0f6d17e5c",
+      "size": 23627865
+    },
+    "yt-dlp-win32-arm64.exe": {
+      "file": "yt-dlp_arm64.exe",
+      "sha256": "9bb324203d02970b70dab6c9f6a48bd5ff185db7859d562cdacd1dc655ccb72a",
+      "size": 22824772
+    },
+    "yt-dlp-win32-ia32.exe": {
+      "file": "yt-dlp_x86.exe",
+      "sha256": "7761097c234a9b21126dcc586e22c563680978223a94b401cc6fe71eca02463c",
+      "size": 18663555
+    },
+    "yt-dlp-linux-x64": {
+      "file": "yt-dlp_linux",
+      "sha256": "249ddb058234276bc449b9cd9492aad9f133bda5923c61a9e39983ae114ef17d",
+      "size": 41184064
+    },
+    "yt-dlp-linux-arm64": {
+      "file": "yt-dlp_linux_aarch64",
+      "sha256": "fb847a2e4a9ddc8cf5fcfb4bb7f42ba8969ecf72068def0278074f9d300bd13c",
+      "size": 40807480
+    },
+    "yt-dlp-darwin-x64": {
+      "file": "yt-dlp_macos",
+      "sha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+      "size": 37478576
+    },
+    "yt-dlp-darwin-arm64": {
+      "file": "yt-dlp_macos",
+      "sha256": "57654854886d0398a798895aadf5173e2749fbb5e249b9f3728022ab376e11fb",
+      "size": 37478576
+    }
+  }
+}

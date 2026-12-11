@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 
 import {
   EMBEDDING_MODELS, DEFAULT_EMBEDDING_MODEL, ensureModelFile,
@@ -46,7 +47,7 @@ before(async () => {
       res.end();
     }
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await listenOnFreePort(server);
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
 

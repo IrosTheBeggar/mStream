@@ -1,0 +1,60 @@
+{
+  "family": "mstream-player",
+  "schema": 2,
+  "repo": "IrosTheBeggar/mstream-terminal-player",
+  "tag": "v0.16.0",
+  "builtFrom": "d64299a12c208ee9ee95d4fe5b5ae60687b41a6d",
+  "release": "https://github.com/IrosTheBeggar/mstream-terminal-player/releases/tag/v0.16.0",
+  "assets": {
+    "mstream-player-darwin-arm64": {
+      "file": "mstream-player-darwin-arm64",
+      "sha256": "bbe920ac4371ff8b66b34b3dcdcde5a43195ade1dd8513c0ffd1bf09dee51c99",
+      "size": 41729472
+    },
+    "mstream-player-darwin-x64": {
+      "file": "mstream-player-darwin-x64",
+      "sha256": "2634b2c63da6065b3db0520bff84c7e3f4b9b726bba75fe161ea782c1637aa05",
+      "size": 46651808
+    },
+    "mstream-player-desktop-darwin-arm64-raw": {
+      "file": "mstream-player-desktop-darwin-arm64-raw",
+      "sha256": "1f58ddbbff3a287b51e15bd7923571e565d77768157b6e01e5f9133a43c4086e",
+      "size": 43100560
+    },
+    "mstream-player-desktop-darwin-x64-raw": {
+      "file": "mstream-player-desktop-darwin-x64-raw",
+      "sha256": "49dc96c14e70cd8046b763fcf1378899741472750731e5f4a0b3ef3befd44b86",
+      "size": 48123120
+    },
+    "mstream-player-desktop-linux-x64-raw": {
+      "file": "mstream-player-desktop-linux-x64-raw",
+      "sha256": "0ee8c924239eca2883517fe339e3cca32687c2ebf237f07b2ebb667e720e2068",
+      "size": 59630072
+    },
+    "mstream-player-desktop-win32-x64-raw.exe": {
+      "file": "mstream-player-desktop-win32-x64-raw.exe",
+      "sha256": "b54defaa0f5114ba93dd717840df19418b33c53ef603ba99638c4e4e263bb097",
+      "size": 61760000
+    },
+    "mstream-player-linux-arm": {
+      "file": "mstream-player-linux-arm",
+      "sha256": "1480378cea1415c7a08b7b692480a4a3661073c0da47e24f0529c3e0d009a661",
+      "size": 49538692
+    },
+    "mstream-player-linux-arm64": {
+      "file": "mstream-player-linux-arm64",
+      "sha256": "25fa1d4008b5b9034b247c637c966f1577180e5d865483a138a1a6bcc883ea0a",
+      "size": 49348776
+    },
+    "mstream-player-linux-x64": {
+      "file": "mstream-player-linux-x64",
+      "sha256": "761789c603ae4c124244c2afc0b9181b33e75888b73986bc0cc6926ed941ab75",
+      "size": 57753824
+    },
+    "mstream-player-win32-x64.exe": {
+      "file": "mstream-player-win32-x64.exe",
+      "sha256": "5a081ff3a6ff7fd8141b6d1b35d7593c4e5e7215d5b467214df2ec344d6f7380",
+      "size": 60038144
+    }
+  }
+}

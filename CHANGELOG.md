@@ -21,6 +21,22 @@ removed.
   libraries, playlists, user metadata, and shared playlists into the
   new schema; **track metadata is re-scanned** (the scanner is much
   faster in 6.5).
+- **Server audio: the CLI player backends are gone; `autoBootServerAudio`
+  is now a plain on/off switch.** mpv, VLC, MPlayer and MPD are no longer
+  used for server-side playback — the mstream-player engine is the only
+  backend. `autoBootServerAudio: false` (the default) used to mean "skip
+  the engine and use an installed CLI player", so a default-config server
+  spawned an idle mpv / VLC / MPlayer when it found one, or connected to a
+  reachable MPD and cleared its queue, for a feature nobody had enabled. It
+  now starts nothing. **If you relied on one of those players, set
+  `autoBootServerAudio: true`** — the engine ships in the release bundles
+  and is fetched (sha256-pinned) on first use elsewhere; builds exist for
+  Windows x64, macOS x64/arm64 and glibc Linux x64/arm64/armv7. There is no
+  musl or BSD build, so server audio is unavailable there. Removed with
+  them: `POST /api/v1/admin/server-audio/detect`, the `detectedCliPlayers`
+  field of `GET /api/v1/admin/server-audio/info`, the `MSTREAM_MPD_HOST`
+  env var and `npm run test:cli-audio`. `backend` in the status and info
+  responses is now only ever `"rust"` or `null`.
 - **`allow_server_audio` defaults to `0` for all non-admin users.**
   V17 (introduced mid-cycle on the `dlna` branch) originally defaulted
   to `1`; V23 in this release revokes the flag for every non-admin user
@@ -64,6 +80,35 @@ removed.
 
 ### ✨ New features
 
+- **FFmpeg directory from the admin panel.** The Transcode page's FFmpeg
+  Directory "edit", which only said "Coming Soon", opens a folder picker
+  backed by `POST /api/v1/admin/transcode/ffmpeg-directory`. The change is
+  saved to the config file and applied at once, without a restart: mStream
+  looks for ffmpeg in the new folder, or downloads its own build into it when
+  it holds none, and the card shows the binary in use once that settles
+  (`GET /api/v1/admin/transcode` now reports `resolving`, `ffmpegPath` and
+  `ffmpegSource`, and a toast says what came of the change). Any folder is
+  accepted, one holding a system or custom build included; binaries mStream
+  did not install are still never updated or deleted, now not even a pair
+  copied into the folder while mStream was downloading there. When that
+  download fails, a working ffmpeg already in the default directory is used
+  instead of none. Choosing the default directory removes the setting. A
+  configured ffmpeg directory that cannot be created at boot (an unmounted
+  drive) no longer stops the server: mStream's default directory stands in
+  for it. mStream's staging folder is now `.mstream-ffmpeg-staging`, so a
+  `.staging` folder that belongs to something else in a chosen directory is
+  no longer deleted. The card's "download" link no longer reports success
+  when no ffmpeg came of it. See `docs/openapi.yaml`.
+- **Library sync manifest.** `POST /api/v1/sync/manifest` (authenticated,
+  every user) lists every track the caller can see — ascending by id,
+  paged by cursor — as the lite metadata row plus the identity a
+  client-side mirror needs (file size, mtime, `hash` / `audio-hash` and
+  the hash scheme generation). A `revision` over the visible set doubles
+  as the `ETag`: send it back as `If-None-Match` on the first page and a
+  periodic sync costs one 304. Advertised by the `sync` flag in
+  `GET /api/` `features` (and flat on `/api/v1/ping`). The server half of
+  the mobile / desktop app's "keep a full copy of this library" and
+  offline browsing. See `docs/openapi.yaml`.
 - **Enrichment scan status API.** `GET /api/v1/scan/status`
   (authenticated, not admin-only) reports every post-scan enrichment
   pass — waveforms, album-art download, lyrics backfill, BPM/key
@@ -131,9 +176,10 @@ removed.
   `GET /api/v1/db/waveform` handles `.opus` and JS-fallback scans.
 - **Server-side audio playback.** `/api/v1/server-playback/*` +
   `/server-remote` page, gated per user by the new
-  `allow_server_audio` flag. Auto-detect and prefer MPD, falling
-  back to MPV / VLC / MPlayer; `autoBootServerAudio` config flag
-  opts into the native rust-server-audio binary.
+  `allow_server_audio` flag. Played by the mstream-player engine on
+  the server's own sound device; the `autoBootServerAudio` config flag
+  turns it on. (The MPD / mpv / VLC / MPlayer backends this first shipped
+  with were later removed — see Breaking changes.)
 - **Extended Subsonic / OpenSubsonic fields.** `sample_rate`,
   `channels`, `bit_depth` (V16) — clients that render "24/96
   FLAC" badges get them for free.
@@ -242,9 +288,37 @@ removed.
 - **busy_timeout=5000 on every SQLite connection.** Prevents
   "database is locked" errors when the scanner and HTTP
   handlers both try to write.
+- **macOS bundles no longer carry Ghostty.** The setup wizard and
+  Quick Connect open in the desktop player's own window (player
+  0.12.0 and later), with Terminal.app as the fallback when no
+  window can open, so the pinned `console/Ghostty.app` beside
+  `mStream.app` and the installer's `io.mstream.console` component
+  are gone. Upgrading through the pkg removes the copy an earlier
+  one left at `/Library/Application Support/mStream/console`.
 
 ### 🐛 Bug fixes
 
+- **mStream no longer gives up on, or deletes, an ffmpeg it did not
+  install.** YunoHost's package points `transcode.ffmpegDirectory` at
+  `/usr/bin`, where Debian 12 keeps ffmpeg 5 — too old for mStream,
+  which needs 6. The server tried to delete those binaries and download
+  its own in their place. As the unprivileged YunoHost service it could
+  do neither, and ran with no ffmpeg at all (no transcoding, waveforms
+  or yt-dlp); run as root it replaced the distro's `ffmpeg` and
+  `ffprobe`. Binaries mStream did not install are now left exactly as
+  they are, and when it cannot use them — or cannot write to the
+  configured directory — it downloads its own build into its default
+  directory instead and says so in the log.
+- **No more lost database writes on Docker Desktop bind mounts.** With
+  `/config` bind-mounted from a Mac, the server's own writes (playlists,
+  ratings, the genre and mood syncs) never reached the database file:
+  other processes didn't see them and `docker stop` discarded them.
+  Docker Desktop hides a file lock taken through the handle that
+  created the file, which is how SQLite's WAL holds its shared-memory
+  file. mStream now checks the database directory at boot and uses
+  the DELETE journal where locks can't keep its processes apart,
+  logging why; `db.journalMode` (`auto`, `WAL`, `DELETE`) overrides
+  the check. A Docker named volume keeps WAL and full speed.
 - The main UI's top-bar scan progress cards now actually appear on
   locally-served sessions. The widget required a truthy
   `currentServer.host` before polling, but host is the empty string

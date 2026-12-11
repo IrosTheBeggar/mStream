@@ -7,6 +7,7 @@ import * as config from '../state/config.js';
 import * as db from '../db/manager.js';
 import { getBaseUrl } from '../dlna/ssdp.js';
 import { timeSeekMiddleware } from '../dlna/time-seek.js';
+import { ALBUM_TRACK_ORDER } from '../db/track-order.js';
 
 // ── Mutable state ────────────────────────────────────────────────────────────
 
@@ -47,9 +48,42 @@ const MAX_SUBSCRIBERS = 256;
 // string. Honours the widespread tagger convention that the leading
 // genre is the user's intended primary.
 //
-// See the matching TRACK_PRIMARY_GENRE_SQL in
-// src/api/subsonic/handlers.js for the full rationale (including why
-// `g.id` and alphabetical were rejected).
+// Why first-in-tag-string (via tg.rowid):
+//   • Honours the widespread convention that the leading genre in a
+//     "Rock, Pop" style ID3 tag is the user's intended primary; tools
+//     like MusicBrainz Picard and beets preserve this order.
+//   • Per-track stable: setTrackGenres iterates the split list
+//     left-to-right and INSERT OR IGNORE assigns rowids
+//     monotonically. Different worker threads scan different tracks,
+//     so a given track's M2M rows always end up in the order its own
+//     setTrackGenres saw them — independent of cross-track race
+//     scheduling.
+//   • Stable across rescans + tag edits: the scanner deletes the
+//     parent track (cascading to track_genres) and re-INSERTs in
+//     current tag order; replaceTrackGenres in the tag-edit handler
+//     does DELETE + ordered re-INSERT inside a transaction. Both
+//     produce fresh rowids in the new tag-string order.
+//   • Stable across VACUUM: SQLite preserves rowids on regular
+//     (non-WITHOUT-ROWID) tables since 3.1.0.
+//
+// `ORDER BY g.id` (the prior implementation) was REJECTED because it
+// resolves against the global `genres` table insertion order, not the
+// per-track tag order. A track tagged "Jazz, Fusion" could yield
+// "Fusion" if the library had already seen "Fusion" via an earlier
+// track, putting it at a lower id. Confusing and non-tag-faithful.
+//
+// `ORDER BY g.name COLLATE NOCASE` (an intermediate proposal) was
+// REJECTED because it ignored tagger intent entirely — "Jazz, Fusion"
+// would surface as "Fusion" (F < J) even on a fresh scan.
+//
+// Performance note: this is a per-row correlated subquery. Empirically
+// negligible because `idx_track_genres_track` (V2) makes the inner
+// `WHERE tg.track_id = t.id` an index-seek. The ORDER BY then sorts
+// the small per-track result set (typically 1-3 genres) by rowid,
+// which is the table's natural order — effectively free.
+//
+// Other per-track SELECTs that need a single genre string inline the
+// same subquery; this comment is the canonical rationale for all of them.
 //
 // Inline this constant via template-literal interpolation inside SELECT
 // lists and the sort/search maps. Outer alias for the tracks table is
@@ -522,7 +556,7 @@ function getLibraryTrackCount(libraryId) {
   });
 }
 
-function getLibraryTracks(libraryId, start, count, orderBy = 'al.name, t.disc_number, t.track_number, t.title') {
+function getLibraryTracks(libraryId, start, count, orderBy = `al.name, ${ALBUM_TRACK_ORDER}, t.title`) {
   const limit = count > 0 ? count : -1; // SQLite: -1 = no limit
   return db.getDB().prepare(`
     SELECT t.id, t.filepath, t.title, t.track_number, t.duration, t.format,
@@ -644,7 +678,7 @@ function getAlbumTracks(libraryId, albumId) {
       LEFT JOIN artists a  ON t.artist_id = a.id
       LEFT JOIN albums  al ON t.album_id  = al.id
       WHERE t.library_id = ? AND t.album_id IS NULL
-      ORDER BY t.disc_number, t.track_number, t.title
+      ORDER BY ${ALBUM_TRACK_ORDER}, t.title
     `).all(libraryId);
   }
   return db.getDB().prepare(`
@@ -655,7 +689,7 @@ function getAlbumTracks(libraryId, albumId) {
     LEFT JOIN artists a  ON t.artist_id = a.id
     LEFT JOIN albums  al ON t.album_id  = al.id
     WHERE t.library_id = ? AND t.album_id = ?
-    ORDER BY t.disc_number, t.track_number, t.title
+    ORDER BY ${ALBUM_TRACK_ORDER}, t.title
   `).all(libraryId, albumId);
 }
 
@@ -981,7 +1015,7 @@ function getFavoriteTracks(start, count) {
     LEFT JOIN albums  al ON t.album_id  = al.id
     GROUP BY t.id
     HAVING top_rating >= 4
-    ORDER BY top_rating DESC, a.name, al.name, t.disc_number, t.track_number
+    ORDER BY top_rating DESC, a.name, al.name, ${ALBUM_TRACK_ORDER}
     LIMIT ? OFFSET ?
   `).all(limit, start);
 }
@@ -997,16 +1031,29 @@ function getShuffleCount() {
 // random N tracks". Clients that browse page 2 get a different random slice;
 // DLNA renderers typically ask for all at once with RequestedCount=0 so this
 // works out in practice.
+//
+// Ids first, then the columns for just those ids: ORDER BY RANDOM() visits
+// every track and carries each one's selected columns through the sorter,
+// so sampling the bare rowids (a covering index scan) and hydrating ≤
+// SMART_LIMIT winners skips the joins, the per-row genre subquery and the
+// wide sort for every other row. Same candidate set as the one-shot query
+// (every track), same random order (kept from the id sample).
 function getShuffleTracks(count) {
   const limit = Math.min(count > 0 ? count : SMART_LIMIT, SMART_LIMIT);
-  return db.getDB().prepare(`
+  const d = db.getDB();
+  const ids = d.prepare('SELECT t.id FROM tracks t ORDER BY RANDOM() LIMIT ?')
+    .all(limit).map(r => r.id);
+  if (ids.length === 0) return [];
+  const rows = d.prepare(`
     SELECT ${SMART_TRACK_COLS}
     FROM tracks t
     LEFT JOIN artists a  ON t.artist_id = a.id
     LEFT JOIN albums  al ON t.album_id  = al.id
-    ORDER BY RANDOM()
-    LIMIT ?
-  `).all(limit);
+    WHERE t.id IN (${ids.map(() => '?').join(',')})
+  `).all(...ids);
+  const byId = new Map(rows.map(r => [r.id, r]));
+  // A track deleted between the two statements just drops out.
+  return ids.map(id => byId.get(id)).filter(Boolean);
 }
 
 function getYears() {
@@ -1032,7 +1079,7 @@ function getYearTracks(year, start, count) {
     LEFT JOIN artists a  ON t.artist_id = a.id
     LEFT JOIN albums  al ON t.album_id  = al.id
     WHERE t.year = ?
-    ORDER BY a.name COLLATE NOCASE, al.name COLLATE NOCASE, t.disc_number, t.track_number, t.title
+    ORDER BY a.name COLLATE NOCASE, al.name COLLATE NOCASE, ${ALBUM_TRACK_ORDER}, t.title
     LIMIT ? OFFSET ?
   `).all(year, limit, start);
 }
@@ -1518,7 +1565,7 @@ function handleBrowse(body, res) {
       return sendBrowseResponse(res, didlWrapper(viewContainer(libId, 'tracks', total)), 1, 1);
     }
 
-    const orderBy = buildOrderBy(sortTerms, 'al.name, t.disc_number, t.track_number, t.title');
+    const orderBy = buildOrderBy(sortTerms, `al.name, ${ALBUM_TRACK_ORDER}, t.title`);
     const tracks = getLibraryTracks(libId, startIdx, reqCount, orderBy);
     return sendBrowseResponse(res, didlWrapper(tracks.map(t => trackItem(t, lib, objectId)).join('')), tracks.length, total);
   }
@@ -2176,10 +2223,9 @@ function handleUnsubscribe(req, res) {
 }
 
 // Read-only view of the counter for other surfaces that want a cheap
-// "library content changed" signal — the subsonic getArtists memo keys on
-// it (task-queue bumps on every scan batch that changed the DB, whether or
-// not DLNA is enabled, so it is a process-wide content epoch, not a
-// DLNA-only one).
+// "library content changed" signal (task-queue bumps on every scan batch
+// that changed the DB, whether or not DLNA is enabled, so it is a
+// process-wide content epoch, not a DLNA-only one).
 export function getSystemUpdateID() { return systemUpdateID; }
 
 export function bumpSystemUpdateID() {

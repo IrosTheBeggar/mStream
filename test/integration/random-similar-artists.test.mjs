@@ -25,12 +25,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildArtistFilter } from '../../src/api/random.js';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -62,15 +63,17 @@ describe('buildArtistFilter', () => {
     assert.match(clauses[0], /album_artists/);
     // The names are bound three times — once per widening path. With
     // a single input we expect three params (the same name repeated).
+    // V72: bound as normalised keys (src/db/name-key.js), matched against
+    // artists.name_key — so any spelling the DJ resolver hands over lands.
     assert.equal(params.length, 3);
-    assert.ok(params.every(p => p === 'Foo'));
+    assert.ok(params.every(p => p === 'foo'));
   });
 
   test('multiple artists bind correctly across all three placeholders sets', () => {
     const { params } = buildArtistFilter({ artists: ['Foo', 'Bar'] });
-    // 2 names × 3 widening paths = 6 params, in (Foo, Bar, Foo, Bar, Foo, Bar) order.
+    // 2 names × 3 widening paths = 6 params, in (Foo, Bar, Foo, Bar, Foo, Bar) order (as keys).
     assert.equal(params.length, 6);
-    assert.deepEqual(params, ['Foo', 'Bar', 'Foo', 'Bar', 'Foo', 'Bar']);
+    assert.deepEqual(params, ['foo', 'bar', 'foo', 'bar', 'foo', 'bar']);
   });
 
   test('ignoreArtists builds a symmetric NOT-IN clause', () => {
@@ -88,9 +91,9 @@ describe('buildArtistFilter', () => {
       ignoreArtists: ['Bar'],
     });
     assert.equal(clauses.length, 2);
-    // Three params per clause, in order.
-    assert.deepEqual(params.slice(0, 3), ['Foo', 'Foo', 'Foo']);
-    assert.deepEqual(params.slice(3, 6), ['Bar', 'Bar', 'Bar']);
+    // Three params per clause, in order (as normalised keys, V72).
+    assert.deepEqual(params.slice(0, 3), ['foo', 'foo', 'foo']);
+    assert.deepEqual(params.slice(3, 6), ['bar', 'bar', 'bar']);
   });
 });
 
@@ -98,19 +101,9 @@ describe('buildArtistFilter', () => {
 // Integration tests — booted server.
 // ─────────────────────────────────────────────────────────────────────
 
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitForReady(baseUrl, timeoutMs = 30_000) {
+// 90 s, not 30: the same loaded-CI-runner ceiling test/helpers/server.mjs
+// uses for this wait — a starved Windows shard has expired 30 s at boot.
+async function waitForReady(baseUrl, timeoutMs = 90_000) {
   const start = Date.now();
   let lastErr;
   while (Date.now() - start < timeoutMs) {
@@ -126,9 +119,8 @@ async function waitForReady(baseUrl, timeoutMs = 30_000) {
 async function bootMstream(tmpDir, musicDir) {
   const port = await findFreePort();
   const config = {
-    port, address: '127.0.0.1', ui: 'default',
+    port, address: '127.0.0.1',
     dlna:     { mode: 'disabled' },
-    subsonic: { mode: 'disabled' },
     folders:  { testlib: { root: musicDir } },
     storage: {
       albumArtDirectory:   path.join(tmpDir, 'image-cache'),
@@ -145,7 +137,7 @@ async function bootMstream(tmpDir, musicDir) {
   const proc = spawn(
     process.execPath,
     ['cli-boot-wrapper.js', '-j', configPath],
-    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test' } },
+    { cwd: REPO_ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV } },
   );
   proc.stdout.on('data', () => {});
   proc.stderr.on('data', () => {});

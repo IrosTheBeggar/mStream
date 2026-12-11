@@ -24,6 +24,8 @@ import * as admin from '../util/admin.js';
 import * as db from '../db/manager.js';
 import * as fedDb from '../db/federation.js';
 import * as fedLimits from './federation-limits.js';
+import { forgetPeerAccess } from './federation-browse.js';
+import { peerFailures } from './discovery-federation.js';
 
 // Per-key bandwidth caps (0 = unlimited). Optional at mint time — absent
 // fields fall back to config.federation.limits, which is also what the UI
@@ -32,6 +34,8 @@ const limitsSchema = {
   streamKbps: Joi.number().integer().min(0).max(10000000),
   dailyMb: Joi.number().integer().min(0).max(100000000),
   maxStreams: Joi.number().integer().min(0).max(1000),
+  // V77: may the key's holder copy files into its own library? On unless said.
+  allowCopies: Joi.boolean(),
 };
 
 function resolveLimits(body) {
@@ -40,6 +44,7 @@ function resolveLimits(body) {
     streamKbps: body.streamKbps ?? defaults.streamKbps,
     dailyMb: body.dailyMb ?? defaults.dailyMb,
     maxStreams: body.maxStreams ?? defaults.maxStreams,
+    allowCopies: body.allowCopies !== false,
   };
 }
 
@@ -84,12 +89,14 @@ export function register(mstream) {
     let available = true;
     let endpointId = null;
     let relayUrl = null;
+    let bridge = { bridgeOk: null, bridgeError: null, bridgeVia: null };
     try {
       const federation = await import('../state/federation.js');
       endpointId = federation.getEndpointId();
       if (endpointId) {
         const addr = federation.getEndpointAddr();
         relayUrl = addr ? addr.relayUrl() : null;
+        bridge = federation.getBridgeCheck();
       }
     } catch (_err) {
       available = false; // native binary not present on this platform
@@ -97,8 +104,14 @@ export function register(mstream) {
     res.json({
       enabled, available, running: endpointId !== null, endpointId,
       online: relayUrl !== null, relayUrl,
+      // Whether the web server answered the endpoint's probe of its bridge
+      // target (null until it has) — peers' requests take that hop.
+      ...bridge,
       // What the mint dialog pre-fills; per-key values live on the key rows.
       limitDefaults: config.program.federation.limits,
+      // The federation-requests inbox (V67): whether discovery peers may
+      // send this server pairing requests.
+      acceptRequests: config.program.federation.acceptRequests === true,
     });
   });
 
@@ -117,7 +130,6 @@ export function register(mstream) {
       const federation = await import('../state/federation.js');
       if (enabled) {
         await federation.start({
-          targetPort: config.program.port,
           secretKey: config.program.federation.secretKey,
         });
       } else {
@@ -164,6 +176,14 @@ export function register(mstream) {
     const limits = resolveLimits(req.body);
     const expiresAt = normalizeExpiry(req.body.expiresAt);
     const minted = fedDb.createFederationKey(req.body.name, libraryIds, limits, expiresAt);
+    // A fresh key means a fresh dial is coming — typically from the same
+    // friend whose retries on a key just revoked are what the endpoint
+    // backed off (mStream #940: a peer re-added right after a revocation
+    // was refused for a minute). Forgive every backed-off remote now.
+    try {
+      const federation = await import('../state/federation.js');
+      federation.clearHandshakeBackoff();
+    } catch (_err) { /* native binary not present — no endpoint, nothing backed off */ }
     winston.info(`[federation] ${req.user.username} minted key '${minted.name}' for libraries [${req.body.vpaths.join(', ')}] `
       + `(limits: ${limits.streamKbps} kbps, ${limits.dailyMb} MB/day, ${limits.maxStreams} streams; `
       + `expires: ${expiresAt || 'never'})`);
@@ -188,6 +208,7 @@ export function register(mstream) {
       streamKbps: limitsSchema.streamKbps.required(),
       dailyMb: limitsSchema.dailyMb.required(),
       maxStreams: limitsSchema.maxStreams.required(),
+      allowCopies: limitsSchema.allowCopies.optional(),
       expiresAt: expirySchema,
     }), req.body);
 
@@ -201,8 +222,9 @@ export function register(mstream) {
       fedDb.setFederationKeyExpiry(id, expiresAt);
       expiryNote = `; expires: ${expiresAt || 'never'}`;
     }
+    const copiesNote = typeof req.body.allowCopies === 'boolean' ? `; copies ${req.body.allowCopies ? 'allowed' : 'off'}` : '';
     winston.info(`[federation] ${req.user.username} set limits on key id=${id}: `
-      + `${req.body.streamKbps} kbps, ${req.body.dailyMb} MB/day, ${req.body.maxStreams} streams${expiryNote}`);
+      + `${req.body.streamKbps} kbps, ${req.body.dailyMb} MB/day, ${req.body.maxStreams} streams${copiesNote}${expiryNote}`);
     res.json(fedDb.getFederationKeyById(id));
   });
 
@@ -220,6 +242,8 @@ export function register(mstream) {
       const closed = federation.closeConnectionsForKey(Number(req.params.id));
       if (closed > 0) { winston.info(`[federation] closed ${closed} live connection(s) for revoked key id=${req.params.id}`); }
     } catch (_err) { /* native binary not present — nothing live to close */ }
+    // Its unflushed usage would fail its FOREIGN KEY forever (mStream #940).
+    fedLimits.forgetKey(Number(req.params.id));
     winston.info(`[federation] ${req.user.username} revoked key id=${req.params.id}`);
     res.json({});
   });
@@ -233,6 +257,146 @@ export function register(mstream) {
     }
     winston.info(`[federation] ${req.user.username} reset the endpoint binding on key id=${req.params.id}`);
     res.json({});
+  });
+
+  // ── Federation requests (in-network pairing over discovery DMs) ─────
+  //
+  // The engine (state/federation-requests.js) throws plain Errors; these
+  // routes map them: unknown rows 404, state/feature conflicts 409,
+  // everything else 400. Dynamic imports keep the p2p modules unloaded
+  // until the feature is actually touched, same as the federation imports
+  // above.
+
+  function requestError(err) {
+    if (/not found/i.test(err.message)) { return new WebError(err.message, 404); }
+    if (/not enabled|not running|already|cannot (accept|reject|cancel)/i.test(err.message)) {
+      return new WebError(err.message, 409);
+    }
+    return new WebError(err.message, 400);
+  }
+
+  mstream.get('/api/v1/admin/federation/requests', async (req, res) => {
+    const reqDb = await import('../db/federation-requests.js');
+    res.json({
+      acceptRequests: config.program.federation.acceptRequests === true,
+      requests: reqDb.listRequests(),
+    });
+  });
+
+  mstream.post('/api/v1/admin/federation/requests', async (req, res) => {
+    const schema = Joi.object({
+      endpointId: Joi.string().min(16).max(128).required(),
+      message: Joi.string().max(500).allow('').optional(),
+      offerVpaths: Joi.array().items(Joi.string()).max(32).unique().default([]),
+    });
+    joiValidate(schema, req.body);
+    // Offered names must exist NOW so a typo fails the compose, not the
+    // grant-back two DMs later (deleted-meanwhile is still handled there).
+    for (const name of req.body.offerVpaths || []) {
+      if (!db.getLibraryByName(name)) { throw new WebError(`Unknown library: ${name}`, 404); }
+    }
+    const engine = await import('../state/federation-requests.js');
+    try {
+      const row = await engine.compose({
+        peerEndpointId: req.body.endpointId,
+        message: req.body.message || null,
+        offeredLibraries: req.body.offerVpaths || [],
+      });
+      winston.info(`[federation] ${req.user.username} sent a federation request to ${req.body.endpointId.slice(0, 12)}…`);
+      res.json(row);
+    } catch (err) {
+      winston.warn(`[federation] ${req.user.username} compose failed: ${err.message}`);
+      throw requestError(err);
+    }
+  });
+
+  mstream.post('/api/v1/admin/federation/requests/:id/accept', async (req, res) => {
+    joiValidate(Joi.object({ id: Joi.number().integer().min(1).required() }), req.params);
+    joiValidate(Joi.object({
+      vpaths: Joi.array().items(Joi.string()).min(1).unique().required(),
+      ...limitsSchema,
+      expiresAt: expirySchema,
+      acceptTheirOffer: Joi.boolean().default(true),
+    }), req.body);
+
+    const libraryIds = req.body.vpaths.map((name) => {
+      const lib = db.getLibraryByName(name);
+      if (!lib) { throw new WebError(`Unknown library: ${name}`, 404); }
+      return lib.id;
+    });
+    const engine = await import('../state/federation-requests.js');
+    try {
+      const row = await engine.accept(Number(req.params.id), {
+        libraryIds,
+        vpathNames: req.body.vpaths,
+        limits: resolveLimits(req.body),
+        expiresAt: normalizeExpiry(req.body.expiresAt),
+        acceptTheirOffer: req.body.acceptTheirOffer !== false,
+      });
+      winston.info(`[federation] ${req.user.username} accepted federation request id=${req.params.id}`);
+      res.json(row);
+    } catch (err) {
+      winston.warn(`[federation] ${req.user.username} accept failed for request id=${req.params.id}: ${err.message}`);
+      throw requestError(err);
+    }
+  });
+
+  mstream.post('/api/v1/admin/federation/requests/:id/reject', async (req, res) => {
+    joiValidate(Joi.object({ id: Joi.number().integer().min(1).required() }), req.params);
+    joiValidate(Joi.object({ reason: Joi.string().max(200).allow('').optional() }), req.body);
+    const engine = await import('../state/federation-requests.js');
+    try {
+      const row = await engine.reject(Number(req.params.id), req.body.reason || null);
+      winston.info(`[federation] ${req.user.username} rejected federation request id=${req.params.id}`);
+      res.json(row);
+    } catch (err) {
+      throw requestError(err);
+    }
+  });
+
+  mstream.post('/api/v1/admin/federation/requests/:id/cancel', async (req, res) => {
+    joiValidate(Joi.object({ id: Joi.number().integer().min(1).required() }), req.params);
+    const engine = await import('../state/federation-requests.js');
+    try {
+      const row = await engine.cancel(Number(req.params.id));
+      winston.info(`[federation] ${req.user.username} cancelled federation request id=${req.params.id}`);
+      res.json(row);
+    } catch (err) {
+      throw requestError(err);
+    }
+  });
+
+  // Dismiss a finished record. Live exchanges must be cancelled/rejected
+  // first — deleting one mid-flight would orphan its retry state.
+  mstream.delete('/api/v1/admin/federation/requests/:id', async (req, res) => {
+    joiValidate(Joi.object({ id: Joi.number().integer().min(1).required() }), req.params);
+    const reqDb = await import('../db/federation-requests.js');
+    const row = reqDb.getRequestById(Number(req.params.id));
+    if (!row) { throw new WebError('Request not found', 404); }
+    if (reqDb.ACTIVE_STATES.includes(row.state)) {
+      throw new WebError(`cannot dismiss a request in state '${row.state}' — cancel or reject it first`, 409);
+    }
+    reqDb.deleteRequest(row.id);
+    winston.info(`[federation] ${req.user.username} dismissed federation request id=${row.id} (${row.state})`);
+    res.json({});
+  });
+
+  // The inbox switch, live: persists federation.acceptRequests and pushes
+  // the DM-accept policy down to the sidecar in the same breath.
+  mstream.post('/api/v1/admin/federation/accept-requests', async (req, res) => {
+    joiValidate(Joi.object({ enabled: Joi.boolean().required() }), req.body);
+    const enabled = req.body.enabled;
+
+    const raw = await admin.loadFile(config.configFile);
+    if (!raw.federation) { raw.federation = {}; }
+    raw.federation.acceptRequests = enabled;
+    await admin.saveFile(raw, config.configFile);
+    config.program.federation.acceptRequests = enabled;
+
+    const engine = await import('../state/federation-requests.js');
+    await engine.pushAcceptPolicy();
+    winston.info(`[federation] ${req.user.username} turned the federation-requests inbox ${enabled ? 'on' : 'off'}`);
+    res.json({ acceptRequests: enabled });
   });
 
   // ── Peers (servers this one can read) ──────────────────────────────
@@ -293,6 +457,8 @@ export function register(mstream) {
 
     const client = await import('../state/federation-client.js');
     const result = await client.testPeer(peer);
+    // It answered: the next Discover open dials it, cool-down or not.
+    if (result.ok) { peerFailures.forget(peer.id); }
     res.json({ ...result, peer: fedDb.getFederationPeerById(peer.id) });
   });
 
@@ -323,6 +489,8 @@ export function register(mstream) {
       const client = await import('../state/federation-client.js');
       client.closePeerBridge(id);
     } catch (_err) { /* nothing live to close */ }
+    forgetPeerAccess(id);
+    peerFailures.forget(id);
     winston.info(`[federation] ${req.user.username} removed peer id=${id}`);
     res.json({});
   });

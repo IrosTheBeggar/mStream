@@ -81,6 +81,17 @@ export function flushUsage() {
     try {
       flushKey(keyId, entry);
     } catch (err) {
+      if (/FOREIGN KEY/i.test(err.message)) {
+        // The key is gone — revoked between accumulation and flush, or a
+        // request that was in flight when the delete route called
+        // forgetKey re-created the entry. It can never land; retrying it
+        // every interval only logged the same failure forever (mStream
+        // #940). Drop it and move on to the next key.
+        winston.info(`[federation] dropping ${entry.bytes} unflushed bytes for revoked key id=${keyId}`);
+        pending.delete(keyId);
+        dbBaseline.delete(keyId);
+        continue;
+      }
       // Keep accumulating and retry next interval — a locked/closing DB
       // must not lose the day's count or take a stream down with it.
       winston.warn(`[federation] usage flush failed for key id=${keyId}: ${err.message}`);
@@ -94,6 +105,18 @@ export function flushUsage() {
       winston.warn(`[federation] usage prune failed: ${err.message}`);
     }
   }
+}
+
+// A revoked key's accounting has nowhere to go — its usage row is FK'd to
+// the deleted key — so drop everything held for it (the delete route calls
+// this next to severing the key's live pipes). Responses still open on the
+// key stop counting when they close; the flusher's FOREIGN KEY branch
+// catches whatever they added in the meantime.
+export function forgetKey(keyId) {
+  pending.delete(keyId);
+  dbBaseline.delete(keyId);
+  buckets.delete(keyId);
+  activeStreams.delete(keyId);
 }
 
 function addUsage(keyId, bytes, requests = 0) {
@@ -272,11 +295,51 @@ export function activeStreamCount(keyId) {
   return activeStreams.get(keyId) || 0;
 }
 
+// What a key's HOLDER may know about its own allowance: the caps above and
+// where today stands against them. Without it a holder learned its quota
+// only from the 429 — a long transfer could not pace itself, nor tell "the
+// peer is slow" from "the peer is throttling me". The /api/ user layer and
+// federation/health hand it to a federation caller (the key, or a guest of
+// it — guests share the key's pool, so they see the same figures); anyone
+// else gets null. Live figures: today's bytes include the unflushed
+// remainder, exactly what the quota gate compares.
+export function describeAllowance(user) {
+  if (!user || user.federation !== true) { return null; }
+  const keyId = user.federationKeyId;
+  const limits = user.federationLimits || {};
+  const dailyMb = limits.dailyMb || 0;
+  const used = usedTodayBytes(keyId);
+  return {
+    streamKbps: limits.streamKbps || 0,
+    dailyMb,
+    maxStreams: limits.maxStreams || 0,
+    allowCopies: limits.allowCopies !== false,
+    // The UTC day the usage covers; the quota resets at its end.
+    day: utcDay(),
+    usedTodayBytes: used,
+    // null = no daily quota. A day can overshoot by one file (an in-flight
+    // response is never cut), so this floors at 0.
+    remainingTodayBytes: dailyMb > 0 ? Math.max(0, dailyMb * MB - used) : null,
+    resetsInSeconds: secondsToUtcMidnight(),
+    activeStreams: activeStreamCount(keyId),
+  };
+}
+
 // The byte-heavy surface: media files. Art files are counted against the
 // quota like everything else but stay off the stream cap / throttle — they
 // are small, and starving a UI of thumbnails punishes nobody who matters.
 function isHeavy(req) {
   return req.method === 'GET' && req.path.startsWith('/media/');
+}
+
+// A request that says it is a copy (the discovery copy plug-in sends
+// X-mStream-Purpose: copy on everything it asks a peer). A courtesy the
+// other server extends by saying so, not a boundary: a client that keeps
+// quiet is streaming, and streams are allowed.
+export const PURPOSE_HEADER = 'x-mstream-purpose';
+export const COPIES_OFF_MESSAGE = 'copies are not allowed with this key';
+function isCopy(req) {
+  return String(req.get(PURPOSE_HEADER) || '').trim().toLowerCase() === 'copy';
 }
 
 export function setup(mstream) {
@@ -290,6 +353,10 @@ export function setup(mstream) {
 
     const heavy = isHeavy(req);
     if (heavy) {
+      if (limits.allowCopies === false && isCopy(req)) {
+        winston.info(`[federation] ${user.username} asked to copy ${req.path} from ${req.ip}; copies are switched off for the key`);
+        throw new WebError(COPIES_OFF_MESSAGE, 403);
+      }
       if (limits.maxStreams > 0 && activeStreamCount(keyId) >= limits.maxStreams) {
         winston.warn(`[federation] ${user.username} over the concurrent-stream cap `
           + `(${limits.maxStreams}) on ${req.path} from ${req.ip}`);

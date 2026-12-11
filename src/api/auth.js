@@ -7,7 +7,9 @@ import * as db from '../db/manager.js';
 import * as shared from '../api/shared.js';
 import { isActiveJukeboxToken } from '../api/remote.js';
 import * as federationAuth from './federation-auth.js';
+import * as federationGuest from '../state/federation-guest.js';
 import WebError from '../util/web-error.js';
+import { quoteForLog, quoteNameForLog } from '../util/log-text.js';
 
 export function setup(mstream) {
   // When admin API is locked, force all server-level write permissions off.
@@ -23,7 +25,7 @@ export function setup(mstream) {
       const schema = Joi.object({
         username: Joi.string().required(),
         password: Joi.string().required()
-      });
+      }).required();   // a request with no JSON body has no req.body at all
       await schema.validateAsync(req.body);
 
       const user = db.getUserByUsername(req.body.username);
@@ -45,7 +47,17 @@ export function setup(mstream) {
 
       res.json({ vpaths, token });
     } catch (err) {
-      winston.warn(`Failed login attempt from ${req.ip}. Username: ${req.body.username}`, { stack: err });
+      // Failing a login takes no login, so the name and the reason are text
+      // anybody can choose (Joi's message quotes the keys it was sent): both
+      // are quoted for the log, and stay on this line.
+      const name = typeof req.body?.username === 'string' ? quoteNameForLog(req.body.username) : '(none)';
+      const refused = loginRefusal(err);
+      if (refused !== null) {
+        // A wrong name or password is the caller's doing: the reason, no stack.
+        winston.warn(`Failed login attempt from ${req.ip}. Username: ${name} (${quoteForLog(refused)})`);
+      } else {
+        winston.error(`Login could not be checked for ${req.ip}. Username: ${name}`, { stack: err });
+      }
       setTimeout(() => { res.status(401).json({ error: 'Login Failed' }); }, 800);
     }
   });
@@ -62,114 +74,49 @@ export function setup(mstream) {
       return next();
     }
 
-    const allUsers = db.getAllUsers();
-
-    // Handle No Users (public access mode)
-    if (allUsers.length === 0) {
-      const allLibs = db.getAllLibraries();
-      const adminLocked = config.program.lockAdmin === true;
-      // Spread the sentinel's actual users-table row first so per-user
-      // columns (lastfm_user, lastfm_password, listenbrainz_token, …)
-      // are present on req.user exactly the way they are for real-user
-      // requests above. Endpoints that read those columns off req.user
-      // (scrobbler.js, velvet-stubs.js /lastfm/status, etc.) then work
-      // in public mode without per-endpoint DB lookups. Permission
-      // flags below override whatever the sentinel row stored — the
-      // sentinel's own allow_* defaults are 0 (see ensureAnonymousUser),
-      // and we want them driven by adminLocked instead.
-      const sentinel = db.getAnonymousUser() || {};
-      req.user = {
-        ...sentinel,
-        vpaths: allLibs.map(l => l.name),
-        username: 'mstream-user',
-        admin: !adminLocked,
-        // Pin to the always-present anonymous sentinel row in the
-        // users table. Per-user tables (user_metadata, playlists,
-        // cue_points, …) all FK on users(id) NOT NULL, so a null id
-        // here meant every write endpoint crashed in public mode.
-        // The sentinel is filtered out of getAllUsers() so the
-        // empty-check above still means "no real users".
-        id: db.getAnonymousUserId(),
-        allow_upload: adminLocked ? 0 : 1,
-        allow_mkdir: adminLocked ? 0 : 1,
-        allow_file_modify: adminLocked ? 0 : 1,
-        // Mirrors the other permission flags: when the admin API is
-        // locked, the single implicit user is demoted and loses the
-        // write permissions AND server-audio access. When unlocked,
-        // they're effectively admin, so the gate is bypassed anyway —
-        // the value here only matters in the locked case.
-        allow_server_audio: adminLocked ? 0 : 1
-      };
+    // Federation GUEST tokens next — the same ordering reason. A guest is a
+    // device of a key holder carrying a short-lived JWT this server signed
+    // for the key (state/federation-guest.js); it rides the ordinary token
+    // slots so clients need no special header. Routed by CLAIM (a plain
+    // decode) so ordinary user tokens are still verified exactly once,
+    // below; a token that claims to be a guest is verified for real in the
+    // guest branch, and a bad one is a 401 there — never a fall-through to
+    // public mode.
+    const token = readToken(req);
+    if (token && federationGuest.looksLikeGuestToken(token)) {
+      req.token = token;
+      req.user = federationAuth.authenticateGuestToken(token, req);
       return next();
     }
 
-    const token = req.body?.token || req.query?.token || req.headers?.['x-access-token'] || req.cookies?.['x-access-token'];
+    // Handle No Users (public access mode)
+    if (db.getAllUsers().length === 0) {
+      req.user = buildPublicModeUser();
+      return next();
+    }
+
     if (!token) { throw new WebError('Authentication Error', 401); }
     req.token = token;
 
-    // jwt.verify throws on a token we can't trust (malformed, bad signature,
-    // expired). That's a 401, not an unhandled error that falls through to a
-    // generic 500. Log the cause — an invalid token at the auth wall is a
-    // probing signal.
-    let decoded;
-    try {
-      decoded = jwt.verify(token, config.program.secret);
-    } catch (err) {
-      winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${err.message}`);
-      throw new WebError('Authentication Error', 401);
-    }
+    const decoded = verifyToken(token, req);
 
     // Handle jukebox tokens
     if (decoded.jukebox === true && decoded.username) {
-      // Verify the token belongs to an active jukebox session
-      if (!isActiveJukeboxToken(token)) {
-        throw new WebError('Jukebox session expired', 401);
-      }
-
-      const user = db.getUserByUsername(decoded.username);
-      if (!user) { throw new WebError('Authentication Error', 401); }
-      const libIds = db.getUserLibraryIds(user);
-      const libraries = db.getAllLibraries().filter(l => libIds.includes(l.id));
-      req.user = {
-        ...user,
-        vpaths: libraries.map(l => l.name),
-        admin: false,
-        allow_upload: 0,
-        allow_mkdir: 0,
-        allow_file_modify: 0,
-        allow_server_audio: 0
-      };
+      req.user = buildJukeboxUser(decoded, token);
       return next();
     }
 
-    if (!decoded.username) {
-      throw new WebError('Authentication Error', 401);
-    }
-
-    const user = db.getUserByUsername(decoded.username);
-    if (!user) {
-      throw new WebError('Authentication Error', 401);
-    }
-
-    // Build user object with vpaths
-    const libIds = db.getUserLibraryIds(user);
-    const libraries = db.getAllLibraries().filter(l => libIds.includes(l.id));
-    req.user = {
-      ...user,
-      vpaths: libraries.map(l => l.name),
-      admin: user.is_admin === 1
-    };
+    req.user = buildRealUser(decoded);
 
     // Handle Shared Tokens
     if (decoded.shareToken && decoded.shareToken === true) {
       const playlistItem = shared.lookupPlaylist(decoded.playlistId);
 
-      if (
-        req.path !== '/api/v1/download/shared' &&
-        req.path !== '/api/v1/db/metadata' &&
-        req.path.substring(0, 11) !== '/album-art/' &&
-        playlistItem.playlist.indexOf(decodeURIComponent(req.path).slice(7)) === -1
-      ) {
+      const refused = shareRefusal(req, playlistItem.playlist);
+      if (refused !== null) {
+        // The reason and where it came from; never the token or the share's
+        // id, which is all it takes to fetch the token.
+        winston.warn(`Refused a share link's ${req.method} ${req.path} from ${req.ip}: ${refused}`);
         throw new WebError('Authentication Error', 401);
       }
 
@@ -179,3 +126,154 @@ export function setup(mstream) {
     next();
   });
 }
+
+// Why a login was turned down, when that is the caller's doing: a body the
+// schema refuses, a name that is no account's, a wrong password (the string
+// util/auth.js rejects with). Null for anything else, which is a failure of
+// the server's own and is logged as one.
+function loginRefusal(err) {
+  if (err instanceof Joi.ValidationError) { return err.message; }
+  if (err instanceof Error) { return err.message === 'user not found' ? err.message : null; }
+  return typeof err === 'string' && err.startsWith('Authentication Error') ? err : null;
+}
+
+// What a share link's token may ask for, given the playlist it was made for:
+// null, or why not. The request runs as the account that shared (the user
+// is built above), so everything let through here is read with that
+// account's eyes, and a share is meant to open one playlist.
+//   - the playlist's files under /media/, by the path as the playlist has it;
+//   - the metadata of one of those files. The shared page asks for each
+//     entry by the string the playlist holds, so that string is what is
+//     compared. Without this the route answered for any file the account
+//     can see, with the account's own rating of it;
+//   - the playlist as a download: the route takes the files from the share
+//     itself (api/download.js);
+//   - cover art by file name. A name is the hash of the image, learned from
+//     a track's metadata, so it is not something to guess or list.
+function shareRefusal(req, playlist) {
+  if (req.path === '/api/v1/download/shared' || req.path.startsWith('/album-art/')) { return null; }
+  if (req.path === '/api/v1/db/metadata') {
+    const filepath = req.body?.filepath;
+    if (typeof filepath !== 'string') { return 'metadata with no file named'; }
+    return playlist.includes(filepath) ? null : `the metadata of a file that is not in its playlist (${quoteNameForLog(filepath)})`;
+  }
+  // decodeURIComponent throws for an escape that does not decode: the
+  // terminal handler answers that with 400, as it does for any such address.
+  return playlist.includes(decodeURIComponent(req.path).slice(7)) ? null : 'not one of its playlist\'s files';
+}
+
+// The token slots, in precedence order.
+function readToken(req) {
+  return req.body?.token || req.query?.token || req.headers?.['x-access-token'] || req.cookies?.['x-access-token'];
+}
+
+// ── User builders ───────────────────────────────────────────────────────────
+// Shared by the wall above and resolveOptionalUser below — ONE source of
+// truth for what each credential kind resolves to. Behavior here is the
+// wall's original inline logic, moved verbatim.
+
+// The public-access-mode user (no real users in the DB).
+function buildPublicModeUser() {
+  const allLibs = db.getAllLibraries();
+  const adminLocked = config.program.lockAdmin === true;
+  // Spread the sentinel's actual users-table row first so per-user
+  // columns (lastfm_user, lastfm_password, …) are present on req.user
+  // exactly the way they are for real-user requests. Endpoints that
+  // read those columns off req.user (scrobbler.js /lastfm/status and
+  // the scrobble routes) then work
+  // in public mode without per-endpoint DB lookups. Permission
+  // flags below override whatever the sentinel row stored — the
+  // sentinel's own allow_* defaults are 0 (see ensureAnonymousUser),
+  // and we want them driven by adminLocked instead.
+  const sentinel = db.getAnonymousUser() || {};
+  return {
+    ...sentinel,
+    vpaths: allLibs.map(l => l.name),
+    username: 'mstream-user',
+    admin: !adminLocked,
+    // Pin to the always-present anonymous sentinel row in the
+    // users table. Per-user tables (user_metadata, playlists,
+    // shared_playlists, …) all FK on users(id) NOT NULL, so a null id
+    // here meant every write endpoint crashed in public mode.
+    // The sentinel is filtered out of getAllUsers() so the
+    // empty-check still means "no real users".
+    id: db.getAnonymousUserId(),
+    allow_upload: adminLocked ? 0 : 1,
+    allow_mkdir: adminLocked ? 0 : 1,
+    allow_file_modify: adminLocked ? 0 : 1,
+    // Mirrors the other permission flags: when the admin API is
+    // locked, the single implicit user is demoted and loses the
+    // write permissions AND server-audio access. When unlocked,
+    // they're effectively admin, so the gate is bypassed anyway —
+    // the value here only matters in the locked case.
+    allow_server_audio: adminLocked ? 0 : 1
+  };
+}
+
+// jwt.verify throws on a token we can't trust (malformed, bad signature,
+// expired). That's a 401, not an unhandled error that falls through to a
+// generic 500. Log the cause — an invalid token at the auth wall is a
+// probing signal.
+function verifyToken(token, req) {
+  try {
+    return jwt.verify(token, config.program.secret);
+  } catch (err) {
+    // Not the message as it comes. For a payload that is not JSON it is the
+    // JSON parser's own, which quotes the sender's text back, line breaks and
+    // all: quoted for the log, it stays on this line.
+    winston.warn(`Rejected invalid token from ${req.ip} on ${req.path}: ${quoteForLog(err.message)}`);
+    throw new WebError('Authentication Error', 401);
+  }
+}
+
+// A jukebox session's restricted user: real user's libraries, no writes,
+// never admin. Verifies the token belongs to an ACTIVE jukebox session.
+// `jukebox: true` marks it for the routes that act on the account itself
+// (the Discover plug-ins, whose jobs write files and whose removals delete
+// them) — those refuse a remote-control guest outright, whatever the
+// owner's own rights are.
+function buildJukeboxUser(decoded, token) {
+  if (!isActiveJukeboxToken(token)) {
+    throw new WebError('Jukebox session expired', 401);
+  }
+  const user = db.getUserByUsername(decoded.username);
+  if (!user) { throw new WebError('Authentication Error', 401); }
+  const libIds = db.getUserLibraryIds(user);
+  const libraries = db.getAllLibraries().filter(l => libIds.includes(l.id));
+  return {
+    ...user,
+    vpaths: libraries.map(l => l.name),
+    admin: false,
+    jukebox: true,
+    allow_upload: 0,
+    allow_mkdir: 0,
+    allow_file_modify: 0,
+    allow_server_audio: 0,
+    allow_discovery_jobs: 0
+  };
+}
+
+// A real user token → user object with vpaths.
+function buildRealUser(decoded) {
+  if (!decoded.username) {
+    throw new WebError('Authentication Error', 401);
+  }
+  const user = db.getUserByUsername(decoded.username);
+  if (!user) {
+    throw new WebError('Authentication Error', 401);
+  }
+  const libIds = db.getUserLibraryIds(user);
+  const libraries = db.getAllLibraries().filter(l => libIds.includes(l.id));
+  return {
+    ...user,
+    vpaths: libraries.map(l => l.name),
+    admin: user.is_admin === 1
+  };
+}
+
+// NOTE (history, do not repeat): #932 briefly exported an optional-auth
+// resolver here so GET /api/ could serve an anonymous public layer from
+// before the wall. That broke third-party clients, which probe /api/
+// tokenless and read the 401 as "this server requires login". The
+// endpoint lives behind the wall again; if some future route genuinely
+// needs optional auth, it must not be one that clients auth-probe.

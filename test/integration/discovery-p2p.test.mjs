@@ -42,55 +42,15 @@ import { spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { startServer } from '../helpers/server.mjs';
+import { embeddingBlob, makeSnapshotFile } from '../helpers/p2p-shelf.mjs';
+import { listenOnFreePort } from '../helpers/free-port.mjs';
 import { resolveSidecarBinary } from '../../src/state/discovery-p2p.js';
 import { mergeSeedLists } from '../../src/state/discovery-seeds.js';
 import { signSeedList } from '../../src/state/discovery-seeds-verify.js';
+import { searchSpaces, toQueryVector } from '../../src/api/discovery-p2p.js';
+import { isNovel } from '../../src/db/discovery-novelty.js';
 
 const SIDECAR_BIN = resolveSidecarBinary();
-
-// Serialize a unit vector as the little-endian float32 BLOB the schema stores.
-function embeddingBlob(vec) {
-  const f = new Float32Array(vec);
-  return Buffer.from(f.buffer, f.byteOffset, f.byteLength);
-}
-
-// Build a synthetic peer snapshot file with the exact P0 export format
-// (user_version marker, meta + tracks tables) — what fetchPeer() validates
-// and the similarity search reads. Lets the whole N4a query path be tested
-// without any network or sidecar.
-function makeSnapshotFile(filePath, { modelId = 'test-model', tracks = [] } = {}) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.rmSync(filePath, { force: true });
-  const db = new DatabaseSync(filePath);
-  db.exec(`
-    PRAGMA user_version = 1;
-    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE tracks (
-      export_id TEXT NOT NULL, recording_mbid TEXT, acoustid_id TEXT,
-      artist TEXT, title TEXT, duration REAL,
-      model_id TEXT, model_version TEXT, embedding BLOB,
-      bpm INTEGER, musical_key TEXT, danceability REAL,
-      genre_tags TEXT, mood_tags TEXT
-    );
-  `);
-  const meta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
-  meta.run('format', 'mstream-discovery-snapshot');
-  meta.run('format_version', '1');
-  meta.run('embedding_model_id', modelId);
-  meta.run('embedding_model_version', '1');
-  meta.run('row_count', String(tracks.length));
-  const ins = db.prepare(`
-    INSERT INTO tracks (export_id, recording_mbid, artist, title, duration, model_id, model_version, embedding)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  for (const t of tracks) {
-    ins.run(t.exportId || `anon:${t.title}`, t.mbid || null, t.artist, t.title,
-      t.duration || 180, t.modelId || modelId, '1',
-      t.vec ? embeddingBlob(t.vec) : null);
-  }
-  db.close();
-  return filePath;
-}
 
 async function pollUntil(fn, { timeoutMs = 15000, everyMs = 250, what = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -199,7 +159,9 @@ describe('discovery p2p — route gating (no sidecar needed)', () => {
       ['POST', 'peer-dbs/fetch', { endpointId: 'a'.repeat(64) }],
       ['POST', 'peer-dbs/remove', { endpointId: 'a'.repeat(64) }],
       ['POST', 'description', { description: 'nope' }],
+      ['POST', 'sidecar-max-rss', { sidecarMaxRssMb: 512 }],
       ['GET', 'catalog', undefined],
+      ['GET', 'activity', undefined],
     ]) {
       const r = await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/${route}`, {
         method,
@@ -226,6 +188,41 @@ describe('discovery p2p — enabled, validation contract', () => {
     const r = await fetch(`${server.baseUrl}/api/v1/ping`);
     assert.equal(r.status, 200);
     assert.equal((await r.json()).discoveryP2p, true);
+  });
+
+  test('status exposes neighborIds as an array — empty with no mesh', async () => {
+    // The panel's mesh map renders from this; before any peer joins (or
+    // where no sidecar binary exists at all) it must be a clean [] rather
+    // than absent, so the SVG math never branches on undefined.
+    const s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+    assert.ok(Array.isArray(s.neighborIds), 'neighborIds is always an array');
+    assert.equal(s.neighborIds.length, 0, 'no mesh yet — nobody listed');
+  });
+
+  test('sidecar-max-rss: a valid ceiling saves live and reads back; junk is 400', async () => {
+    const url = `${server.baseUrl}/api/v1/admin/discovery/p2p/sidecar-max-rss`;
+    const post = (body) => fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const ok = await post({ sidecarMaxRssMb: 384 });
+    assert.equal(ok.status, 200);
+    let s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+    assert.equal(s.watchdog.maxRssMb, 384, 'the watchdog ceiling reflects the write immediately');
+
+    // 0 is the documented off switch, not an error.
+    assert.equal((await post({ sidecarMaxRssMb: 0 })).status, 200);
+    s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+    assert.equal(s.watchdog.maxRssMb, 0, '0 = watchdog off');
+
+    for (const body of [{}, { sidecarMaxRssMb: -1 }, { sidecarMaxRssMb: 1.5 },
+      { sidecarMaxRssMb: 'lots' }, { sidecarMaxRssMb: 100001 }]) {
+      const r = await post(body);
+      assert.equal(r.status, 400, `body ${JSON.stringify(body)} should be 400`);
+    }
+    s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+    assert.equal(s.watchdog.maxRssMb, 0, 'rejected writes change nothing');
   });
 
   test('publish and announce are 404 until an export snapshot has been built', async () => {
@@ -378,6 +375,29 @@ describe('discovery p2p — enabled, validation contract', () => {
     assert.equal(heard.payload.name, 'Gossip Test Server');
     assert.ok(Number.isInteger(heard.payload.snapshotSeq));
 
+    // The server saw the same link from its side: the peer's endpoint id
+    // shows up in status.neighborIds (the panel's mesh map draws from
+    // this). Event-tracked, so poll — the neighbor event may land a beat
+    // after the announcement round-trips.
+    const withNeighbor = await pollUntil(async () => {
+      const s = await (await fetch(api('status'))).json();
+      return s.neighborIds.includes(peer.endpointId) ? s : null;
+    }, { what: 'the peer to appear in status.neighborIds' });
+    assert.ok(withNeighbor.neighbors >= 1, 'the count agrees a link exists');
+
+    // And the Activity feed heard about it: the dedicated p2p log ring
+    // carries the neighbor-up line — and ONLY prefixed discovery lines,
+    // even though this server has logged plenty of non-discovery lines
+    // since boot (the wash-in negative control).
+    const activity = await (await fetch(api('activity'))).json();
+    assert.ok(activity.entries.length > 0, 'the feed has entries');
+    assert.ok(activity.entries.every((e) => /^\[(discovery-|p2p-sidecar)/.test(e.message)),
+      'every feed entry is a discovery/p2p line — boot noise stays out');
+    assert.ok(activity.entries.some((e) =>
+      e.message.includes('mesh neighbor up') && e.message.includes(peer.endpointId.slice(0, 12))),
+    'the neighbor-up event for this peer is in the feed');
+    assert.ok(Number.isInteger(activity.lastSeq), 'delta-poll cursor present');
+
     // Ticketless fetch: hash + provider from the announcement, address
     // resolution via the peer's memory lookup (seeded by the join ticket).
     const outDir = path.join(peerDir, 'fetched-gossip');
@@ -435,6 +455,7 @@ describe('discovery p2p — similarity search + novelty filter', () => {
   const MODEL = 'test-model';
   const PEER_X = 'a'.repeat(64);
   const PEER_Y = 'b'.repeat(64);
+  const PEER_Z = 'c'.repeat(64);   // original (pre-catalogue) snapshot layout
 
   before(async () => {
     server = await startServer({
@@ -458,7 +479,7 @@ describe('discovery p2p — similarity search + novelty filter', () => {
     [trackA, trackB, trackC] = rows;
 
     // Local embedding for track A (unit vector [1,0,0,0]) + an owned MBID.
-    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
     ddb.prepare(`
       INSERT INTO discovery_tracks
         (audio_hash, source_mtime, updated_at, export_id, recording_mbid,
@@ -468,10 +489,13 @@ describe('discovery p2p — similarity search + novelty filter', () => {
       trackA.title, MODEL, embeddingBlob([1, 0, 0, 0]));
     ddb.close();
 
-    // Peer X: the novelty-filter menagerie in the matching model space.
+    // Peer X: the novelty-filter menagerie in the matching model space, in
+    // the CURRENT snapshot layout (V3 catalogue columns present, filled on
+    // some rows and NULL on others — an untagged file exports NULLs).
     const peerDir = path.join(server.tmpDir, 'db', 'discovery-peers');
     makeSnapshotFile(path.join(peerDir, 'x'.repeat(64) + '.db'), {
       modelId: MODEL,
+      catalogue: true,
       tracks: [
         // near-duplicate of the query itself -> excluded (same recording)
         { artist: 'Dup Artist', title: 'Same Recording', vec: [1, 0, 0, 0] },
@@ -481,9 +505,10 @@ describe('discovery p2p — similarity search + novelty filter', () => {
         { artist: trackB.artist, title: trackB.title, vec: [0.8, 0.6, 0, 0] },
         // known artist, new song -> kept (dropped by newArtistsOnly)
         { artist: trackA.artist, title: 'Brand New Song', vec: [0.6, 0.8, 0, 0] },
-        // brand-new artist -> kept, ranks first
-        { artist: 'Totally New Artist', title: 'Fresh Cut', vec: [0.9, 0.43589, 0, 0] },
-        // another new artist, orthogonal -> kept, ranks last
+        // brand-new artist -> kept, ranks first; fully catalogued
+        { artist: 'Totally New Artist', title: 'Fresh Cut', vec: [0.9, 0.43589, 0, 0],
+          album: 'Fresh Album', year: 2019, isrc: 'USFC11900001', releaseGroupMbid: 'rg-fresh' },
+        // another new artist, orthogonal -> kept, ranks last; untagged file
         { artist: 'Another New Artist', title: 'Distant Sound', vec: [0, 1, 0, 0] },
         // no embedding -> never part of the search space
         { artist: 'Null Artist', title: 'No Vector', vec: null },
@@ -496,6 +521,14 @@ describe('discovery p2p — similarity search + novelty filter', () => {
       modelId: 'other-model',
       tracks: [{ artist: 'Other Space', title: 'Unreachable', vec: [1, 0, 0, 0], modelId: 'other-model' }],
     });
+    // Peer Z: a peer that has NOT upgraded — the ORIGINAL snapshot layout
+    // (no catalogue columns) in the query's model space. It must be read
+    // like any other peer (its rows count as searched), with the missing
+    // fields coming back null rather than the peer erroring out.
+    makeSnapshotFile(path.join(peerDir, 'z'.repeat(64) + '.db'), {
+      modelId: MODEL,
+      tracks: [{ artist: 'Legacy Peer Artist', title: 'Old Layout Song', vec: [0.3, 0.9539, 0, 0] }],
+    });
 
     // Hand-write the shelf registry the peer-db module lazy-loads.
     const p2pDir = path.join(server.tmpDir, 'db', 'discovery-p2p');
@@ -505,6 +538,8 @@ describe('discovery p2p — similarity search + novelty filter', () => {
         snapshotSeq: 1, modelId: MODEL, rowCount: 8, sizeBytes: 8192, name: 'Peer X', fetchedAt: new Date().toISOString() },
       { endpointId: PEER_Y, hash: 'y'.repeat(64), path: path.join(peerDir, 'y'.repeat(64) + '.db'),
         snapshotSeq: 1, modelId: 'other-model', rowCount: 1, sizeBytes: 4096, name: 'Peer Y', fetchedAt: new Date().toISOString() },
+      { endpointId: PEER_Z, hash: 'z'.repeat(64), path: path.join(peerDir, 'z'.repeat(64) + '.db'),
+        snapshotSeq: 1, modelId: MODEL, rowCount: 1, sizeBytes: 4096, name: 'Peer Z', fetchedAt: new Date().toISOString() },
     ]));
   });
   after(async () => { if (server) { await server.stop(); } });
@@ -520,22 +555,54 @@ describe('discovery p2p — similarity search + novelty filter', () => {
     const body = await r.json();
 
     assert.equal(body.query.modelId, MODEL);
-    // Peer Y has zero rows in the model space -> only Peer X is searched.
-    assert.equal(body.searched.peers, 1);
-    assert.equal(body.searched.tracks, 6, 'null-embedding and wrong-model rows are outside the space');
+    // Peer Y has zero rows in the model space -> Peers X and Z are searched.
+    assert.equal(body.searched.peers, 2);
+    assert.equal(body.searched.tracks, 7, 'null-embedding and wrong-model rows are outside the space');
 
     const titles = body.results.map((x) => x.title);
-    assert.deepEqual(titles, ['Fresh Cut', 'Brand New Song', 'Distant Sound'],
+    assert.deepEqual(titles, ['Fresh Cut', 'Brand New Song', 'Old Layout Song', 'Distant Sound'],
       'exclusions applied and ranking is cosine-descending');
     assert.ok(Math.abs(body.results[0].similarity - 0.9) < 0.001);
     assert.equal(body.results[0].peer.endpointId, PEER_X);
     assert.equal(body.results[0].peer.name, 'Peer X');
   });
 
+  test('catalogue fields ride along; a pre-catalogue snapshot reads as nulls', async () => {
+    const r = await similar({ filePath: `testlib/${trackA.filepath}` });
+    const body = await r.json();
+    const byTitle = Object.fromEntries(body.results.map((x) => [x.title, x]));
+
+    // Current-layout peer, tagged file: every catalogue field present.
+    assert.deepEqual(
+      [byTitle['Fresh Cut'].album, byTitle['Fresh Cut'].year, byTitle['Fresh Cut'].isrc, byTitle['Fresh Cut'].releaseGroupMbid],
+      ['Fresh Album', 2019, 'USFC11900001', 'rg-fresh']);
+    // Current-layout peer, untagged file: explicit nulls.
+    assert.deepEqual(
+      [byTitle['Distant Sound'].album, byTitle['Distant Sound'].year, byTitle['Distant Sound'].isrc, byTitle['Distant Sound'].releaseGroupMbid],
+      [null, null, null, null]);
+    // Original-layout peer (no such columns at all): searched normally,
+    // fields null — the format version never moved, so it is still valid.
+    const legacy = byTitle['Old Layout Song'];
+    assert.equal(legacy.peer.endpointId, PEER_Z);
+    assert.ok(Math.abs(legacy.similarity - 0.3) < 0.001);
+    assert.deepEqual([legacy.album, legacy.year, legacy.isrc, legacy.releaseGroupMbid], [null, null, null, null]);
+  });
+
+  test('rows keep their exact wire shape — the shared walk adds nothing to this route', async () => {
+    const body = await (await similar({ filePath: `testlib/${trackA.filepath}` })).json();
+    assert.deepEqual(Object.keys(body), ['query', 'searched', 'results']);
+    for (const row of body.results) {
+      assert.deepEqual(Object.keys(row), ['artist', 'title', 'album', 'year', 'isrc', 'releaseGroupMbid',
+        'duration', 'similarity', 'recordingMbid', 'exportId', 'peer'],
+      'no seedIndex (the Discover page asks for it explicitly) and no source (stamped by its caller)');
+      assert.deepEqual(Object.keys(row.peer), ['endpointId', 'name']);
+    }
+  });
+
   test('newArtistsOnly also drops artists the local library knows', async () => {
     const r = await similar({ filePath: `testlib/${trackA.filepath}`, newArtistsOnly: true });
     const body = await r.json();
-    assert.deepEqual(body.results.map((x) => x.title), ['Fresh Cut', 'Distant Sound']);
+    assert.deepEqual(body.results.map((x) => x.title), ['Fresh Cut', 'Old Layout Song', 'Distant Sound']);
   });
 
   test('limit caps the result list', async () => {
@@ -556,11 +623,11 @@ describe('discovery p2p — similarity search + novelty filter', () => {
     assert.equal((await similar({ filePath: `testlib/${trackA.filepath}`, limit: 0 })).status, 400);
   });
 
-  test('the shelf route lists both fetched snapshots', async () => {
+  test('the shelf route lists every fetched snapshot', async () => {
     const r = await fetch(`${server.baseUrl}/api/v1/discovery/p2p/peer-dbs`);
     assert.equal(r.status, 200);
     const body = await r.json();
-    assert.equal(body.peerDbs.length, 2);
+    assert.equal(body.peerDbs.length, 3);
     const x = body.peerDbs.find((p) => p.endpointId === PEER_X);
     assert.equal(x.name, 'Peer X');
   });
@@ -571,6 +638,235 @@ describe('discovery p2p — similarity search + novelty filter', () => {
     const body = await r.json();
     assert.ok(body.storage.usedBytes > 0);
     assert.equal(body.autoFetch, false);
+  });
+});
+
+// ── The shelf walk itself (searchSpaces), in-process ───────────────────────
+// The route above and the Discover page share src/api/discovery-p2p.js's
+// walk. It keeps only the best rows while it walks (and skips the novelty
+// chain for rows that cannot make the cut) instead of collecting every novel
+// row and sorting them all, so it is pinned here against that original
+// collect-sort-slice algorithm, ties and exclusions included. No server: the
+// spaces are handcrafted in the readEmbeddings() shape.
+describe('discovery p2p — the shelf walk (searchSpaces)', () => {
+  const DIM = 6;
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const unit = (xs) => {
+    const n = Math.sqrt(xs.reduce((s, x) => s + x * x, 0)) || 1;
+    return xs.map((x) => x / n);
+  };
+
+  // rows: [{ artist, title, mbid?, vec }]
+  function space(name, rows, dim = DIM) {
+    const matrix = new Float32Array(rows.length * dim);
+    rows.forEach((r, i) => matrix.set(r.vec, i * dim));
+    const col = (f) => rows.map(f);
+    return {
+      hash: name, modelId: 'm', dim, count: rows.length, matrix,
+      ids: col((_r, i) => `${name}:${i}`),
+      mbids: col((r) => r.mbid ?? null),
+      artists: col((r) => r.artist),
+      titles: col((r) => r.title),
+      durations: col(() => 180),
+      albums: col((r) => r.album ?? null),
+      years: col(() => null),
+      isrcs: col(() => null),
+      releaseGroupMbids: col(() => null),
+      peerName: `Peer ${name}`,
+      endpointId: name.padEnd(64, '0'),
+    };
+  }
+
+  // The route's walk as it was before the refactor: every novel row, one
+  // stable sort, then the cut.
+  function collectSortSlice(spaces, q, exclude, { newArtistsOnly = false, limit }) {
+    const dim = q.length;
+    const results = [];
+    const searched = { peers: 0, tracks: 0 };
+    for (const sp of spaces) {
+      if (!sp || sp.dim !== dim) { continue; }
+      searched.peers += 1;
+      searched.tracks += sp.count;
+      for (let i = 0; i < sp.count; i++) {
+        let dot = 0;
+        for (let k = 0; k < dim; k++) { dot += q[k] * sp.matrix[i * dim + k]; }
+        if (!isNovel(exclude, { artist: sp.artists[i], title: sp.titles[i], recordingMbid: sp.mbids[i], similarityVsSeed: dot },
+          { newArtistsOnly })) { continue; }
+        results.push({
+          artist: sp.artists[i], title: sp.titles[i], album: sp.albums[i], year: sp.years[i], isrc: sp.isrcs[i],
+          releaseGroupMbid: sp.releaseGroupMbids[i], duration: sp.durations[i], similarity: dot,
+          recordingMbid: sp.mbids[i], exportId: sp.ids[i], peer: { endpointId: sp.endpointId, name: sp.peerName },
+        });
+      }
+    }
+    results.sort((a, b) => b.similarity - a.similarity);
+    return { results: results.slice(0, limit), searched };
+  }
+
+  // A shelf built to collide: vectors from a small palette (so many rows
+  // tie exactly), the query itself among them (near-dups), artists and
+  // titles from small pools (so owned artist+title and newArtistsOnly bite),
+  // a few owned MBIDs.
+  function randomShelf(seed) {
+    const rnd = mulberry32(seed);
+    const palette = Array.from({ length: 7 }, () => unit(Array.from({ length: DIM }, () => rnd() - 0.3)));
+    const q = Float32Array.from(palette[0]);
+    const spaces = [];
+    const peers = 1 + Math.floor(rnd() * 4);
+    for (let p = 0; p < peers; p++) {
+      const n = Math.floor(rnd() * 40);
+      spaces.push(space(String.fromCharCode(97 + p), Array.from({ length: n }, () => ({
+        artist: `Artist ${Math.floor(rnd() * 6)}`,
+        title: `Song ${Math.floor(rnd() * 12)}`,
+        mbid: rnd() < 0.2 ? `mbid-${Math.floor(rnd() * 5)}` : null,
+        vec: palette[Math.floor(rnd() * palette.length)],
+      }))));
+      if (rnd() < 0.2) { spaces.push(null); }
+    }
+    const exclude = {
+      mbids: new Set(['mbid-1', 'mbid-3']),
+      artistTitles: new Set(['artist1 song1', 'artist2 song5', 'artist4 song0']),
+      artists: new Set(['artist0', 'artist3']),
+    };
+    return { q, spaces, exclude };
+  }
+
+  test('ranks exactly like collect-sort-slice: same rows, same tie order, same counts', async () => {
+    let compared = 0;
+    for (let seed = 1; seed <= 60; seed++) {
+      const { q, spaces, exclude } = randomShelf(seed);
+      for (const newArtistsOnly of [false, true]) {
+        for (const limit of [1, 3, 8, 500]) {
+          const want = collectSortSlice(spaces, q, exclude, { newArtistsOnly, limit });
+          const got = await searchSpaces(spaces, q, { excludeSets: exclude, newArtistsOnly, limit });
+          assert.deepEqual(got, want, `seed ${seed}, limit ${limit}, newArtistsOnly ${newArtistsOnly}`);
+          compared += want.results.length;
+        }
+      }
+    }
+    assert.ok(compared > 1000, `the fixture must actually rank rows (${compared})`);
+  });
+
+  test('headroom widens the cut to ceil(limit × headroom), still in walk order', async () => {
+    const { q, spaces, exclude } = randomShelf(7);
+    const wide = collectSortSlice(spaces, q, exclude, { limit: 8 });
+    const got = await searchSpaces(spaces, q, { excludeSets: exclude, limit: 3, headroom: 2.5 });
+    assert.equal(wide.results.length, 8, 'fixture has enough novel rows');
+    assert.deepEqual(got.results, wide.results);
+  });
+
+  test('a BLOB query (any byteOffset) or a plain array searches exactly like its Float32Array', async () => {
+    const { q, spaces, exclude } = randomShelf(11);
+    const want = await searchSpaces(spaces, q, { excludeSets: exclude, limit: 10 });
+    const bytes = Buffer.from(q.buffer, q.byteOffset, q.byteLength);
+    for (const offset of [0, 1, 2, 3]) {
+      const host = Buffer.alloc(bytes.length + offset);
+      bytes.copy(host, offset);
+      const blob = host.subarray(offset);   // what a DB driver may hand back
+      assert.deepEqual(await searchSpaces(spaces, blob, { excludeSets: exclude, limit: 10 }), want, `offset ${offset}`);
+      assert.deepEqual(await searchSpaces(spaces, new Uint8Array(blob), { excludeSets: exclude, limit: 10 }), want);
+    }
+    assert.deepEqual(await searchSpaces(spaces, Array.from(q), { excludeSets: exclude, limit: 10 }), want);
+  });
+
+  test('toQueryVector: a Float32Array passes through, a torn BLOB is refused', async () => {
+    const v = new Float32Array([1, 0, 0, 0]);
+    assert.equal(toQueryVector(v), v, 'an index entry.vec is used as-is, not copied');
+    assert.throws(() => toQueryVector(Buffer.alloc(6)), TypeError);
+    assert.throws(() => toQueryVector(Buffer.alloc(0)), TypeError);
+    assert.throws(() => toQueryVector('AAAAAA=='), TypeError);
+    await assert.rejects(searchSpaces([], Buffer.alloc(7), { excludeSets: { mbids: new Set(), artistTitles: new Set(), artists: new Set() } }),
+      TypeError, 'searchSpaces rejects, never throws synchronously');
+  });
+
+  test('only spaces in the query\'s dim are searched and counted', async () => {
+    const none = { mbids: new Set(), artistTitles: new Set(), artists: new Set() };
+    const q = unit([1, 0, 0, 0, 0, 0]);
+    const good = space('a', [{ artist: 'X', title: 'One', vec: unit([0.5, 1, 0, 0, 0, 0]) }]);
+    const otherDim = space('b', [{ artist: 'Y', title: 'Two', vec: unit([1, 0, 0, 0]) }], 4);
+    const { results, searched } = await searchSpaces([null, otherDim, good], q, { excludeSets: none, limit: 5 });
+    assert.deepEqual(searched, { peers: 1, tracks: 1 });
+    assert.deepEqual(results.map((r) => r.title), ['One']);
+    assert.equal(results[0].peer.name, 'Peer a');
+  });
+
+  test('a NaN float from a corrupt snapshot neither ranks nor blocks the rows after it', async () => {
+    const none = { mbids: new Set(), artistTitles: new Set(), artists: new Set() };
+    const q = unit([1, 0, 0, 0, 0, 0]);
+    const sp = space('a', [
+      { artist: 'Bad', title: 'NaN', vec: [NaN, 0, 0, 0, 0, 0] },
+      { artist: 'A', title: 'Low', vec: unit([0.2, 1, 0, 0, 0, 0]) },
+      { artist: 'B', title: 'High', vec: unit([0.9, 0.4, 0, 0, 0, 0]) },
+      { artist: 'C', title: 'Mid', vec: unit([0.5, 0.8, 0, 0, 0, 0]) },
+    ]);
+    const { results } = await searchSpaces([sp], q, { excludeSets: none, limit: 1 });
+    assert.deepEqual(results.map((r) => r.title), ['High']);
+    const all = await searchSpaces([sp], q, { excludeSets: none, limit: 10 });
+    assert.deepEqual(all.results.map((r) => r.title), ['High', 'Mid', 'Low']);
+  });
+
+  test('seedVecs: each row names the seed it sits closest to; without them the row shape is untouched', async () => {
+    const none = { mbids: new Set(), artistTitles: new Set(), artists: new Set() };
+    const seedA = unit([1, 0, 0, 0, 0, 0]);
+    const seedB = unit([0, 0, 1, 0, 0, 0]);
+    const centroid = unit([1, 0, 1, 0, 0, 0]);
+    const sp = space('a', [
+      { artist: 'A', title: 'Near A', vec: unit([1, 0.3, 0.4, 0, 0, 0]) },
+      { artist: 'B', title: 'Near B', vec: unit([0.4, 0.3, 1, 0, 0, 0]) },
+    ]);
+    const plain = await searchSpaces([sp], centroid, { excludeSets: none, limit: 5 });
+    assert.ok(plain.results.every((r) => !('seedIndex' in r)));
+    const { results } = await searchSpaces([sp], centroid, {
+      excludeSets: none, limit: 5,
+      seedVecs: [Float32Array.from(seedA), Buffer.from(Float32Array.from(seedB).buffer), new Float32Array(4).fill(1)],
+    });
+    const byTitle = Object.fromEntries(results.map((r) => [r.title, r.seedIndex]));
+    assert.deepEqual(byTitle, { 'Near A': 0, 'Near B': 1 }, 'a seed in another dim never wins');
+    const lone = await searchSpaces([sp], centroid, { excludeSets: none, limit: 5, seedVecs: [new Float32Array(4).fill(1)] });
+    assert.ok(lone.results.every((r) => r.seedIndex === null), 'no seed shares the dim → null, not a wrong index');
+  });
+
+  test('rows that can no longer make the cut skip the novelty chain', async () => {
+    // The chain's artist+title probe runs once per row that reaches it, so
+    // a counting set measures how many rows paid for the chain.
+    let probes = 0;
+    const artistTitles = new Set();
+    const counting = { mbids: new Set(), artists: new Set(), artistTitles: { has: (k) => { probes += 1; return artistTitles.has(k); } } };
+    const q = unit([1, 0, 0, 0, 0, 0]);
+    const rows = Array.from({ length: 500 }, (_v, i) => ({
+      artist: `A${i}`, title: `T${i}`, vec: unit([0.9 - i / 1000, 0.5, 0, 0, 0, 0]),   // best first
+    }));
+    const { results } = await searchSpaces([space('a', rows)], q, { excludeSets: counting, limit: 10 });
+    assert.equal(results.length, 10);
+    assert.equal(probes, 10, 'the 490 rows below the 10th best never reach the chain');
+  });
+
+  test('the walk gives the event loop a turn between peer passes', async () => {
+    const none = { mbids: new Set(), artistTitles: new Set(), artists: new Set() };
+    const q = unit([1, 0, 0, 0, 0, 0]);
+    const row = (t) => ({ artist: t, title: t, vec: unit([0.5, 1, 0, 0, 0, 0]) });
+    let ticked = false;
+    const sawTick = [];
+    function* shelf() {
+      yield space('a', [row('one')]);
+      sawTick.push(ticked);
+      yield space('b', [row('two')]);
+      sawTick.push(ticked);
+    }
+    setImmediate(() => { ticked = true; });
+    const { searched } = await searchSpaces(shelf(), q, { excludeSets: none, limit: 5 });
+    assert.equal(searched.peers, 2);
+    assert.deepEqual(sawTick, [true, true], 'a queued setImmediate ran before the next matrix was pulled');
   });
 });
 
@@ -808,6 +1104,296 @@ describe('discovery p2p — similarity search + novelty filter', () => {
     // Refused up front: nothing landed on the shelf.
     const shelf = await (await fetch(`${server.baseUrl}/api/v1/discovery/p2p/peer-dbs`)).json();
     assert.equal(shelf.peerDbs.length, 0);
+  });
+});
+
+// ── Announced size is a claim, not a fact ────────────────────────────────────
+// The storage-cap and disk-floor pre-checks trust the ANNOUNCED size; the
+// blob behind the hash can be arbitrarily larger. fetchPeer must reject a
+// snapshot whose real bytes exceed the claim (and ≥v1.0.4 sidecars abort
+// the transfer itself at the maxBytes ceiling — either failure mode ends
+// here). An honest byte-exact announcement must keep fetching fine.
+(SIDECAR_BIN ? describe : describe.skip)('discovery p2p — announced-size lie', () => {
+  let server;
+  let peer;
+  let dir;
+
+  before(async () => {
+    server = await startServer({
+      dlnaMode: 'disabled', waitForScan: false,
+      extraConfig: { discoveryP2p: { enabled: true, autoFetch: false } },
+    });
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-p2p-lie-'));
+    peer = new RawSidecar(SIDECAR_BIN, path.join(dir, 'sidecar'));
+    await peer.ready;
+  });
+  after(async () => {
+    if (peer) { await peer.stop(); }
+    if (server) { await server.stop(); }
+    if (dir) { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('honest exact size fetches; an under-announced blob is rejected and the old copy survives', async () => {
+    const status = await pollUntil(async () => {
+      const s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+      return s.running && s.ticket ? s : null;
+    }, { what: 'server sidecar to boot' });
+    await peer.rpc('join', { bootstrap: [status.ticket] });
+    await peer.waitForEvent('neighbor', (e) => e.up === true);
+
+    const manualFetch = () => fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/peer-dbs/fetch`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpointId: peer.endpointId }),
+    });
+    const catalogHash = (hash) => pollUntil(async () => {
+      const c = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/catalog`)).json();
+      const entry = c.peers.find((p) => p.from === peer.endpointId);
+      return entry?.payload.hash === hash ? entry : null;
+    }, { what: `catalog to carry announcement for ${hash.slice(0, 12)}…` });
+
+    // Round 1 — honest: announced size is the publish stat, byte-exact.
+    const honest = makeSnapshotFile(path.join(dir, 'honest.db'), {
+      tracks: [{ artist: 'Honest Artist', title: 'True Size', vec: [1, 0, 0, 0] }],
+    });
+    const pub1 = await peer.rpc('publish', { path: honest });
+    await peer.rpc('announce', {
+      payload: { hash: pub1.hash, size: pub1.size, rowCount: 1,
+        modelId: 'test-model', modelVersion: '1', snapshotSeq: 1, name: 'Sizer' },
+    });
+    await catalogHash(pub1.hash);
+    const ok = await manualFetch();
+    assert.equal(ok.status, 200, 'a byte-exact announcement must not trip the ceiling');
+    const record = await ok.json();
+    assert.equal(record.hash, pub1.hash);
+    assert.equal(record.sizeBytes, pub1.size, 'the shelf records the bytes on disk');
+
+    // Round 2 — the lie: a bigger valid snapshot announced as 100 bytes.
+    // A capped sidecar aborts the transfer; an uncapped one delivers and
+    // the on-disk re-check rejects. Both must refuse the swap.
+    const big = makeSnapshotFile(path.join(dir, 'big.db'), {
+      tracks: Array.from({ length: 60 }, (_, i) => (
+        { artist: `Filler ${i}`, title: `Pad Track ${i}`, vec: [0, 1, 0, 0] })),
+    });
+    const pub2 = await peer.rpc('publish', { path: big });
+    assert.ok(pub2.size > 100, 'the lie needs a blob genuinely bigger than the claim');
+    await peer.rpc('announce', {
+      payload: { hash: pub2.hash, size: 100, rowCount: 60,
+        modelId: 'test-model', modelVersion: '1', snapshotSeq: 2, name: 'Sizer' },
+    });
+    await catalogHash(pub2.hash);
+    const refused = await manualFetch();
+    assert.equal(refused.status, 500);
+    assert.match((await refused.json()).error, /maxBytes|announced \d+ bytes but sent/i,
+      'the refusal names the size mismatch (sidecar ceiling or on-disk re-check)');
+
+    // The held seq-1 snapshot survives the refused refresh untouched, and
+    // the liar's bytes are not on disk.
+    const shelf = await (await fetch(`${server.baseUrl}/api/v1/discovery/p2p/peer-dbs`)).json();
+    assert.equal(shelf.peerDbs.length, 1);
+    assert.equal(shelf.peerDbs[0].rowCount, 1, 'the old copy stays on the shelf');
+    assert.equal(shelf.peerDbs[0].sizeBytes, pub1.size, 'shelf accounting still describes the old bytes');
+    const liarFile = path.join(server.tmpDir, 'db', 'discovery-peers', `${pub2.hash.slice(0, 16)}.db`);
+    assert.ok(!fs.existsSync(liarFile), 'the over-announced blob must not be left on disk');
+  });
+});
+
+// ── Boot re-seed: advertised holds must be servable ─────────────────────────
+// A fresh sidecar process serves only what its blob store still holds, and
+// fetched blobs used to have no GC root at all — so a rebooted server's
+// holds beacon advertised snapshots its store had already swept. The stack
+// now re-imports every shelf file at start (reseedShelf) and beacons the
+// hold-set. Proof shape: the ORIGIN of a held snapshot is long gone; a
+// third party fetching {hash, provider: server} can only succeed if the
+// re-import actually rooted the bytes in the server's own store.
+(SIDECAR_BIN ? describe : describe.skip)('discovery p2p — boot reseed serves held snapshots', () => {
+  let server;
+  let helper;   // publishes the blob to learn its content hash, then leaves
+  let leecher;  // fetches from the SERVER after boot
+  let dir;
+  let heldFile;
+  let heldHash;
+  const HELD_ID = 'a'.repeat(64);
+
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-p2p-reseed-'));
+    const stateDir = path.join(dir, 'state');
+    const dbDir = path.join(stateDir, 'db');
+
+    // Build the snapshot ONCE and learn its content hash from a throwaway
+    // sidecar (content addressing: same bytes = same hash everywhere).
+    const original = makeSnapshotFile(path.join(dir, 'origin.db'), {
+      modelId: 'test-model',
+      tracks: [{ artist: 'Held Artist', title: 'Survivor', vec: [1, 0, 0, 0] }],
+    });
+    helper = new RawSidecar(SIDECAR_BIN, path.join(dir, 'helper'));
+    await helper.ready;
+    const pub = await helper.rpc('publish', { path: original });
+    heldHash = pub.hash;
+    await helper.stop();
+    helper = null; // the origin is now GONE from the network
+
+    // Pre-seed the server's shelf with that exact file, then boot.
+    heldFile = path.join(dbDir, 'discovery-peers', `${heldHash.slice(0, 16)}.db`);
+    fs.mkdirSync(path.dirname(heldFile), { recursive: true });
+    fs.copyFileSync(original, heldFile);
+    fs.mkdirSync(path.join(dbDir, 'discovery-p2p'), { recursive: true });
+    fs.writeFileSync(path.join(dbDir, 'discovery-p2p', 'peer-dbs.json'), JSON.stringify([{
+      endpointId: HELD_ID, hash: heldHash, path: heldFile, snapshotSeq: 1,
+      modelId: 'test-model', modelVersion: '1', rowCount: 1,
+      sizeBytes: fs.statSync(heldFile).size, name: 'Held Peer',
+      fetchedAt: new Date().toISOString(), firstFetchedAt: new Date().toISOString(),
+      pinned: true,
+    }], null, 2));
+
+    server = await startServer({
+      dlnaMode: 'disabled', waitForScan: false,
+      extraConfig: {
+        storage: {
+          albumArtDirectory: path.join(stateDir, 'image-cache'),
+          dbDirectory: dbDir,
+          logsDirectory: path.join(stateDir, 'logs'),
+          syncConfigDirectory: path.join(stateDir, 'sync'),
+          waveformCacheDirectory: path.join(stateDir, 'waveform-cache'),
+        },
+        discoveryP2p: { enabled: true, autoFetch: false },
+      },
+    });
+    leecher = new RawSidecar(SIDECAR_BIN, path.join(dir, 'leecher'));
+    await leecher.ready;
+  });
+  after(async () => {
+    if (helper) { await helper.stop(); }
+    if (leecher) { await leecher.stop(); }
+    if (server) { await server.stop(); }
+    if (dir) { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('a third party can fetch a held snapshot FROM the server after a cold boot', async () => {
+    const status = await pollUntil(async () => {
+      const s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+      return s.running && s.ticket ? s : null;
+    }, { what: 'server sidecar to boot' });
+    await leecher.rpc('join', { bootstrap: [status.ticket] });
+    await leecher.waitForEvent('neighbor', (e) => e.up === true);
+
+    // The core proof: the origin is gone, so these bytes can only come out
+    // of the server's own store — i.e. the boot re-import worked.
+    const got = await leecher.rpc('fetch', {
+      hash: heldHash, provider: status.endpointId, outDir: path.join(dir, 'leeched'),
+    });
+    assert.equal(got.hash, heldHash);
+    assert.deepEqual(fs.readFileSync(got.path), fs.readFileSync(heldFile),
+      'served bytes must be the held snapshot, byte for byte');
+
+    // And the hold is ADVERTISED: this server has no own snapshot, so the
+    // only pusher of the beacon is reseedShelf — heard within one 60s
+    // re-beacon period of meshing.
+    const beacon = await leecher.waitForEvent('holds',
+      (e) => e.from === status.endpointId && Array.isArray(e.holds) && e.holds.includes(heldHash),
+      75000);
+    assert.ok(beacon, 'the reseeded hold must appear in the holds beacon');
+  });
+});
+
+// ── Auto-fetch model gate: incompatible announcements are not downloaded ────
+// With a LOCAL embedding model established, reconcile must skip catalog
+// peers announcing a different model (their rows are unsearchable — WHERE
+// model_id = ours) while still fetching matching ones from the same pass.
+// The manual admin fetch stays the deliberate escape hatch. Policy details
+// are unit-tested (modelCompatible/planRotation); this proves the reconcile
+// wiring: getMeta('embedding_model_id') → skip → no shelf entry.
+(SIDECAR_BIN ? describe : describe.skip)('discovery p2p — auto-fetch model gate', () => {
+  let server;
+  let alien;   // announces modelId 'alien-model' — must NOT be auto-fetched
+  let match;   // announces modelId 'test-model'  — must be auto-fetched
+  let dir;
+
+  before(async () => {
+    server = await startServer({
+      dlnaMode: 'disabled', waitForScan: true,
+      env: { MSTREAM_TEST_DISCOVERY_DEBOUNCE_MS: '750' },
+      extraConfig: {
+        discoveryP2p: { enabled: true },
+        scanOptions: { collectDiscoveryData: true },
+      },
+    });
+    // Establish the local model the gate compares against (the embedding
+    // worker's job in production — direct meta write per the similarity
+    // suite's seeding precedent).
+    const ddb = new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
+    ddb.prepare("INSERT OR REPLACE INTO discovery_meta (key, value) VALUES ('embedding_model_id', 'test-model')").run();
+    ddb.close();
+
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-p2p-gate-'));
+    alien = new RawSidecar(SIDECAR_BIN, path.join(dir, 'alien'));
+    match = new RawSidecar(SIDECAR_BIN, path.join(dir, 'match'));
+    await alien.ready;
+    await match.ready;
+  });
+  after(async () => {
+    if (alien) { await alien.stop(); }
+    if (match) { await match.stop(); }
+    if (server) { await server.stop(); }
+    if (dir) { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('one reconcile pass: matching model fetched, alien model skipped; manual fetch still works', async () => {
+    const status = await pollUntil(async () => {
+      const s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+      return s.running && s.ticket ? s : null;
+    }, { what: 'server sidecar to boot' });
+    await alien.rpc('join', { bootstrap: [status.ticket] });
+    await match.rpc('join', { bootstrap: [status.ticket] });
+    await alien.waitForEvent('neighbor', (e) => e.up === true);
+    await match.waitForEvent('neighbor', (e) => e.up === true);
+
+    const alienSnap = makeSnapshotFile(path.join(dir, 'alien.db'), {
+      modelId: 'alien-model',
+      tracks: [{ artist: 'Alien Artist', title: 'Other Space', vec: [1, 0, 0, 0] }],
+    });
+    const alienPub = await alien.rpc('publish', { path: alienSnap });
+    await alien.rpc('announce', {
+      payload: { hash: alienPub.hash, size: alienPub.size, rowCount: 1,
+        modelId: 'alien-model', modelVersion: '1', snapshotSeq: 1, name: 'Alien' },
+    });
+    const matchSnap = makeSnapshotFile(path.join(dir, 'match.db'), {
+      modelId: 'test-model',
+      tracks: [{ artist: 'Match Artist', title: 'Same Space', vec: [0, 1, 0, 0] }],
+    });
+    const matchPub = await match.rpc('publish', { path: matchSnap });
+    await match.rpc('announce', {
+      payload: { hash: matchPub.hash, size: matchPub.size, rowCount: 1,
+        modelId: 'test-model', modelVersion: '1', snapshotSeq: 1, name: 'Match' },
+    });
+
+    // Both are in the catalog before the debounced reconcile fires. The
+    // admin route HIDES incompatible-model peers once a local model exists
+    // (its own suite covers that), so the alien registers as a bump in
+    // hiddenIncompatible rather than a visible row.
+    await pollUntil(async () => {
+      const c = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/catalog`)).json();
+      const froms = c.peers.map((p) => p.from);
+      const alienHeard = froms.includes(alien.endpointId) || c.hiddenIncompatible >= 1;
+      return froms.includes(match.endpointId) && alienHeard ? c : null;
+    }, { what: 'both announcements in the catalog' });
+
+    // …and the pass that downloads the match must leave the alien alone.
+    const shelfIds = async () => {
+      const s = await (await fetch(`${server.baseUrl}/api/v1/discovery/p2p/peer-dbs`)).json();
+      return s.peerDbs.map((p) => p.endpointId);
+    };
+    await pollUntil(async () => (await shelfIds()).includes(match.endpointId) || null,
+      { timeoutMs: 30000, what: 'auto-fetch to download the matching-model peer' });
+    assert.ok(!(await shelfIds()).includes(alien.endpointId),
+      'the alien-model peer must not be auto-fetched');
+
+    // The deliberate escape hatch: a manual admin fetch of the alien works.
+    const manual = await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/peer-dbs/fetch`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpointId: alien.endpointId }),
+    });
+    assert.equal(manual.status, 200, 'manual fetch must bypass the model gate');
+    assert.ok((await shelfIds()).includes(alien.endpointId));
   });
 });
 
@@ -1235,7 +1821,7 @@ describe('discovery seeds — mergeSeedLists', () => {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(signedList));
     });
-    await new Promise((r) => listServer.listen(0, '127.0.0.1', r));
+    await listenOnFreePort(listServer);
     listUrl = `http://127.0.0.1:${listServer.address().port}/discovery-seeds.json`;
 
     server = await startServer({
@@ -1325,13 +1911,29 @@ describe('discovery seeds — unreachable list degrades gracefully', () => {
   after(async () => { if (server) { await server.stop(); } });
 
   test('server boots, joins the topic, and the p2p surface works', async () => {
+    // What "works" means depends on whether a sidecar binary exists here.
+    //
+    // WITH one, the sidecar must actually come up and be joined-or-joinable.
+    // WITHOUT one there is nothing to come up, and that is now the norm in
+    // CI: the binaries left git when the sidecar moved to its own repo
+    // (fetch-on-first-use, pinned per release), and startServer deliberately
+    // pins MSTREAM_SIDECAR_BASE to a dead port so no suite can pull one
+    // mid-test. Waiting on `running` in that case can only ever time out —
+    // which is exactly what it did on every OS once the binaries left, while
+    // still passing for anyone with a local dev build in p2p-sidecar/target.
+    //
+    // Either way the invariant this suite exists for is the same, and it is
+    // the weaker one: an unreachable community-seed list must not wedge the
+    // boot path. So require `running` only when it is achievable, and always
+    // require the status route to answer with the feature enabled.
     const status = await pollUntil(async () => {
       const s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+      if (!SIDECAR_BIN) { return s; }
       return s.running ? s : null;
-    }, { timeoutMs: 30000, what: 'sidecar up despite dead seed URL' });
-    // With the binary present the sidecar must still be running and joined-
-    // or-joinable; without it the route still answers. Either way the dead
-    // URL must not have prevented the boot path from completing.
+    }, {
+      timeoutMs: 30000,
+      what: SIDECAR_BIN ? 'sidecar up despite dead seed URL' : 'p2p status despite dead seed URL',
+    });
     assert.equal(status.enabled, true);
   });
 });
@@ -1820,5 +2422,149 @@ describe('discovery seeds — unreachable list degrades gracefully', () => {
 
     // Idempotence: enabling while enabled is a clean no-op.
     assert.equal((await post('enabled', { enabled: true })).status, 200);
+  });
+});
+
+// ── Catalog listing: incompatible-model peers hide by default ────────────────
+// The "Stranger" filter: test networks' throwaway announcements (name
+// "Stranger", modelId test-model — the 2026-07-27 ghosts, and any test agent
+// still announcing) carry a model that cannot power this server's similar
+// search, so the catalog listing hides them by default instead of cluttering
+// every real panel. Held peers always show (they occupy the operator's
+// shelf), ?includeIncompatible=1 shows everything (the blocklist needs
+// eyes on the full catalog), and — covered by the suites above, where no
+// local model is ever established — unknown compatibility hides nothing.
+(SIDECAR_BIN ? describe : describe.skip)('discovery p2p — catalog hides incompatible-model peers', () => {
+  let server;
+  let dir;
+  let musicDir;
+  let strangerNode;
+  let friendNode;
+
+  // One embed-eligible (≥30s) track, so the collect pass actually runs and
+  // establishes the local model — the shared fixtures are all short tones,
+  // which leaves embedding_model_id unset forever (the zero-touch suite's
+  // writeSineWav precedent; the helper is scoped there, so a local copy).
+  function writeLongTone(filePath, seconds) {
+    const rate = 8000;
+    const n = rate * seconds;
+    const data = Buffer.alloc(n * 2);
+    for (let i = 0; i < n; i++) {
+      data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 12000), i * 2);
+    }
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0); header.writeUInt32LE(36 + data.length, 4);
+    header.write('WAVE', 8); header.write('fmt ', 12);
+    header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * 2, 28);
+    header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34);
+    header.write('data', 36); header.writeUInt32LE(data.length, 40);
+    fs.writeFileSync(filePath, Buffer.concat([header, data]));
+  }
+  const catalogOf = async (all) => {
+    const r = await fetch(
+      `${server.baseUrl}/api/v1/admin/discovery/p2p/catalog${all ? '?includeIncompatible=1' : ''}`);
+    return r.json();
+  };
+
+  before(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-p2p-compat-'));
+    musicDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mstream-p2p-compat-lib-'));
+    writeLongTone(path.join(musicDir, 'long-tone.wav'), 35);
+    server = await startServer({
+      dlnaMode: 'disabled',
+      waitForScan: true, // the scan's collect pass establishes the local model
+      extraFolders: { compatlib: musicDir },
+      extraConfig: {
+        discoveryP2p: { enabled: true, serverName: 'Compat Filter Server' },
+        scanOptions: { collectDiscoveryData: true, discoveryModel: 'test-fake' },
+      },
+    });
+    strangerNode = new RawSidecar(SIDECAR_BIN, path.join(dir, 'stranger'));
+    friendNode = new RawSidecar(SIDECAR_BIN, path.join(dir, 'friend'));
+    await strangerNode.ready;
+    await friendNode.ready;
+
+    const status = await pollUntil(async () => {
+      const s = await (await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/status`)).json();
+      return s.running && s.ticket ? s : null;
+    }, { what: 'server sidecar to boot' });
+    for (const node of [strangerNode, friendNode]) {
+      await node.rpc('join', { bootstrap: [status.ticket] });
+      await node.waitForEvent('neighbor', (e) => e.up === true);
+    }
+
+    // The Stranger publishes a REAL (fetchable, valid) snapshot so the
+    // held-peers-always-show rule can be proven end to end below.
+    const snap = makeSnapshotFile(path.join(dir, 'stranger.db'), {
+      modelId: 'test-model',
+      tracks: [{ artist: 'Ghost', title: 'Ghost Song', vec: [1, 0, 0, 0] }],
+    });
+    const pub = await strangerNode.rpc('publish', { path: snap });
+    await strangerNode.rpc('announce', {
+      payload: { hash: pub.hash, size: pub.size, rowCount: 1,
+        modelId: 'test-model', modelVersion: '1', snapshotSeq: 1, name: 'Stranger' },
+    });
+
+    // The embed pass establishes the local model well after waitForScan
+    // returns (enrichment drains in the background — the zero-touch suite's
+    // 90s precedent). Read the ESTABLISHED id from the route rather than
+    // assuming what test-fake stores, then announce the compatible peer
+    // with exactly that id — the compatibility contract under test, free of
+    // model-naming assumptions.
+    const localModelId = await pollUntil(async () => (await catalogOf(true)).localModelId,
+      { timeoutMs: 90000, what: 'the embed pass to establish the local model' });
+    assert.notEqual(localModelId, 'test-model', 'the Stranger must be genuinely incompatible');
+    await friendNode.rpc('announce', {
+      payload: { hash: 'f'.repeat(64), size: 4096, rowCount: 9,
+        modelId: localModelId, modelVersion: '1', snapshotSeq: 1, name: 'Friendly Peer' },
+    });
+
+    // Both announcements ingested — checked through the unfiltered view so
+    // the wait cannot depend on the filter under test.
+    await pollUntil(async () => {
+      const names = (await catalogOf(true)).peers.map((p) => p.payload.name);
+      return names.includes('Stranger') && names.includes('Friendly Peer') ? true : null;
+    }, { what: 'both announcements in the catalog' });
+  });
+
+  after(async () => {
+    if (strangerNode) { await strangerNode.stop(); }
+    if (friendNode) { await friendNode.stop(); }
+    if (server) { await server.stop(); }
+    if (dir) { fs.rmSync(dir, { recursive: true, force: true }); }
+    if (musicDir) { fs.rmSync(musicDir, { recursive: true, force: true }); }
+  });
+
+  test('the default listing hides the incompatible peer and counts it', async () => {
+    const c = await catalogOf(false);
+    const names = c.peers.map((p) => p.payload.name);
+    assert.ok(names.includes('Friendly Peer'), 'the compatible peer is listed');
+    assert.ok(!names.includes('Stranger'), 'the incompatible peer is hidden');
+    assert.equal(c.hiddenIncompatible, 1, 'and the panel is told how many it is not seeing');
+  });
+
+  test('?includeIncompatible=1 shows everything, correctly labeled', async () => {
+    const c = await catalogOf(true);
+    const stranger = c.peers.find((p) => p.payload.name === 'Stranger');
+    const friend = c.peers.find((p) => p.payload.name === 'Friendly Peer');
+    assert.ok(stranger, 'the incompatible peer is visible on request');
+    assert.equal(stranger.compatible, false);
+    assert.equal(friend.compatible, true);
+    assert.equal(c.hiddenIncompatible, 0, 'nothing hidden in the full view');
+  });
+
+  test('a HELD incompatible peer always shows — hiding owned shelf state would mislead', async () => {
+    const r = await fetch(`${server.baseUrl}/api/v1/admin/discovery/p2p/peer-dbs/fetch`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpointId: strangerNode.endpointId }),
+    });
+    assert.equal(r.status, 200, `manual fetch of the Stranger snapshot failed: ${await r.text()}`);
+
+    const c = await catalogOf(false);
+    const stranger = c.peers.find((p) => p.payload.name === 'Stranger');
+    assert.ok(stranger, 'held: visible despite the incompatible model');
+    assert.ok(stranger.fetched, 'and marked as on the shelf');
+    assert.equal(c.hiddenIncompatible, 0, 'nothing left hidden once the only incompatible peer is held');
   });
 });

@@ -643,6 +643,59 @@ describe('task-queue: probeHashGeneration', () => {
       path.join(os.tmpdir(), 'no-such-rust-parser.exe')), null);
   });
 
+  // The glibc-floor case (mStream#1101's host): a prebuilt linked against a
+  // newer glibc than the host's never runs — ld.so prints the versions it
+  // misses and exits — and the gate must say THAT, not "pre-probe build".
+  test('a binary the dynamic loader refuses probes as null and says why', (t) => {
+    if (process.platform === 'win32') { t.skip('a sh script stands in for the binary'); return; }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rp-probe-'));
+    const fake = path.join(dir, 'rust-parser-too-new');
+    fs.writeFileSync(fake, '#!/bin/sh\n'
+      + 'echo "$0: /lib/x86_64-linux-gnu/libc.so.6: version \\`GLIBC_2.33\' not found (required by $0)" >&2\n'
+      + 'echo "$0: /lib/x86_64-linux-gnu/libc.so.6: version \\`GLIBC_2.34\' not found (required by $0)" >&2\n'
+      + 'exit 1\n', { mode: 0o755 });
+    try {
+      assert.equal(taskQueue.probeHashGeneration(fake), null);
+      assert.match(taskQueue.execFailure(fake), /^needs GLIBC_2\.33, GLIBC_2\.34/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("loaderFailure reads the loader's complaint, and nothing else", () => {
+    const ld = (v) => `./rust-parser-linux-x64: /lib/x86_64-linux-gnu/libc.so.6: version \`${v}' not found (required by ./rust-parser-linux-x64)\n`;
+    assert.equal(taskQueue.loaderFailure(ld('GLIBC_2.32') + ld('GLIBC_2.33') + ld('GLIBC_2.34'), '2.31'),
+      "needs GLIBC_2.32, GLIBC_2.33, GLIBC_2.34, this host's glibc is 2.31");
+    assert.equal(taskQueue.loaderFailure(ld('GLIBC_2.34'), null), 'needs GLIBC_2.34');
+    assert.equal(taskQueue.loaderFailure('./mstream-desktop: error while loading shared libraries: libgdk-3.so.0: cannot open shared object file: No such file or directory\n', '2.31'),
+      'cannot load libgdk-3.so.0');
+    assert.equal(taskQueue.loaderFailure('', '2.31'), null);
+    assert.equal(taskQueue.loaderFailure("error: unexpected argument '--hash-generation'", '2.31'), null);
+  });
+
+  // execFailure is the LATEST probe's answer. A path that could not start
+  // once and has since been given a binary that does must stop reporting the
+  // old failure — otherwise the gate logs "cannot run on this host" for a
+  // binary it is in fact judging on its generation.
+  test('a failure recorded for a path is cleared once a binary there runs', async (t) => {
+    const { findRustParser } = await import('../helpers/scanner-runner.mjs');
+    const bin = findRustParser();
+    if (!bin) { t.skip('no rust binary available'); return; }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rp-probe-'));
+    const spot = path.join(dir, path.basename(bin));
+    try {
+      assert.equal(taskQueue.probeHashGeneration(spot), null);
+      assert.match(taskQueue.execFailure(spot), /ENOENT/, 'nothing there yet: the spawn error is recorded');
+      fs.copyFileSync(bin, spot);
+      fs.chmodSync(spot, 0o755);
+      if (taskQueue.probeHashGeneration(spot) === null) { t.skip('the binary did not answer the probe on this host'); return; }
+      assert.equal(taskQueue.execFailure(spot), null);
+    } finally {
+      // A just-run .exe can stay locked for a moment on Windows.
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) { /* cleanup */ }
+    }
+  });
+
   test('the real binary answers with the current generation', async (t) => {
     const { findRustParser } = await import('../helpers/scanner-runner.mjs');
     const { HASH_GENERATION } = await import('../../src/db/audio-hash.js');
@@ -652,6 +705,93 @@ describe('task-queue: probeHashGeneration', () => {
     if (gen === null) { t.skip('binary predates --hash-generation (stale prebuilt)'); return; }
     assert.equal(gen, HASH_GENERATION,
       'binary and server must agree on the hashing generation');
+  });
+});
+
+// ── describe: scanner journal-mode capability probe ─────────────────────────
+//
+// While the main database is in a rollback journal (journal-mode.js: WAL
+// loses writes on its filesystem), findRustParser refuses a binary that
+// can't answer --journal-mode-contract: older binaries force WAL on open and
+// would switch the database back for every process.
+describe('task-queue: probeJournalModeContract', () => {
+  let taskQueue;
+  before(async () => { taskQueue = await import('../../src/db/task-queue.js'); });
+
+  test('a missing binary probes as null (forces WAL)', () => {
+    assert.equal(taskQueue.probeJournalModeContract(
+      path.join(os.tmpdir(), 'no-such-rust-parser.exe')), null);
+  });
+
+  test('a binary built from this source inherits the journal mode', async (t) => {
+    const { findRustParser, rustParserIsStale } = await import('../helpers/scanner-runner.mjs');
+    const bin = findRustParser();
+    if (!bin || rustParserIsStale(bin)) { t.skip('no rust binary built from this source'); return; }
+    assert.ok(taskQueue.probeJournalModeContract(bin) >= taskQueue.JOURNAL_MODE_CONTRACT);
+  });
+});
+
+// ── describe: the gate re-runs when the journal mode changes ────────────────
+//
+// findRustParser() caches its verdict for the process, and the journal-mode
+// gate runs only while deciding. A soft reboot re-runs initDB(), which can
+// change the mode (an edited db.journalMode): a WAL-forcing binary accepted
+// under WAL must be gated again, and refused, once the database is in
+// DELETE — otherwise its next scan flips the database back to WAL for every
+// process. The probes are stood in for (a binary that predates the journal
+// contract), so no stale binary is needed on disk, only a candidate to find.
+describe('task-queue: findRustParser re-gates after a journal-mode change', () => {
+  let testRoot, config, dbManager, taskQueue;
+
+  before(async () => {
+    testRoot = makeTestEnv();
+    config = await import('../../src/state/config.js');
+    await config.setup(path.join(testRoot, 'config.json'));
+    dbManager = await import('../../src/db/manager.js');
+    taskQueue = await import('../../src/db/task-queue.js');
+  });
+
+  after(async () => {
+    if (taskQueue) { await waitForIdle(taskQueue); taskQueue._resetRustParserForTests(); }
+    if (config) { config.program.db.journalMode = 'auto'; }
+    if (dbManager) { dbManager.close(); }
+    try { fs.rmSync(testRoot, { recursive: true, force: true }); } catch (_) { /* cleanup */ }
+  });
+
+  test('a binary accepted under WAL is refused once initDB() switches to DELETE, and back', async (t) => {
+    const { findRustParser: candidate } = await import('../helpers/scanner-runner.mjs');
+    if (!candidate()) { t.skip('no rust-parser candidate on this machine'); return; }
+    const { HASH_GENERATION } = await import('../../src/db/audio-hash.js');
+    const { SCANNER_SCHEMA_CONTRACT } = await import('../../src/db/schema.js');
+
+    let journalProbes = 0;
+    taskQueue._resetRustParserForTests({ probes: {
+      hashGeneration: () => HASH_GENERATION,
+      schemaContract: () => SCANNER_SCHEMA_CONTRACT,
+      // Predates the contract: a binary that forces WAL on open.
+      journalModeContract: () => { journalProbes++; return null; },
+    } });
+
+    config.program.db.journalMode = 'WAL';
+    dbManager.initDB();
+    assert.equal(dbManager.isWalMode(), true);
+    assert.equal(taskQueue.findRustParser(), true, 'accepted under WAL: the journal gate does not apply');
+    assert.equal(journalProbes, 0);
+    assert.equal(taskQueue.findRustParser(), true, 'cached while the mode is unchanged');
+    assert.equal(journalProbes, 0);
+
+    config.program.db.journalMode = 'DELETE';
+    dbManager.initDB();                       // what a soft reboot does
+    assert.equal(dbManager.isWalMode(), false);
+    assert.equal(taskQueue.findRustParser(), false, 'gated again and refused once the database is in DELETE');
+    assert.ok(journalProbes >= 1, 'the journal gate ran');
+    const probesAfterRefusal = journalProbes;
+    assert.equal(taskQueue.findRustParser(), false, 'the refusal is cached while the mode is unchanged');
+    assert.equal(journalProbes, probesAfterRefusal);
+
+    config.program.db.journalMode = 'WAL';
+    dbManager.initDB();
+    assert.equal(taskQueue.findRustParser(), true, 'accepted again once the database is back in WAL');
   });
 });
 

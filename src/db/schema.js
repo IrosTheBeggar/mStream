@@ -16,8 +16,11 @@
 // migration. The trigger DDL lives in SCHEMA_V31 — grep there.
 // ──────────────────────────────────────────────────────────────────────────
 
-import { lrcToSearchText } from '../api/subsonic/lrc-parser.js';
+import { lrcToSearchText } from '../util/lrc-parser.js';
 import { HASH_GENERATION } from './audio-hash.js';
+import { albumKey } from './album-key.js';
+import { nameKey, orderName } from './name-key.js';
+import { mergeAlbumInto, backfillAlbumAggregates } from './album-merge.js';
 
 // Bumped to 42 after rebasing onto master's V36 (tracks.source). The
 // torrent feature's six migrations land as V37..V42 — see
@@ -81,7 +84,37 @@ import { HASH_GENERATION } from './audio-hash.js';
 // V63 indexes cue_points.library_id and play_events.library_id so the
 // library-delete cascade seeks instead of scanning. See SCHEMA_V63.
 // V64 indexes tracks.year so the DLNA By-Year browse seeks. See SCHEMA_V64.
-export const SCHEMA_VERSION = 65;
+// V69 drops the velvet-only tables (smart_playlists, user_settings,
+// cue_points, play_events) and users.listenbrainz_token — the velvet UI and
+// the API modules that existed only for it were removed. See SCHEMA_V69.
+// V74 adds the discovery plug-in jobs, the per-user settings store and
+// users.allow_discovery_jobs. See SCHEMA_V74.
+// V75 adds plugin_downloads, the record of what the plug-ins brought into the
+// library. See SCHEMA_V75.
+// V76 adds discovery_plugin_jobs.params, what a job was started with beyond
+// the recommendation. See SCHEMA_V76.
+// V77 adds federation_keys.allow_copies, the per-key switch for copies by
+// the other server's discovery plug-in. See SCHEMA_V77.
+// V78 adds audio_analysis_lookups.bpm / musical_key, what the essentia pass
+// measured, so a re-parse that clears them never costs a re-decode. See
+// SCHEMA_V78.
+// V79 adds genre provenance — track_genres.source ('tag' | 'model') so the
+// discovery model's style predictions can join the real genre tables
+// without being confused with file tags, and genres.parent for the model
+// taxonomy's two-level hierarchy. See SCHEMA_V79.
+// V80 adds track_moods — the discovery model's mood/character scores per
+// track, synced from discovery.db by src/db/mood-sync.js. See SCHEMA_V80.
+export const SCHEMA_VERSION = 80;
+
+// The schema version at which the SCANNER'S WRITE CONTRACT last changed —
+// the columns / identity rules a rust-parser binary must know to write rows
+// this server can read back (V71: albums.album_key, tracks.tag_*). Compared
+// against the binary's `--schema-contract` answer in task-queue's binary
+// gate; bump it (and SCANNER_SCHEMA_CONTRACT in rust-parser/src/main.rs)
+// whenever a migration changes what the scanner writes, NOT for every
+// migration. History: 71 (album_key, tracks.tag_*), 72 (artists.name_key /
+// order_name, track_artists.tag_name, album_artists.tag_name).
+export const SCANNER_SCHEMA_CONTRACT = 73;
 
 export const SCHEMA_V1 = `
   -- Users
@@ -1256,6 +1289,9 @@ export const SCHEMA_V34 = `
 //
 // Forward-only, no rescan required, NULL default keeps the migration
 // invisible to anyone not setting a Subsonic password.
+//
+// Dropped again by V68 after the Subsonic API was removed. Kept so a
+// database anywhere in the V35..V67 window still migrates in sequence.
 export const SCHEMA_V35 = `
   ALTER TABLE users ADD COLUMN subsonic_password_encrypted TEXT DEFAULT NULL;
 `;
@@ -2092,7 +2128,8 @@ export const SCHEMA_V53 = `
 //
 //   outcome = 'analyzed' — got a usable bpm and/or key; the column(s) are
 //                          populated and the row records provenance + attempt
-//                          count. NOTE: when essentia resolves only ONE of
+//                          count (since V78, the values too). NOTE: when
+//                          essentia resolves only ONE of
 //                          bpm/key (e.g. ambient/free-tempo material), the
 //                          other column stays NULL, so the NULL gate keeps the
 //                          track eligible; the long cooldown (analyzedCooldownSec)
@@ -2104,7 +2141,7 @@ export const SCHEMA_V53 = `
 //                          transient blip retries soon
 //
 // Starts empty; NOT rescanRequired (the pass discovers its own work from
-// the bpm/musical_key NULL gate).
+// the bpm/musical_key NULL gate). V78 adds the measured values: see there.
 export const SCHEMA_V54 = `
   CREATE TABLE IF NOT EXISTS audio_analysis_lookups (
     audio_hash      TEXT PRIMARY KEY,
@@ -2373,6 +2410,202 @@ export const SCHEMA_V65 = `
   CREATE INDEX IF NOT EXISTS idx_play_events_user_time ON play_events(user_id, started_at);
 `;
 
+// V66: rescan marker only — no schema change, same shape as V49.
+//
+// The Rust scanner used to drop track/disc numbers written in the combined
+// "N/total" form wherever lofty's typed accessors don't split it: Vorbis
+// DISCNUMBER (FLAC/OGG/Opus) and RIFF INFO's ITRK (WAV). It now parses those
+// itself (parse_num_of in rust-parser/src/main.rs) — but only when a file is
+// actually re-parsed, and unchanged files ride the mtime fast-path. Without a
+// forced re-parse, every library scanned by an older build keeps its NULLs:
+// a multi-disc FLAC set stays interleaved and a WAV album stays in
+// alphabetical order in the album view, until the user guesses at a manual
+// force-rescan. rescanRequired writes the .rescan-pending marker so the next
+// boot runs the resumable migration rescan and repairs them automatically.
+//
+// SELECT 1 because the runner unconditionally exec()s migration SQL inside
+// its transaction — a trivial statement keeps that path uniform.
+export const SCHEMA_V66 = `
+  SELECT 1;
+`;
+
+// ── Federation requests (V67) ───────────────────────────────────────────────
+//
+// In-network federation requests: an operator who found a server on the
+// public discovery network asks it for a federation pairing over the
+// sidecar's DM transport, and the whole exchange — request, accept +
+// ticket, mutual grant-back — is tracked in one table serving both roles.
+//
+// One row per request per side. `direction` says which role this server
+// plays: 'out' = we composed it (peer_endpoint_id is the recipient),
+// 'in' = it arrived in our inbox (peer_endpoint_id is the sender, and
+// peer_name/message are the sender's SELF-ASSERTED, length-capped strings —
+// display them as untrusted; the identity anchor is the endpoint id).
+//
+// States (TEXT, no CHECK — the state machine lives in
+// src/state/federation-requests.js and new states must not need a
+// migration):
+//   out: pending-delivery → delivered → granting → completed
+//        terminals: rejected | refused | expired | cancelled
+//   in:  received → accepted → granting → completed
+//        terminals: rejected | expired | cancelled (sender withdrew) | blocked
+// 'granting' is the mutual-exchange middle: an OUT row in granting OWES the
+// grant DM (retried via next_attempt_at); an IN row in granting is WAITING
+// for the peer's grant to arrive. fail_count/next_attempt_at drive the
+// retry ladder for whichever DM the row currently owes.
+//
+// offered_libraries is a JSON array of library NAMES: on an OUT row, ours
+// (what we'll grant back on accept); on an IN row, theirs (what the sender
+// says it will grant us). accept_their_offer records the accept-dialog
+// choice so a re-delivered grant after the accept knows whether it was
+// wanted. minted_key_id / created_peer_id link what the exchange produced;
+// SET NULL keeps the audit row alive when a key or peer is later revoked.
+//
+// expires_at is NOT NULL by design: every request carries its TTL from
+// birth (14 days), after which the sweep marks non-terminal rows expired.
+export const SCHEMA_V67 = `
+  CREATE TABLE IF NOT EXISTS federation_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
+    direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+    peer_endpoint_id TEXT NOT NULL,
+    peer_name TEXT,
+    message TEXT,
+    offered_libraries TEXT NOT NULL DEFAULT '[]',
+    accept_their_offer INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL,
+    reject_reason TEXT,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    minted_key_id INTEGER REFERENCES federation_keys(id) ON DELETE SET NULL,
+    created_peer_id INTEGER REFERENCES federation_peers(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_federation_requests_peer
+    ON federation_requests(peer_endpoint_id);
+`;
+
+// V68: drop users.subsonic_password_encrypted. The Subsonic API — and with
+// it the only reader and writer of this column (the protocol's token-auth
+// path and the Subsonic password setters) — was removed, and
+// config.setup() strips `subsonicSecret`, the HKDF input for the column's
+// AES key, from config.json on first boot. What remains is
+// recoverable-password ciphertext nothing can decrypt: the one piece of
+// Subsonic-era schema worth deleting rather than leaving dormant (the
+// star / bookmark / play-queue / api-key tables are generic user state
+// and stay).
+//
+// Plain `ALTER TABLE ... DROP COLUMN` — the same shape as V34 (SQLite
+// ≥3.35; Node ≥22.5 ships ≥3.45). Nothing indexes, references or triggers
+// on the column, so no table rebuild. Forward-only, no rescan. A pre-V68
+// backup restored onto this build simply re-runs the drop.
+export const SCHEMA_V68 = `
+  ALTER TABLE users DROP COLUMN subsonic_password_encrypted;
+`;
+
+// ── V69: velvet UI retirement ──────────────────────────────────────────────
+//
+// The velvet UI (webapp/velvet/) and the API modules mounted only under
+// ui='velvet' were removed in one pass. Four tables and one users column
+// had no reader or writer outside those modules:
+//   smart_playlists          (V4)           smart-playlists.js
+//   user_settings            (V5)           user-settings.js — prefs + saved queue
+//   cue_points               (V6, V63)      cuepoints.js
+//   play_events              (V7, V63, V65) wrapped.js — the listening log
+//   users.listenbrainz_token (V4)           listenbrainz.js
+// They are dropped rather than left dormant: both scanners' move re-homing
+// and the library-delete cascade paid per-table work for them, and an
+// orphaned table is one more thing every later migration has to reason
+// about. play_events rows were real listening history — they die with the
+// feature; a future stats feature starts from an empty log. DROP TABLE
+// takes the V6/V7/V63/V65 indexes with it. DROP COLUMN is the same shape
+// as V68 (SQLite ≥ 3.35; nothing indexes, references or triggers on the
+// column). One thing it does need: SQLite re-parses EVERY trigger while
+// dropping a column, so fts_tracks must exist — always true after V59's
+// hook on a real upgrade, and why test fixtures must replay migrations via
+// applyAllMigrations (hooks included) rather than raw m.sql. Fresh
+// databases still replay V4–V7 before this drop; that is the migration
+// chain's normal shape, not a bug.
+export const SCHEMA_V69 = `
+  DROP TABLE IF EXISTS smart_playlists;
+  DROP TABLE IF EXISTS user_settings;
+  DROP TABLE IF EXISTS cue_points;
+  DROP TABLE IF EXISTS play_events;
+  ALTER TABLE users DROP COLUMN listenbrainz_token;
+`;
+
+// ── V70: Stats API v2 — the listening log, reborn ──────────────────────────
+//
+// V69 dropped the velvet-era play_events (server-stamped time, no track
+// identity beyond a filepath, no ceiling). This is its replacement, shaped
+// for clients that report COMPLETE plays after the fact:
+//   event_id     the client's UUID — the idempotency key an offline outbox
+//                retries against (INSERT OR IGNORE; see src/stats/store.js)
+//   track_hash   the canonical per-track key (audio_hash, else file_hash —
+//                the same key user_metadata uses), resolved at ingest, so a
+//                rename never orphans a play; filepath + library_id are a
+//                snapshot for display and library scoping
+//   peer_id      set for a play of a federated peer's track — the user's
+//                own play of a track that lives elsewhere; snapshot then
+//                carries the peer-reported title/artist/album/hash/art,
+//                because this library has no row to join
+//   counted      the server's verdict under the play-threshold rule at
+//                ingest time, stored so the rule can change later without
+//                rewriting history; play_count only ever moves by counted
+//   started_at   the CLIENT's start time, UTC, as 'YYYY-MM-DD HH:MM:SS.SSS'
+//                — SQLite's own datetime text (strftime()/date() read it,
+//                TEXT comparison orders it) with milliseconds
+// user_hour_stats is the per-user UTC-hour rollup every time-series read
+// comes from: exact re-bucketing for any whole-hour timezone, and the part
+// of the history that survives when raw events are pruned by retention.
+// user_metadata grows the derived per-track counters (skips, listened time,
+// first play) next to the play_count / last_played it already had — all
+// bumped in the same transaction as the event insert, never recomputed
+// from a scan. Forward-only, no rescan.
+export const SCHEMA_V70 = `
+  CREATE TABLE IF NOT EXISTS play_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    track_hash TEXT,
+    filepath TEXT NOT NULL,
+    library_id INTEGER REFERENCES libraries(id) ON DELETE SET NULL,
+    peer_id INTEGER REFERENCES federation_peers(id) ON DELETE SET NULL,
+    snapshot TEXT,
+    client TEXT,
+    session_id TEXT,
+    source TEXT,
+    outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'skipped', 'stopped')),
+    counted INTEGER NOT NULL DEFAULT 0,
+    played_ms INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER,
+    pause_count INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_play_events_user_time ON play_events(user_id, started_at);
+  CREATE INDEX IF NOT EXISTS idx_play_events_user_hash ON play_events(user_id, track_hash);
+  CREATE INDEX IF NOT EXISTS idx_play_events_library ON play_events(library_id);
+  CREATE INDEX IF NOT EXISTS idx_play_events_peer ON play_events(peer_id);
+
+  CREATE TABLE IF NOT EXISTS user_hour_stats (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    hour TEXT NOT NULL,
+    events INTEGER NOT NULL DEFAULT 0,
+    plays INTEGER NOT NULL DEFAULT 0,
+    skips INTEGER NOT NULL DEFAULT 0,
+    listened_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, hour)
+  );
+
+  ALTER TABLE user_metadata ADD COLUMN skip_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE user_metadata ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE user_metadata ADD COLUMN first_played TEXT;
+`;
+
 export const SCHEMA_V58 = `
   ALTER TABLE federation_peers ADD COLUMN use_discovery INTEGER NOT NULL DEFAULT 1;
 `;
@@ -2390,7 +2623,7 @@ export const SCHEMA_V58 = `
 //
 // tracks.lyrics_search_text is the fix: the plain-words rendition of
 // lyrics_synced_lrc (stamps, header tags, and enhanced-LRC inline stamps
-// stripped by lrcToSearchText — see src/api/subsonic/lrc-parser.js).
+// stripped by lrcToSearchText — see src/util/lrc-parser.js).
 // NULL when the track has no synced lyrics. The searchable value
 // everywhere becomes COALESCE(lyrics_embedded, lyrics_search_text):
 //   - fts_tracks.lyrics (backfill INSERT + the recreated triggers below)
@@ -2505,6 +2738,659 @@ export function migrateV59LyricsSearchText(db) {
 // rescanRequired: true — marks migrations that change the tracks table schema
 // and need a force rescan to populate new fields. When applied, a marker file
 // is written so the next boot triggers rescanAll() instead of scanAll().
+// ── V71: album identity — MBID first, then (name, album artist); year out ──
+//
+// Pre-V71 an album row was keyed UNIQUE(name, artist_id, year), with year =
+// each TRACK's own recording year. Two consequences the Navidrome study
+// (2026-09) made concrete:
+//
+//   1. A compilation (or reissue) tagged with per-track original years
+//      fragmented into one album row per year, and nothing could rejoin
+//      them — the API's DISTINCT(name, year, art) collapse keys on year.
+//   2. MUSICBRAINZ_ALBUMID was stored but never used for identity, so the
+//      one tag that names a release exactly did nothing.
+//
+// V71 gives albums an explicit identity column, `album_key`
+// (src/db/album-key.js):
+//
+//     mbid:<release id>                  the track carries MUSICBRAINZ_ALBUMID
+//     name:<exact album name>|<artist>   otherwise (artist = albums.artist_id
+//                                        from the ALBUMARTIST → Various
+//                                        Artists → track-artist chain)
+//
+// and turns year (+ year_min / year_max / track_count / duration_total /
+// compilation / album_artist) into CONSENSUS values over the row's tracks,
+// recomputed for rows flagged `agg_dirty` (src/db/album-aggregate.js). Three
+// per-track columns carry the consensus inputs — tracks.tag_album /
+// tag_album_artist / tag_compilation, the raw tag values — and three
+// triggers on tracks (tracks_ai_agg / tracks_ad_agg / tracks_au_agg) set the
+// flag, so no writer can forget and the flag is as durable as the track
+// write itself.
+//
+// The rebuild is the V18 TEMP-table dance: DROP TABLE under
+// foreign_keys=ON fires FK actions on every child (tracks.album_id SET
+// NULL; user_album_stars / album_artists / album_art / album_art_lookups
+// CASCADE), so the children are snapshotted, emptied, and restored after
+// the rename with album ids copied verbatim. tracks_au_fts is dropped for
+// the duration — the SET NULL and the restore would each fire it once per
+// track (recursive_triggers is ON), two full fts_tracks rewrites of
+// unchanged values — and tracks_ai_fts too, because ALTER TABLE ... RENAME
+// re-validates every trigger body and one naming the momentarily-absent
+// albums table aborts the migration. Both are recreated verbatim (V59
+// text) afterwards; the albums_* FTS triggers die with the old table and
+// are recreated too.
+//
+// Existing rows keep their exact name and artist_id and get a `name:` key
+// in the copy — deliberately IGNORING mbz_album_id, which pre-V71 was a
+// fill-NULL from whichever track carried it first; keying a row `mbid:` on
+// that evidence would strand its untagged tracks on a new row while the
+// stars stayed with the MBID minority. Per-year fragments therefore now
+// collide on one key; the js hook (migrateV71MergeAlbumFragments) merges
+// each collision group into its survivor (most tracks, then lowest id),
+// moving tracks, stars, credits, art links, lookups and the art default the
+// same way album-migration.js does on a re-mint, then creates the UNIQUE
+// key index and back-fills the aggregates — so the API shows merged albums
+// with a correct year range immediately, not after the rescan. The
+// rescanRequired epoch then re-parses every track: Picard libraries re-mint
+// onto `mbid:` rows through the existing unreferenced-guarded star/art hops,
+// and the tag_* copies below are replaced with tag truth.
+export const SCHEMA_V71 = `
+  -- Per-track consensus inputs (raw tag values) for the album aggregate
+  -- refresh. Back-filled from the album row each track currently sits on
+  -- so every pre-V71 row votes; the forced rescan replaces the copies with
+  -- tag truth. (None of these columns is in tracks_au_fts's UPDATE OF list,
+  -- so the back-fill fans nothing out to FTS.)
+  ALTER TABLE tracks ADD COLUMN tag_album TEXT;
+  ALTER TABLE tracks ADD COLUMN tag_album_artist TEXT;
+  ALTER TABLE tracks ADD COLUMN tag_compilation INTEGER NOT NULL DEFAULT 0;
+  UPDATE tracks SET
+    tag_album        = (SELECT a.name         FROM albums a WHERE a.id = tracks.album_id),
+    tag_album_artist = (SELECT a.album_artist FROM albums a WHERE a.id = tracks.album_id),
+    tag_compilation  = (SELECT a.compilation  FROM albums a WHERE a.id = tracks.album_id)
+  WHERE album_id IS NOT NULL;
+
+  -- See the header comment: tracks_au_fts (two full fts_tracks rewrites
+  -- avoided) and tracks_ai_fts (the RENAME re-validates trigger bodies).
+  DROP TRIGGER IF EXISTS tracks_ai_fts;
+  DROP TRIGGER IF EXISTS tracks_au_fts;
+
+  -- Snapshot every child of albums(id) before the DROP fires FK actions.
+  CREATE TEMP TABLE _v71_album_stars_backup       AS SELECT * FROM user_album_stars;
+  CREATE TEMP TABLE _v71_album_artists_backup     AS SELECT * FROM album_artists;
+  CREATE TEMP TABLE _v71_album_art_backup         AS SELECT * FROM album_art;
+  CREATE TEMP TABLE _v71_album_art_lookups_backup AS SELECT * FROM album_art_lookups;
+  CREATE TEMP TABLE _v71_track_album_backup AS
+    SELECT id, album_id FROM tracks WHERE album_id IS NOT NULL;
+  -- Without this the restore UPDATE's correlated subquery scans the whole
+  -- backup per track (V18 measured 7.7 min vs 1.8 s at 100k tracks).
+  CREATE INDEX _v71_track_album_backup_idx ON _v71_track_album_backup(id);
+
+  -- Empty the CASCADE children explicitly so the DROP has nothing left to
+  -- act on (the TEMP tables hold the data).
+  DELETE FROM user_album_stars;
+  DELETE FROM album_artists;
+  DELETE FROM album_art;
+  DELETE FROM album_art_lookups;
+
+  CREATE TABLE albums_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    artist_id INTEGER REFERENCES artists(id) ON DELETE SET NULL,
+    year INTEGER,
+    album_art_file TEXT,
+    mbz_album_id TEXT,
+    album_artist TEXT,
+    compilation INTEGER NOT NULL DEFAULT 0,
+    album_art_source TEXT,
+    album_art_pinned INTEGER NOT NULL DEFAULT 0,
+    mbz_release_group_id TEXT,
+    -- V71 identity + aggregates. album_key is nullable so a row inserted
+    -- outside the scanners (test fixtures) is valid; every scanner/server
+    -- writer sets it, and a NULL key is simply never matched. Its UNIQUE
+    -- index is created by the hook, once colliding fragments are merged.
+    album_key TEXT,
+    year_min INTEGER,
+    year_max INTEGER,
+    track_count INTEGER NOT NULL DEFAULT 0,
+    duration_total REAL NOT NULL DEFAULT 0,
+    agg_dirty INTEGER NOT NULL DEFAULT 1
+  );
+  -- The key expression MUST stay byte-identical to albumKey() in
+  -- src/db/album-key.js and album_key() in rust-parser/src/main.rs.
+  INSERT INTO albums_new (id, name, artist_id, year, album_art_file, mbz_album_id, album_artist,
+                          compilation, album_art_source, album_art_pinned, mbz_release_group_id,
+                          album_key)
+    SELECT id, name, artist_id, year, album_art_file, mbz_album_id, album_artist,
+           compilation, album_art_source, album_art_pinned, mbz_release_group_id,
+           'name:' || name || '|' || COALESCE(artist_id, '')
+      FROM albums;
+  DROP TABLE albums;
+  ALTER TABLE albums_new RENAME TO albums;
+
+  CREATE INDEX IF NOT EXISTS idx_albums_artist ON albums(artist_id);
+  -- The old UNIQUE(name, artist_id, year) autoindex served \`al.name = ?\`
+  -- (album-songs) as a prefix; this replaces it.
+  CREATE INDEX IF NOT EXISTS idx_albums_name ON albums(name);
+  -- The aggregate refresh picks dirty rows; on a settled library the
+  -- partial index is empty.
+  CREATE INDEX IF NOT EXISTS idx_albums_agg_dirty ON albums(agg_dirty) WHERE agg_dirty = 1;
+
+  -- Restore the children the DROP clobbered. Ids were copied verbatim, so
+  -- every restored reference passes the FK check against the new table.
+  UPDATE tracks SET album_id = (
+    SELECT b.album_id FROM _v71_track_album_backup b WHERE b.id = tracks.id
+  ) WHERE id IN (SELECT id FROM _v71_track_album_backup);
+  INSERT INTO user_album_stars  SELECT * FROM _v71_album_stars_backup;
+  INSERT INTO album_artists     SELECT * FROM _v71_album_artists_backup;
+  INSERT INTO album_art         SELECT * FROM _v71_album_art_backup;
+  INSERT INTO album_art_lookups SELECT * FROM _v71_album_art_lookups_backup;
+
+  DROP TABLE _v71_album_stars_backup;
+  DROP TABLE _v71_album_artists_backup;
+  DROP TABLE _v71_album_art_backup;
+  DROP TABLE _v71_album_art_lookups_backup;
+  DROP TABLE _v71_track_album_backup;
+
+  -- albums FTS triggers (V31 text) — dropped with the old table.
+  CREATE TRIGGER albums_ai_fts AFTER INSERT ON albums BEGIN
+    INSERT INTO fts_albums(rowid, name) VALUES (NEW.id, NEW.name);
+  END;
+  CREATE TRIGGER albums_ad_fts AFTER DELETE ON albums BEGIN
+    DELETE FROM fts_albums WHERE rowid = OLD.id;
+  END;
+  CREATE TRIGGER albums_au_fts AFTER UPDATE OF name ON albums BEGIN
+    UPDATE fts_albums SET name = NEW.name WHERE rowid = NEW.id;
+    UPDATE fts_tracks SET album_name = NEW.name
+     WHERE rowid IN (SELECT id FROM tracks WHERE album_id = NEW.id);
+  END;
+
+  -- tracks_ai_fts + tracks_au_fts, verbatim from V59.
+  CREATE TRIGGER tracks_ai_fts AFTER INSERT ON tracks BEGIN
+    INSERT INTO fts_tracks(rowid, title, artist_name, album_name, filepath, lyrics)
+    VALUES (
+      NEW.id,
+      NEW.title,
+      (SELECT name FROM artists WHERE id = NEW.artist_id),
+      (SELECT name FROM albums  WHERE id = NEW.album_id),
+      NEW.filepath,
+      COALESCE(NEW.lyrics_embedded, NEW.lyrics_search_text)
+    );
+  END;
+  CREATE TRIGGER tracks_au_fts AFTER UPDATE OF title, artist_id, album_id, filepath, lyrics_embedded, lyrics_synced_lrc, lyrics_search_text ON tracks BEGIN
+    UPDATE fts_tracks
+       SET title       = NEW.title,
+           artist_name = (SELECT name FROM artists WHERE id = NEW.artist_id),
+           album_name  = (SELECT name FROM albums  WHERE id = NEW.album_id),
+           filepath    = NEW.filepath,
+           lyrics      = COALESCE(NEW.lyrics_embedded, NEW.lyrics_search_text)
+     WHERE rowid = NEW.id;
+  END;
+
+  -- ── Aggregate dirty-marking ──────────────────────────────────────────
+  -- Every writer that changes a track's album membership, or a column the
+  -- consensus reads, flags the affected album row(s); refreshDirtyAlbums
+  -- (album-aggregate.js) / refresh_dirty_albums (rust-parser) clear them.
+  -- Triggers rather than explicit statements so no writer — either
+  -- scanner, the ytdl insert, library deletion, the stale sweep — can
+  -- forget, and the flag rides in the same transaction as the track write.
+  -- The guard keeps the 2nd..Nth track of an album in one scan a PK probe,
+  -- no row write. Created LAST so the restore UPDATE above fires nothing.
+  -- FUTURE REBUILDS of tracks or albums must DROP these three (and
+  -- recreate them) like the FTS triggers above.
+  CREATE TRIGGER tracks_ai_agg AFTER INSERT ON tracks WHEN NEW.album_id IS NOT NULL BEGIN
+    UPDATE albums SET agg_dirty = 1 WHERE id = NEW.album_id AND agg_dirty = 0;
+  END;
+  CREATE TRIGGER tracks_ad_agg AFTER DELETE ON tracks WHEN OLD.album_id IS NOT NULL BEGIN
+    UPDATE albums SET agg_dirty = 1 WHERE id = OLD.album_id AND agg_dirty = 0;
+  END;
+  CREATE TRIGGER tracks_au_agg AFTER UPDATE OF album_id, year, duration, tag_album, tag_album_artist, tag_compilation ON tracks BEGIN
+    UPDATE albums SET agg_dirty = 1 WHERE id IN (OLD.album_id, NEW.album_id) AND agg_dirty = 0;
+  END;
+`;
+
+// V71 js hook — runs inside the version's transaction after SCHEMA_V71.
+// Merges albums that now share one key (the per-year fragments), creates
+// the UNIQUE key index, and back-fills the aggregate columns from tracks.
+// Uses only prepare/all/run/exec (node:sqlite + Bun shim surface); the
+// merge itself lives in src/db/album-merge.js, shared with V72.
+export function migrateV71MergeAlbumFragments(db) {
+  const dupKeys = db.prepare(
+    'SELECT album_key FROM albums GROUP BY album_key HAVING COUNT(*) > 1').all()
+    .map((r) => r.album_key);
+  // Survivor = most tracks, then lowest id.
+  const rowsFor = db.prepare(`
+    SELECT a.id, (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) AS n
+      FROM albums a WHERE a.album_key = ?
+     ORDER BY n DESC, a.id ASC`);
+  for (const key of dupKeys) {
+    const [survivor, ...losers] = rowsFor.all(key);
+    for (const loser of losers) { mergeAlbumInto(db, survivor.id, loser.id, { copyTagName: false }); }
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_albums_key ON albums(album_key)');
+  // A merged survivor's year is its own — it held the most tracks, so it is
+  // the mode anyway; the range / count / duration come from the back-fill.
+  backfillAlbumAggregates(db);
+}
+
+// ── V72: artist identity — normalised name key, consensus display name ──
+//
+// Pre-V72 `artists.name` was UNIQUE under BINARY collation and both scanners
+// looked artists up by exact string, so "Beatles" / "beatles" / "BEATLES",
+// or a curly versus straight apostrophe ("Guns N’ Roses" / "Guns N' Roses"),
+// were separate artists with separate album lists, stars and pages.
+// `artists.sort_name` existed but nothing wrote it, and MusicBrainz artist
+// ids were only ever stamped on the Various Artists seed.
+//
+// V72 gives artists an identity column, `name_key` (src/db/name-key.js:
+// whitespace-collapsed, quote/dash-folded, lowercased — NOT diacritic- or
+// punctuation-folded, those separate real artists), keyed UNIQUE, and turns
+// the display `name` into a scan-end CONSENSUS over the raw spellings on the
+// artist's credits: every track_artists / album_artists row now carries the
+// spelling it was tagged with (`tag_name`), four triggers flag the artist
+// `agg_dirty` when credits change, and src/db/artist-aggregate.js picks the
+// most common spelling (tie → BINARY smallest) plus order_name /
+// track_count / album_count. Order-independent, so a parallel walk cannot
+// make two scans disagree — the reason V71 kept album names exact and left
+// this to the PR that could bring the display rule along.
+//
+// `order_name` (orderName(): key of the ARTISTSORT tag when the scanner saw
+// one, else of the name, one leading article stripped) is what the artists
+// index orders by when a client asks for `sort: 'order'`; the default stays
+// the display name so no client sees its list reorder unasked.
+//
+// No table rebuild: ADD COLUMN only, so no FK dance and no FTS trigger
+// drop. The js hook (migrateV72MergeArtists) merges rows that share a key
+// into a survivor (most credit rows + primary-track references, then
+// lowest id): tracks / both M2M tables / stars / artist art re-point, NULL
+// sort/MBID/image columns fill from the loser, and every `name:`-keyed
+// album of the loser is re-keyed onto the survivor's id — colliding with
+// the survivor's own album of that name merges the two through
+// album-merge.js. The `artists_ai_key` trigger fills a key for rows
+// inserted without one (test fixtures) from lower(trim(name)) — every
+// scanner/server writer sets the real key itself.
+//
+// rescanRequired: tag_name spellings, ARTISTSORT/ALBUMARTISTSORT and
+// MUSICBRAINZ_ARTISTID/ALBUMARTISTID come from tags; the hook seeds
+// tag_name with the current display name so every credit votes meanwhile.
+export const SCHEMA_V72 = `
+  ALTER TABLE artists ADD COLUMN name_key TEXT;
+  ALTER TABLE artists ADD COLUMN order_name TEXT;
+  ALTER TABLE artists ADD COLUMN track_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE artists ADD COLUMN album_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE artists ADD COLUMN agg_dirty INTEGER NOT NULL DEFAULT 1;
+
+  -- Raw tagged spelling per credit — the consensus input for the display
+  -- name. Seeded with the current name so pre-V72 credits vote; the forced
+  -- rescan replaces the copies with tag truth. A credit the scanner
+  -- attributes without a tag (the Various Artists fallback) stays NULL.
+  ALTER TABLE track_artists ADD COLUMN tag_name TEXT;
+  ALTER TABLE album_artists ADD COLUMN tag_name TEXT;
+  UPDATE track_artists SET tag_name = (SELECT a.name FROM artists a WHERE a.id = track_artists.artist_id);
+  UPDATE album_artists SET tag_name = (SELECT a.name FROM artists a WHERE a.id = album_artists.artist_id);
+
+  -- Dirty-marking, same design as the V71 album triggers: credits added or
+  -- removed (incl. CASCADE from a track or album delete) flag the artist;
+  -- refreshDirtyArtists / refresh_dirty_artists clear the flag.
+  CREATE TRIGGER track_artists_ai_agg AFTER INSERT ON track_artists BEGIN
+    UPDATE artists SET agg_dirty = 1 WHERE id = NEW.artist_id AND agg_dirty = 0;
+  END;
+  CREATE TRIGGER track_artists_ad_agg AFTER DELETE ON track_artists BEGIN
+    UPDATE artists SET agg_dirty = 1 WHERE id = OLD.artist_id AND agg_dirty = 0;
+  END;
+  CREATE TRIGGER album_artists_ai_agg AFTER INSERT ON album_artists BEGIN
+    UPDATE artists SET agg_dirty = 1 WHERE id = NEW.artist_id AND agg_dirty = 0;
+  END;
+  CREATE TRIGGER album_artists_ad_agg AFTER DELETE ON album_artists BEGIN
+    UPDATE artists SET agg_dirty = 1 WHERE id = OLD.artist_id AND agg_dirty = 0;
+  END;
+  -- An album credit is one row per (album, artist, role); the scanners
+  -- upsert its spelling, so a spelling change re-votes.
+  CREATE TRIGGER album_artists_au_agg AFTER UPDATE OF tag_name ON album_artists BEGIN
+    UPDATE artists SET agg_dirty = 1 WHERE id = NEW.artist_id AND agg_dirty = 0;
+  END;
+
+  -- Writers that omit the key (test fixtures) get lower(trim(name)) — an
+  -- ASCII-only approximation of nameKey(); every scanner/server writer
+  -- sets the real key itself, and probes by exact name as well as by key
+  -- so a row keyed here is found rather than re-inserted (artists.name is
+  -- UNIQUE). Keeps the UNIQUE key index effective for every row instead of
+  -- admitting NULLs. order_name is left to the refresh.
+  CREATE TRIGGER artists_ai_key AFTER INSERT ON artists WHEN NEW.name_key IS NULL BEGIN
+    UPDATE artists SET name_key = lower(trim(NEW.name)) WHERE id = NEW.id;
+  END;
+
+  -- The refresh picks dirty rows by this flag; partial, so it holds only
+  -- the (few) flagged rows instead of one entry per artist.
+  CREATE INDEX IF NOT EXISTS idx_artists_agg_dirty ON artists(agg_dirty) WHERE agg_dirty = 1;
+`;
+
+// V72 js hook — runs inside the version's transaction after SCHEMA_V72.
+function mergeArtistInto(db, survivorId, loserId) {
+  db.prepare('UPDATE tracks SET artist_id = ? WHERE artist_id = ?').run(survivorId, loserId);
+  for (const table of ['track_artists', 'album_artists']) {
+    const parent = table === 'track_artists' ? 'track_id' : 'album_id';
+    db.prepare(`
+      INSERT OR IGNORE INTO ${table} (${parent}, artist_id, role, position, tag_name)
+      SELECT ${parent}, ?, role, position, tag_name FROM ${table} WHERE artist_id = ?`).run(survivorId, loserId);
+    db.prepare(`DELETE FROM ${table} WHERE artist_id = ?`).run(loserId);
+  }
+  db.prepare(`
+    INSERT INTO user_artist_stars (user_id, artist_id, starred_at)
+    SELECT user_id, ?, starred_at FROM user_artist_stars WHERE artist_id = ?
+    ON CONFLICT(user_id, artist_id) DO UPDATE SET
+      starred_at = MIN(user_artist_stars.starred_at, excluded.starred_at)`).run(survivorId, loserId);
+  db.prepare('DELETE FROM user_artist_stars WHERE artist_id = ?').run(loserId);
+  db.prepare(`
+    INSERT OR IGNORE INTO artist_art (artist_id, art_id, source, picture_type, position)
+    SELECT ?, art_id, source, picture_type, position FROM artist_art WHERE artist_id = ?`).run(survivorId, loserId);
+  db.prepare('DELETE FROM artist_art WHERE artist_id = ?').run(loserId);
+
+  // Albums credited to the loser as primary album artist: a `name:` key
+  // embeds that id, so re-key onto the survivor — and merge when the
+  // survivor already has an album of that exact name.
+  const setAlbum = db.prepare('UPDATE albums SET artist_id = ?, album_key = ? WHERE id = ?');
+  const setArtist = db.prepare('UPDATE albums SET artist_id = ? WHERE id = ?');
+  const byKey = db.prepare('SELECT id FROM albums WHERE album_key = ?');
+  for (const al of db.prepare('SELECT id, name, album_key FROM albums WHERE artist_id = ?').all(loserId)) {
+    if (al.album_key && al.album_key.startsWith('name:')) {
+      const newKey = albumKey({ name: al.name, artistId: survivorId });
+      const dup = byKey.get(newKey);
+      if (dup) { mergeAlbumInto(db, dup.id, al.id); }
+      else { setAlbum.run(survivorId, newKey, al.id); }
+    } else {
+      setArtist.run(survivorId, al.id);
+    }
+  }
+
+  db.prepare(`
+    UPDATE artists SET
+      sort_name     = COALESCE(sort_name,     (SELECT sort_name     FROM artists WHERE id = ?1)),
+      mbz_artist_id = COALESCE(mbz_artist_id, (SELECT mbz_artist_id FROM artists WHERE id = ?1)),
+      image_source  = CASE WHEN image_file IS NULL
+                        THEN (SELECT image_source FROM artists WHERE id = ?1) ELSE image_source END,
+      image_file    = COALESCE(image_file,    (SELECT image_file    FROM artists WHERE id = ?1))
+    WHERE id = ?2`).run(loserId, survivorId);
+  // artists_ad_fts drops the loser's fts_artists row; every child was
+  // re-pointed above, so no FK action has anything left to touch.
+  db.prepare('DELETE FROM artists WHERE id = ?').run(loserId);
+}
+
+export function migrateV72MergeArtists(db) {
+  const rows = db.prepare('SELECT id, name FROM artists ORDER BY id').all();
+  const groups = new Map();
+  for (const r of rows) {
+    const key = nameKey(r.name);
+    if (!groups.has(key)) { groups.set(key, []); }
+    groups.get(key).push(r);
+  }
+  // Credit-row count, computed only for the (few) rows that collide.
+  const refsStmt = db.prepare(`
+    SELECT (SELECT COUNT(*) FROM track_artists WHERE artist_id = ?1)
+         + (SELECT COUNT(*) FROM album_artists WHERE artist_id = ?1) AS refs`);
+  for (const members of groups.values()) {
+    if (members.length < 2) { continue; }
+    // Survivor = most credit rows, then lowest id (rows arrive id-ordered;
+    // the sort is stable). The id is all that is at stake — the display
+    // name is the credits' consensus either way.
+    for (const m of members) { m.refs = refsStmt.get(m.id).refs; }
+    members.sort((a, b) => b.refs - a.refs || a.id - b.id);
+    const [survivor, ...losers] = members;
+    for (const loser of losers) { mergeArtistInto(db, survivor.id, loser.id); }
+  }
+
+  const setKeys = db.prepare('UPDATE artists SET name_key = ?, order_name = ? WHERE id = ?');
+  for (const r of db.prepare('SELECT id, name, sort_name FROM artists').all()) {
+    setKeys.run(nameKey(r.name), orderName(r.name, r.sort_name), r.id);
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_artists_key ON artists(name_key)');
+
+  // Counts derivable now; the display name stays as stored (every seeded
+  // tag_name equals it, so the refresh would pick it anyway) until real
+  // spellings arrive with the rescan.
+  db.exec(`
+    UPDATE artists SET track_count = s.n
+      FROM (SELECT artist_id, COUNT(DISTINCT track_id) AS n FROM track_artists GROUP BY artist_id) AS s
+     WHERE s.artist_id = artists.id;
+    UPDATE artists SET album_count = s.n
+      FROM (SELECT artist_id, COUNT(DISTINCT album_id) AS n FROM album_artists GROUP BY artist_id) AS s
+     WHERE s.artist_id = artists.id;
+    UPDATE artists SET agg_dirty = 0`);
+  // Albums merged above were flagged by tracks_au_agg; give them their range
+  // now so the API's year match is right before the rescan.
+  backfillAlbumAggregates(db, { onlyDirty: true });
+}
+
+// ── V73: credit roles + the track's artist display string ───────────────────
+//
+// PR 3 of the artist series (after V71 album identity and V72 artist
+// identity). Two things the scanners now write, both from tags:
+//
+// - `tracks.artist_display`: the ARTIST tag as written — "A feat. B", or the
+//   plural values of a multi-valued tag joined with ", ". `tracks.artist_id`
+//   stays the primary artist; the API surfaces the string as
+//   `metadata['artist-display']` (metadata.artist is unchanged).
+// - track_artists rows with role 'composer' / 'conductor' / 'remixer' /
+//   'lyricist' (from TCOM / TPE3 / TPE4 / TEXT and the Vorbis / MP4
+//   equivalents), position in tag order, tag_name as usual. 'main' /
+//   'featured' remain the performer roles; album_artists stays album
+//   credits only. Read paths that mean "this artist's songs / albums" keep
+//   to the performer roles unless a request widens them (`roles` /
+//   `include` params) — a composer credit must not turn into an album on
+//   the composer's artist page unasked.
+//
+// Split rules changed with it (src/db/artist-extraction.js): a tag with two
+// or more values is never delimiter-split; a single value is, except the
+// names in scanOptions.artistSplitExceptions. No table rebuild, no hook.
+// rescanRequired: every new value comes from tags.
+export const SCHEMA_V73 = `
+  ALTER TABLE tracks ADD COLUMN artist_display TEXT;
+`;
+
+// V74: the discovery plug-in system's persistence (src/discovery-plugins/).
+//
+//   discovery_plugin_jobs — one row per thing a plug-in was asked to DO with
+//   a recommendation (acquire a file, hand it off to an external account).
+//   State machine queued → running → done | failed | cancelled, driven by
+//   the in-process runner (src/discovery-plugins/jobs.js), NOT the serial
+//   enrichment task queue: these are user-initiated, cancellable, and run
+//   concurrently under per-plug-in budgets. `rec_key` is
+//   recommendationKey() (MBID-first, else a normalised text digest) and the
+//   partial unique index keeps ONE live job per (plugin, recommendation) so
+//   the same song offered by several peers is fetched once. `recommendation`
+//   and `result` are JSON; timestamps are ms epochs.
+//
+//   user_settings — a generic per-user key/value store, namespaced, so a
+//   plug-in that needs a user's token (ListenBrainz, Spotify) does not grow
+//   a column on `users` the way lastfm_user/lastfm_password did (and the
+//   removed listenbrainz_token, V69). `secret` rows are never returned to a
+//   client in full. JSON-encoded values.
+//
+//   users.allow_discovery_jobs — the per-user half of the acquisition gate
+//   (config.discoveryJobs.enabledFor = 'whitelist'), mirroring
+//   users.allow_torrent (V37).
+export const SCHEMA_V74 = `
+  CREATE TABLE IF NOT EXISTS discovery_plugin_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plugin TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    rec_key TEXT NOT NULL,
+    recommendation TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued',
+    progress REAL,
+    status_text TEXT,
+    result TEXT,
+    error TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_discovery_plugin_jobs_state
+    ON discovery_plugin_jobs(state, created_at);
+  CREATE INDEX IF NOT EXISTS idx_discovery_plugin_jobs_user
+    ON discovery_plugin_jobs(user_id, created_at);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_discovery_plugin_jobs_live
+    ON discovery_plugin_jobs(plugin, rec_key) WHERE state IN ('queued', 'running');
+
+  CREATE TABLE IF NOT EXISTS user_settings (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    namespace TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT,
+    secret INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, namespace, key)
+  );
+
+  ALTER TABLE users ADD COLUMN allow_discovery_jobs INTEGER NOT NULL DEFAULT 0;
+`;
+
+// V75: plugin_downloads — the record of every song a discovery plug-in (or
+// the Youtube DL route) brought into a library: which plug-in, for whom
+// (user_id, NULL once the account is gone or for the anonymous account),
+// from where (`origin`: the YouTube URL, the peer's name), filed where
+// (vpath + filepath, the track row's own spelling), the file hash and the
+// tags as filed, when, and when and by whom it was removed. Its own table
+// because the track row is rewritten from the file's tags by every rescan
+// (a byte-for-byte copy carries no provenance marker) and the job row is
+// pruned; a removed record stays as history. One LIVE record per path: a
+// new download at a path an earlier one once had retires the earlier
+// record (src/db/plugin-downloads.js record()).
+export const SCHEMA_V75 = `
+  CREATE TABLE IF NOT EXISTS plugin_downloads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plugin TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    job_id INTEGER,
+    vpath TEXT NOT NULL,
+    filepath TEXT NOT NULL,
+    file_hash TEXT,
+    origin TEXT,
+    title TEXT,
+    artist TEXT,
+    album TEXT,
+    bytes INTEGER,
+    downloaded_at INTEGER NOT NULL,
+    removed_at INTEGER,
+    removed_by INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_plugin_downloads_live
+    ON plugin_downloads(vpath, filepath) WHERE removed_at IS NULL;
+  CREATE INDEX IF NOT EXISTS idx_plugin_downloads_user
+    ON plugin_downloads(user_id, downloaded_at);
+  CREATE INDEX IF NOT EXISTS idx_plugin_downloads_hash
+    ON plugin_downloads(file_hash);
+`;
+
+// V76: discovery_plugin_jobs.params — what the job was started with beyond
+// the recommendation, as JSON: { choice: { url } } when the caller picked
+// an upload from the plug-in's lookup instead of leaving the search to the
+// job. NULL for every job so far (and for a plain start).
+export const SCHEMA_V76 = `
+  ALTER TABLE discovery_plugin_jobs ADD COLUMN params TEXT;
+`;
+
+// V77: federation_keys.allow_copies — whether the server holding this key
+// may COPY files into its own library (its discovery copy plug-in says so
+// with an X-mStream-Purpose: copy header; api/federation-limits.js answers
+// 403 when the switch is off). Playback is untouched. On by default: a copy
+// costs the same bytes as a play, and the key's caps still apply.
+export const SCHEMA_V77 = `
+  ALTER TABLE federation_keys ADD COLUMN allow_copies INTEGER NOT NULL DEFAULT 1;
+`;
+
+// V78: audio_analysis_lookups keeps what essentia MEASURED for the audio
+// (bpm, musical_key: the usable values of the last 'analyzed' attempt; a
+// value an attempt could not resolve keeps an earlier one). Never a tag value.
+//
+// Why: the scanners write the file's tags over the track row on every
+// re-parse (tag edit, touch, force rescan, every rescanRequired epoch).
+// Their UPSERT keeps a row whose values are all essentia's (bpm_source =
+// 'essentia', same audio), but one provenance column covers two values, so
+// on a mixed row (a tag BPM, an analysed key) and on a moved file's new row
+// the analysed half comes back NULL, and the 'analyzed' row's 90-day
+// cooldown then hid the track from the pass that could repair it. The
+// worker now copies ledger values back onto NULL tracks at the start of
+// every pass (no decode), and an 'analyzed' row WITHOUT values (a pre-V78
+// row this seed could not fill) no longer holds its track off the work list
+// (src/db/audio-analysis-lib.js). The ledger still stays behind on a
+// content change (hash-migration.js): values measured on other audio must
+// not follow a path.
+//
+// The seed copies values only from tracks that provably carry essentia's:
+// bpm_source = 'essentia' is set only when the file had neither tag, and the
+// UPSERT gives 'essentia' up as soon as the file supplies one. A 'tag' row is
+// never a source: a tag value in the ledger would come back after the user
+// removed the tag. Every outcome is seeded, since a 'lowconf' / 'error'
+// retry of a half-analysed track still describes the values of the earlier
+// attempt. Rows the seed cannot fill stay value-less (the legacy rule).
+//
+// NOT rescanRequired, and no scanner contract bump: the scanners never read
+// or write these columns (the hash re-key moves the whole row).
+export const SCHEMA_V78 = `
+  ALTER TABLE audio_analysis_lookups ADD COLUMN bpm INTEGER;
+  ALTER TABLE audio_analysis_lookups ADD COLUMN musical_key TEXT;
+  UPDATE audio_analysis_lookups
+     SET bpm = (SELECT MAX(t.bpm) FROM tracks t
+                 WHERE t.bpm_source = 'essentia'
+                   AND (t.audio_hash = audio_analysis_lookups.audio_hash
+                        OR (t.audio_hash IS NULL AND t.file_hash = audio_analysis_lookups.audio_hash))),
+         musical_key = (SELECT MAX(t.musical_key) FROM tracks t
+                 WHERE t.bpm_source = 'essentia'
+                   AND (t.audio_hash = audio_analysis_lookups.audio_hash
+                        OR (t.audio_hash IS NULL AND t.file_hash = audio_analysis_lookups.audio_hash)));
+`;
+
+// ── Genre provenance — model-generated genres ───────────────────────────────
+//
+// track_genres.source records where a genre link came from:
+//   'tag'   — file tags, written by the scanners. The column DEFAULT, so
+//             neither scanner needs changing: their INSERTs keep working
+//             and land as tag-sourced rows.
+//   'model' — the discovery embedding model's style predictions
+//             (discovery_tracks.genre_tags), written by the reconcile in
+//             src/db/genre-sync.js.
+// The (track_id, genre_id) primary key is unchanged — a genre links once
+// per track, and tag wins on collision (the sync only INSERT OR IGNOREs).
+//
+// genres.parent carries the model taxonomy's parent for style-level rows
+// ("Synthwave" → "Electronic", from the Discogs "Genre---Style" tag
+// format). Tag-sourced genres keep NULL; a tag genre whose name collides
+// with a model style simply gains its parent (backfill-only — the sync
+// never overwrites a non-NULL parent).
+export const SCHEMA_V79 = `
+  ALTER TABLE track_genres ADD COLUMN source TEXT NOT NULL DEFAULT 'tag';
+  ALTER TABLE genres ADD COLUMN parent TEXT;
+`;
+
+// ── Model moods ─────────────────────────────────────────────────────────────
+//
+// One row per analysed track: the discovery model's mood/character head
+// scores, 0–1 (the probability of the trait — "relaxed ≥ 0.7" reads as
+// "the model is fairly sure this is relaxed"). The truth lives in
+// discovery.db (discovery_tracks.mood_scores, keyed by audio hash); this
+// table is its per-track mirror, written only by the reconcile in
+// src/db/mood-sync.js, so filters can JOIN it like any library table.
+// Its own table, not columns on tracks: the scanners rewrite track rows
+// and know nothing of it, and a deleted track takes its row along.
+// Columns are the head keys of discovery-features-lib.js's effnet spec —
+// a head added there needs a column here.
+export const SCHEMA_V80 = `
+  CREATE TABLE IF NOT EXISTS track_moods (
+    track_id     INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    danceable    REAL,
+    happy        REAL,
+    sad          REAL,
+    relaxed      REAL,
+    aggressive   REAL,
+    party        REAL,
+    acoustic     REAL,
+    instrumental REAL
+  );
+`;
+
 export const MIGRATIONS = [
   { version: 1,  sql: SCHEMA_V1  },
   { version: 2,  sql: SCHEMA_V2  },
@@ -2600,7 +3486,7 @@ export const MIGRATIONS = [
   // Subsonic-specific password storage so token-auth Subsonic clients
   // can connect. Main PBKDF2 password unchanged. NULL default keeps
   // existing behavior for anyone who hasn't set a Subsonic password.
-  // See SCHEMA_V35 for the design rationale.
+  // See SCHEMA_V35 for the design rationale; V68 drops the column again.
   { version: 35, sql: SCHEMA_V35 },
   // V36 adds tracks.source — open-enum provenance label. The ytdl
   // handler writes 'ytdl' on insert; the scanner backfills from a
@@ -2753,4 +3639,65 @@ export const MIGRATIONS = [
   // V65 indexes play_events(user_id, started_at) for the wrapped-stats
   // period windows. Index-only, no rescan. See SCHEMA_V65.
   { version: 65, sql: SCHEMA_V65 },
+  // V66 is a rescan marker with no schema change: rust-parser now reads
+  // track/disc numbers written as "N/total" in Vorbis DISCNUMBER and RIFF
+  // INFO, and only a re-parse can backfill the NULLs older builds left.
+  // See SCHEMA_V66.
+  { version: 66, sql: SCHEMA_V66, rescanRequired: true },
+  // V67 adds the federation_requests table — in-network federation
+  // requests over the discovery DM transport. Pure new table + index, no
+  // rescan. See SCHEMA_V67.
+  { version: 67, sql: SCHEMA_V67 },
+  // V68 drops users.subsonic_password_encrypted — the Subsonic API and
+  // every reader of the column are gone, and the config key that could
+  // decrypt it is stripped on boot. Plain DROP COLUMN, no rescan. See
+  // SCHEMA_V68.
+  { version: 68, sql: SCHEMA_V68 },
+  // V69 drops the velvet-only tables + users.listenbrainz_token. Pure
+  // DROP TABLE / DROP COLUMN, no rescan. See SCHEMA_V69.
+  { version: 69, sql: SCHEMA_V69 },
+  // Stats API v2 tables — see SCHEMA_V70.
+  { version: 70, sql: SCHEMA_V70 },
+  // V71 re-keys albums (MBID first, else exact name + album artist — year
+  // is no longer identity) and turns year / count / duration / compilation
+  // / album_artist into scan-end consensus values. Table rebuild + js hook
+  // (per-year fragments merged into their survivor, UNIQUE key index,
+  // aggregate back-fill). rescanRequired: every track must re-key onto the
+  // new identity (MBID rows) and replace the copied tag_* consensus inputs
+  // with tag truth. See SCHEMA_V71.
+  { version: 71, sql: SCHEMA_V71, js: migrateV71MergeAlbumFragments, rescanRequired: true },
+  // V72 gives artists a normalised identity key (name_key), merges rows
+  // that only differed in case / quote style, seeds the per-credit raw
+  // spellings the display-name consensus reads, and adds the dirty-marking
+  // triggers + the fixture key-fill trigger. ADD COLUMN only + js hook.
+  // rescanRequired: spellings, ARTISTSORT and MusicBrainz artist ids come
+  // from tags. See SCHEMA_V72.
+  { version: 72, sql: SCHEMA_V72, js: migrateV72MergeArtists, rescanRequired: true },
+  // V73 — tracks.artist_display + credit roles in track_artists. ADD COLUMN
+  // only. rescanRequired: display strings and roles come from tags. See
+  // SCHEMA_V73.
+  { version: 73, sql: SCHEMA_V73, rescanRequired: true },
+  // V74 — discovery plug-in jobs + user_settings + users.allow_discovery_jobs.
+  // New tables and an ADD COLUMN; nothing comes from tags. See SCHEMA_V74.
+  { version: 74, sql: SCHEMA_V74 },
+  // V75 — plugin_downloads, the record of what the discovery plug-ins (and
+  // the Youtube DL route) brought into the library. A new table; nothing
+  // comes from tags. See SCHEMA_V75.
+  { version: 75, sql: SCHEMA_V75 },
+  // V76 — a nullable column on the jobs table. See SCHEMA_V76.
+  { version: 76, sql: SCHEMA_V76 },
+  // V77 — a switch on the key row. See SCHEMA_V77.
+  { version: 77, sql: SCHEMA_V77 },
+  // V78 — the essentia ledger keeps the measured bpm / key, seeded from
+  // analysis-sourced tracks. Not rescanRequired; the scanner contract is
+  // unchanged. See SCHEMA_V78.
+  { version: 78, sql: SCHEMA_V78 },
+  // V79: genre provenance (track_genres.source + genres.parent) for
+  // model-generated genres. Pure column adds with defaults — existing
+  // rows become 'tag'-sourced, no rescan, no scanner contract bump (the
+  // scanners name their track_genres columns). See SCHEMA_V79.
+  { version: 79, sql: SCHEMA_V79 },
+  // V80: track_moods, the per-track mirror of the discovery model's mood
+  // scores. A new table; nothing comes from tags. See SCHEMA_V80.
+  { version: 80, sql: SCHEMA_V80 },
 ];

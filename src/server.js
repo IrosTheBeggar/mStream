@@ -1,7 +1,6 @@
 import winston from 'winston';
 import express from 'express';
 import fs from 'fs';
-import path from 'path';
 import Joi from 'joi';
 import cookieParser from 'cookie-parser';
 import { compression } from './util/compression.js';
@@ -11,11 +10,16 @@ import https from 'https';
 import net from 'net';
 import crypto from 'crypto';
 import { dataRoot, usingFallbackDataRoot } from './util/esm-helpers.js';
+import { installedPlayerPath, playerLoadableHere } from './util/mstream-player-bootstrap.js';
 
 import * as dbApi from './api/db.js';
+import * as syncApi from './api/sync.js';
+import * as statsApi from './api/stats.js';
+import { startRetentionSweep, stopRetentionSweep } from './stats/retention.js';
 import * as discoveryApi from './api/discovery.js';
 import * as searchApi from './api/search.js';
 import * as randomApi from './api/random.js';
+import * as flowApi from './api/flow.js';
 import * as playlistApi from './api/playlist.js';
 import * as authApi from './api/auth.js';
 import * as fileExplorerApi from './api/file-explorer.js';
@@ -24,6 +28,16 @@ import * as adminApi from './api/admin.js';
 import * as irohApi from './api/iroh.js';
 import * as discoveryP2pApi from './api/discovery-p2p.js';
 import * as discoveryFederationApi from './api/discovery-federation.js';
+import * as discoveryPluginsApi from './api/discovery-plugins.js';
+import * as discoveryPluginJobsApi from './api/discovery-plugin-jobs.js';
+import * as discoveryPluginJobs from './discovery-plugins/jobs.js';
+import * as discoveryPlugins from './discovery-plugins/index.js';
+import * as ytDlpBootstrap from './util/yt-dlp-bootstrap.js';
+import * as discoveryRetention from './discovery-plugins/retention.js';
+import * as discoveryCollectionApi from './api/discovery-collection.js';
+import * as discoveryDownloadsApi from './api/discovery-downloads.js';
+import * as discoveryOwnedApi from './api/discovery-owned.js';
+import * as discoveryTasteApi from './api/discovery-taste.js';
 import * as remoteApi from './api/remote.js';
 import * as sharedApi from './api/shared.js';
 import * as scrobblerApi from './api/scrobbler.js';
@@ -34,7 +48,9 @@ import * as dbManager from './db/manager.js';
 import * as discoveryDb from './db/discovery-db.js';
 import { reapOrphanedScanner } from './db/scan-pidfile.js';
 // scanner.js removed — parser now writes directly to SQLite
+import * as serverInfoApi from './api/server-info.js';
 import * as federationApi from './api/federation.js';
+import * as federationBrowseApi from './api/federation-browse.js';
 import * as federationDiscoveryApi from './api/federation-discovery.js';
 import * as federationLimitsApi from './api/federation-limits.js';
 import * as federationStreamApi from './api/federation-stream.js';
@@ -44,11 +60,8 @@ import * as dlnaApi from './api/dlna.js';
 import * as dlnaSsdp from './dlna/ssdp.js';
 import * as dlnaServer from './dlna/dlna-server.js';
 import * as mdns from './discovery/mdns.js';
-import * as subsonicApi from './api/subsonic/index.js';
-import * as subsonicServer from './subsonic/subsonic-server.js';
-import * as userApiKeysApi from './api/user-api-keys.js';
-import * as userSubsonicPasswordApi from './api/user-subsonic-password.js';
 import * as serverPlaybackApi from './api/server-playback.js';
+import * as serverAudio from './state/server-audio.js';
 import * as albumArtApi from './api/album-art.js';
 import * as waveformApi from './api/waveform.js';
 import * as scanApi from './api/scan.js';
@@ -56,12 +69,19 @@ import * as lyricsApi from './api/lyrics.js';
 import * as lyricsLrclib from './api/lyrics-cache.js';
 import * as backupApi from './api/backup.js';
 import * as backupManager from './backup/manager.js';
-// Velvet UI modules — dynamically imported only when ui='velvet' is active
-import WebError from './util/web-error.js';
+import { classifyError } from './util/web-error.js';
 import { isAdminAllowed } from './util/admin-network.js';
+import { listenBridge, localSocketPath } from './util/bridge-listener.js';
+import { setBridgeTarget, setBridgeFallback } from './state/iroh-common.js';
+import { settleWithin } from './util/async.js';
+import { collapseOuterSlashes, hasExtraOuterSlashes } from './util/collapse-slashes.js';
+import { isPlainPath } from './util/plain-path.js';
+import { addressForLog, plainForLog } from './util/log-text.js';
 import { writeJsonAtomic, completedWrites } from './util/atomic-json.js';
+import * as adminUtil from './util/admin.js';
+import * as updateCheck from './util/update-check.js';
+import * as bootWatchdog from './util/boot-watchdog.js';
 
-import packageJson from '../package.json' with { type: 'json' };
 
 let mstream;
 let server;
@@ -74,7 +94,12 @@ let server;
 // never comes back. 'connection' fires on both runtimes, so this does. The set
 // lives as long as the listening socket does (it is NOT per serveIt(): a
 // same-bind reboot keeps the socket and swaps only the app — see below).
+// Connections to the bridge listener join it too: a phone streaming over
+// Quick Connect is as busy as one on the LAN.
 let liveSockets = new Set();
+// The loopback listener Quick Connect and federation bridge to, as a promise
+// (see bridgeTarget): null until either first starts.
+let bridgeListening = null;
 // Identity of the CURRENT listener: { port, address, ssl, fingerprint }. Set
 // once a listen succeeds; reboot() hands it to the re-serve as `relisten` so
 // serveIt() can tell "same socket, keep it" from "bind changed, recycle it".
@@ -97,6 +122,14 @@ let rebootInFlight = false;
 // just cost another tunnel/listener cycle.
 let rebootPending = false;
 let configWritesAtRead = 0;
+// Set by onListening's lazy import; update-check's idle test reads it (null
+// = "not fully booted yet", which idle() treats as busy — auto-apply never
+// fires into a half-started server).
+let taskQueueMod = null;
+// When a request last touched this server (the auto-update idle gate's
+// quiet-window clock — see the middleware that maintains it). Module scope
+// on purpose: a soft reboot() must not reset a user's recency to zero.
+let lastUserRequestAt = Date.now();
 // Bumped by every reboot(); each request tags its socket with the generation
 // serving it, so reboot()'s grace-period sweep can tell "still busy with an
 // OLD-app response" (destroy: that handler must not live on) from "idle
@@ -126,6 +159,54 @@ function rebootStub(req, res) {
   res.setHeader('Retry-After', '1');
   res.setHeader('Connection', 'close');
   res.end('mStream is restarting');
+}
+
+function trackBridgeSocket(socket) {
+  const set = liveSockets;
+  set.add(socket);
+  socket.on('close', () => set.delete(socket));
+}
+
+// The iroh endpoints' bridge target (iroh-common setBridgeTarget). The first
+// start() of either opens the bridge listener (util/bridge-listener.js): a
+// server using neither never listens on loopback for them, and the public
+// listener has its port by then, so the ephemeral one cannot take it first.
+// It stays for the process, forwarding to whatever `server` is, so reboots
+// keep it. If it cannot listen, the endpoints fall back to the public port,
+// which only a plain-HTTP server listening on loopback answers, and the next
+// start() tries again.
+function bridgeTarget() {
+  if (!bridgeListening) {
+    bridgeListening = listenBridge({ publicServer: () => server, onConnection: trackBridgeSocket, whileDown: rebootStub }).then((srv) => {
+      winston.info(`[iroh] bridge listener 127.0.0.1:${srv.address().port}`);
+      return srv;
+    }, (err) => {
+      bridgeListening = null;
+      winston.error(`[iroh] bridge listener could not start (${err.code || err.message}) — Quick Connect and federation fall back to port ${config.program.port}, where the tunnel client's __lt parameter is not dropped`);
+      return null;
+    });
+  }
+  return bridgeListening.then((srv) => ({ targetHost: '127.0.0.1', targetPort: srv ? srv.address().port : config.program.port }));
+}
+
+// The local-socket fallback (iroh-common setBridgeFallback): the same
+// listener on a named pipe or a socket file, opened the first time a
+// loopback connect is refused, for a machine where something resets
+// loopback TCP. Kept for the process like the loopback one.
+let bridgeSocketListening = null;
+function bridgeFallback() {
+  if (!bridgeSocketListening) {
+    const sockPath = localSocketPath();
+    bridgeSocketListening = listenBridge({ publicServer: () => server, onConnection: trackBridgeSocket, whileDown: rebootStub, path: sockPath }).then(() => {
+      winston.info(`[iroh] local socket bridge listener ${sockPath}`);
+      return { targetPath: sockPath };
+    }, (err) => {
+      bridgeSocketListening = null;
+      winston.error(`[iroh] local socket bridge listener could not start at ${sockPath} (${err.code || err.message})`);
+      return null;
+    });
+  }
+  return bridgeSocketListening;
 }
 
 // Put a rejected bind change back: the previous port/address into the config
@@ -165,7 +246,7 @@ function sameBind(a, b) {
 // on Windows, a listen socket is a kernel object shared with every child that
 // inherited a handle to it, and under Bun <= 1.3.14 EVERY spawned child does
 // (uSockets created inheritable handles; fixed upstream in oven-sh/bun#36938,
-// unreleased as of Aug 2026). So close() in the parent releases nothing while a
+// first released in Bun 1.4.0). So close() in the parent releases nothing while a
 // scanner, transcode, ffmpeg download or enrichment worker is alive — the port
 // stays LISTENING (and even completes TCP handshakes that then hang) until the
 // last such child exits, which for a scan or a backfill can be an hour. A
@@ -204,9 +285,14 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     // (Desktop-launch users see the launcher's own boot-failure dialog; this
     // message is what its server log carries.)
     const denied = err.code === 'EROFS' || err.code === 'EACCES' || err.code === 'EPERM';
+    // EJSONPARSE (util/atomic-json.js readJsonFile): the config file itself
+    // is broken JSON — say so with the path, don't bury it under the generic
+    // validate line (a hand-edited config on Windows is the common case).
     winston.error(denied
       ? `mStream could not start — it can't write to ${configFile}: the location is read-only or permission was denied (${err.message})`
-      : 'Failed to validate config file', { stack: err });
+      : err.code === 'EJSONPARSE'
+        ? `mStream could not start — config file ${err.message}`
+        : 'Failed to validate config file', { stack: err });
     process.exit(1);
   }
 
@@ -352,6 +438,22 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     );
     next();
   });
+  // Activity clock for auto-update's idle gate (update-check.js): an auto
+  // restart must wait out a QUIET window, not just "no bytes in flight" —
+  // an actively browsing user has no in-flight response at most instants.
+  // Every request refreshes the clock EXCEPT the admin card's own
+  // update-status poll (GET /api/v1/admin/update, every 5s while the About
+  // page is open): the surface that DISPLAYS an update must never be the
+  // reason it cannot apply. An idle player tab makes no periodic requests
+  // (the jukebox and server-audio polls only run while those modes are in
+  // use — which genuinely is activity), so an open-but-abandoned tab goes
+  // quiet on its own.
+  mstream.use((req, res, next) => {
+    if (!(req.method === 'GET' && req.path === '/api/v1/admin/update')) {
+      lastUserRequestAt = Date.now();
+    }
+    next();
+  });
   // Trust Proxy
   if (config.program.trustProxy) {
     mstream.set("trust proxy", true);
@@ -367,6 +469,26 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // Setup DB
   dbManager.initDB();
 
+  // Backfill the one-time onboarding marker for installs that predate it:
+  // any library or any user means this server was set up long ago, and the
+  // flag's absence must not greet an upgrader (or a config restored beside
+  // an existing database) with first-run behavior. Best-effort — a
+  // read-only config just means the boot log re-invites, which is noise,
+  // not damage.
+  if (!config.program.setupComplete
+      && (dbManager.getAllLibraries().length > 0 || dbManager.getAllUsers().length > 0)) {
+    // Awaited on purpose: the launcher reads the flag from the config file
+    // when its health probe reports the server up, and an upgrader's very
+    // first boot of a flag-aware build must have the backfill ON DISK
+    // before listen — a fire-and-forget write raced that read, and losing
+    // it would greet a years-old install with the first-run wizard.
+    try {
+      await adminUtil.markSetupComplete();
+    } catch (err) {
+      winston.warn(`could not backfill setupComplete: ${err.message}`);
+    }
+  }
+
   // The separate music-discovery DB opens at boot only when collection is
   // enabled (the admin toggle initializes it on demand otherwise). Failure
   // here is deliberately non-fatal, unlike initDB(): discovery data is an
@@ -378,21 +500,24 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     } catch (err) {
       winston.error(`discovery DB failed to initialize — discovery data collection disabled this boot: ${err.message}`);
     }
+  } else {
+    // Closed this boot, but a worker may still open an existing file: give
+    // it this directory's journal mode while the server is its only user.
+    discoveryDb.settleDiscoveryJournalMode();
   }
 
   // remove trailing slashes, needed for relative URLs on the webapp
   mstream.get('{*path}', (req, res, next) => {
-    // check if theres more than one slash at the end of the URL
-    if (req.path.endsWith('//')) {
-      // find all trailing slashes at the end of the url
-      const matchEnd = req.path.match(/(\/)+$/g);
-      const queryString =
-        req.url.match(/(\?.*)/g) === null ? '' : req.url.match(/(\?.*)/g);
-      // redirect to a more sane URL
-      return res.redirect(
-        302,
-        req.path.slice(0, (matchEnd[0].length - 1) * -1) + queryString
-      );
+    // check if theres more than one slash at the end of the URL, or at the
+    // start of it: the routes and folders below are matched against a path
+    // that begins with one
+    if (hasExtraOuterSlashes(req.path)) {
+      // the query string goes along as it came
+      const queryStart = req.url.indexOf('?');
+      const queryString = queryStart === -1 ? '' : req.url.slice(queryStart);
+      // redirect to a more sane URL: the same path without the extra
+      // slashes, and always a path on this server (util/collapse-slashes.js)
+      return res.redirect(302, collapseOuterSlashes(req.path) + queryString);
     }
     next();
   });
@@ -455,15 +580,6 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       return next();
     }
 
-    // Velvet and the bundled Subsonic client both handle auth inside
-    // the SPA (Velvet shows an inline form; Refix submits creds via
-    // ping/getArtists on first nav). Skip the server-side /login
-    // redirect for those — let the SPA decide what to render.
-    // TODO: standardize login flow so all UIs handle auth the same way
-    if (config.program.ui === 'velvet' || config.program.ui === 'subsonic') {
-      return next();
-    }
-
     try {
       jwt.verify(req.cookies['x-access-token'], config.program.secret);
       next();
@@ -472,13 +588,21 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     }
   });
 
-  mstream.get('/login', (req, res, next) => {
-    // Velvet / Subsonic both own their login UI — a server-side hit on
-    // /login is meaningless for them, so redirect back to the SPA root.
-    if (config.program.ui === 'velvet' || config.program.ui === 'subsonic') {
-      return res.redirect(302, '/');
+  // The listening page (webapp/stats/): the signed-in user's own stats, so
+  // the same gate as the player — a session cookie, or public mode. No
+  // admin role and no IP gate: every account may see its own listening.
+  mstream.get('/stats', (req, res, next) => {
+    if (dbManager.getAllUsers().length === 0) {
+      return next();
     }
-
+    try {
+      jwt.verify(req.cookies['x-access-token'], config.program.secret);
+      next();
+    } catch (_err) {
+      return res.redirect(302, '/login');
+    }
+  });
+  mstream.get('/login', (req, res, next) => {
     if (dbManager.getAllUsers().length === 0) {
       return res.redirect(302, '..');
     }
@@ -491,59 +615,26 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     }
   });
 
-  // Server-remote route (must be before static middleware to intercept /server-remote)
-  serverPlaybackApi.setupBeforeAuth(mstream);
-
-  // Give access to public folder. Three supported UIs — default, velvet,
-  // and the bundled Subsonic web client (Airsonic Refix). Subsonic UI
-  // talks to our own /rest/* endpoints so nothing else needs wiring
-  // differently.
-  const webappDir = config.program.ui === 'velvet'
-    ? path.join(config.program.webAppDirectory, 'velvet')
-    : config.program.ui === 'subsonic'
-      ? path.join(config.program.webAppDirectory, 'subsonic')
-      : config.program.webAppDirectory;
-  mstream.use('/', express.static(webappDir));
-
-  // Subsonic-UI SPA fallback: the bundled client is a Vue SPA with
-  // history-mode routing (/servers, /albums, /artists, /playlists/...),
-  // so a reload of any route other than `/` must serve index.html and
-  // let the client-side router take over. Inserted right after the
-  // static middleware so it catches unmatched GETs BEFORE the mStream
-  // auth wall 401s them — the SPA handles its own auth by calling
-  // /rest/ping. Scoped to `ui === 'subsonic'` so the default and
-  // velvet UIs keep their 404 behaviour.
-  //
-  // Explicitly skip API namespaces so those fall through to their
-  // real handlers (and 404 properly when the method doesn't exist).
-  if (config.program.ui === 'subsonic') {
-    const SPA_SKIP = /^\/(rest|api|media|album-art|server-remote|shared|dlna)(\/|$)/;
-    const indexPath = path.join(webappDir, 'index.html');
-    // Read the shell once at boot — it's ~800B and never changes while
-    // the process is up.
-    const indexHtml = fs.readFileSync(indexPath, 'utf8');
-    mstream.get(/.*/, (req, res, next) => {
-      if (SPA_SKIP.test(req.path)) { return next(); }
-      // Request explicitly asks for a non-HTML resource — let it 404.
-      const accept = String(req.get('accept') || '');
-      if (accept && !accept.includes('text/html') && !accept.includes('*/*')) {
-        return next();
-      }
-      res.type('html').send(indexHtml);
-    });
-  }
+  // Give access to public folder. The admin gates above are matched against
+  // the path as it was written, and express.static reads the folder by the
+  // path decoded and resolved; for a plainly written path the two are the
+  // same (util/plain-path.js). So a caller the admin panel is closed to is
+  // given the folder for plain paths alone, and any other path of theirs
+  // goes on to the routes below. Asked quietly: most such paths are a music
+  // file's, on its way to /media, and nothing is being refused here.
+  const serveWebapp = express.static(config.program.webAppDirectory);
+  mstream.use('/', (req, res, next) => {
+    if (!isPlainPath(req.path) && (config.program.lockAdmin === true || !isAdminAllowed(req, { quiet: true }))) {
+      return next();
+    }
+    serveWebapp(req, res, next);
+  });
 
   // Public APIs
   remoteApi.setupBeforeAuth(mstream, server);
   await sharedApi.setupBeforeSecurity(mstream);
   // DLNA routes must be before the auth wall — only needed in same-port mode
   if (config.program.dlna.mode === 'same-port') { dlnaApi.setup(mstream); }
-
-  // Subsonic REST API — sits before the auth wall because it carries its own
-  // credentials (u/p query string or apiKey) and populates req.user itself.
-  // Only mount when configured for same-port; separate-port uses its own
-  // http.Server started in the post-boot hook below.
-  if (config.program.subsonic.mode === 'same-port') { subsonicApi.setup(mstream); }
 
   // Everything below this line requires authentication
   authApi.setup(mstream);
@@ -553,24 +644,56 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // responses it meters.
   federationLimitsApi.setup(mstream);
 
+  // GET /api/ — the layered server-info endpoint. Deliberately BEHIND the
+  // wall: tokenless requests on a users-server MUST 401 — third-party
+  // clients probe this to decide whether to show a login form. That 401
+  // is client-facing API surface, not an accident of ordering (see the
+  // header of api/server-info.js before ever moving this).
+  serverInfoApi.setup(mstream);
+
   adminApi.setup(mstream);
   irohApi.setup(mstream);
   discoveryApi.setup(mstream);
   discoveryP2pApi.setup(mstream);
   discoveryFederationApi.setup(mstream);
+  discoveryPluginsApi.setup(mstream);
+  discoveryPluginJobsApi.setup(mstream);
+  discoveryCollectionApi.setup(mstream);
+  discoveryDownloadsApi.setup(mstream);
+  discoveryOwnedApi.setup(mstream);
+  discoveryTasteApi.setup(mstream);
   dbApi.setup(mstream);
+  syncApi.setup(mstream);
+  statsApi.setup(mstream);
+  startRetentionSweep();
   searchApi.setup(mstream);
   randomApi.setup(mstream);
+  flowApi.setup(mstream);
   playlistApi.setup(mstream);
   downloadApi.setup(mstream);
   fileExplorerApi.setup(mstream);
   transcode.setup(mstream);
+  updateCheck.setup(mstream, {
+    // Idle = safe to restart into a staged update: no socket carrying an
+    // in-flight response (the same tagging reboot()'s drain sweep uses),
+    // no scan running, AND a quiet window since the last user request (the
+    // activity-clock middleware above) — in-flight alone misses an actively
+    // browsing user, who has no response in flight at most instants.
+    // Conservative before boot completes.
+    hasBusySockets: () => {
+      for (const s of liveSockets) { if (s._mstreamBusy) { return true; } }
+      return false;
+    },
+    isScanning: () => (taskQueueMod ? taskQueueMod.isScanning() : true),
+    msSinceActivity: () => Date.now() - lastUserRequestAt,
+  });
   scrobblerApi.setup(mstream);
   remoteApi.setupAfterAuth(mstream, server);
   sharedApi.setupAfterSecurity(mstream);
   federationApi.setup(mstream);
   federationDiscoveryApi.setup(mstream);
   federationStreamApi.setup(mstream);
+  federationBrowseApi.setup(mstream);
   ytdlApi.setup(mstream);
   torrentApi.setup(mstream);
   albumArtApi.setup(mstream);
@@ -589,45 +712,6 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   // and on reboot().
   backupManager.init();
   serverPlaybackApi.setup(mstream);
-  userApiKeysApi.setup(mstream);
-  userSubsonicPasswordApi.setup(mstream);
-
-  // VELVET ONLY: additional API modules loaded only when ui='velvet'
-  // These provide features specific to the Velvet UI (ListenBrainz, smart playlists,
-  // stats tracking, user settings, Discogs, cue points).
-  // TODO: evaluate which of these should be promoted to core /v1 APIs
-  if (config.program.ui === 'velvet') {
-    const [listenbrainzApi, smartPlaylistsApi, wrappedApi,
-           userSettingsApi, discogsApi, cuepointsApi, velvetStubs] = await Promise.all([
-      import('./api/listenbrainz.js'),
-      import('./api/smart-playlists.js'),
-      import('./api/wrapped.js'),
-      import('./api/user-settings.js'),
-      import('./api/discogs.js'),
-      import('./api/cuepoints.js'),
-      import('./api/velvet-stubs.js'),
-    ]);
-    listenbrainzApi.setup(mstream);
-    smartPlaylistsApi.setup(mstream);
-    wrappedApi.setup(mstream);
-    userSettingsApi.setup(mstream);
-    discogsApi.setup(mstream);
-    cuepointsApi.setup(mstream);
-    velvetStubs.setup(mstream);
-  }
-
-  // Versioned APIs. Includes a small `features` block for the frontend
-  // to gate UI on without an extra round-trip — currently just whether
-  // the Subsonic API surface is mounted (used by the mobile-clients
-  // panel to conditionally render the Subsonic password / API key UI).
-  // Public — no auth required for this endpoint.
-  mstream.get('/api/', (req, res) => res.json({
-    server: packageJson.version,
-    apiVersions: ["1"],
-    features: {
-      subsonic: config.program.subsonic.mode !== 'disabled',
-    },
-  }));
 
   // album art folder
   mstream.get('/album-art/:file', albumArtApi.serveAlbumArtFile);
@@ -644,10 +728,21 @@ export async function serveIt(configFile, { relisten = null } = {}) {
   //
   // Building each handler is guarded too: a library with a missing/invalid
   // root_path is logged and skipped rather than taking down all of /media.
+  //
+  // A library serves music. A page or a script that found its way into one
+  // (a copy from a peer that listed it as a song, a stray file) must never
+  // run on this origin, where the session cookie is: browsers are told not
+  // to sniff the type, and the active types are handed over as downloads.
+  const ACTIVE_TYPES = new Set(['.html', '.htm', '.xhtml', '.svg', '.xml', '.js', '.mjs']);
+  const mediaHeaders = (res, filePath) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const dot = filePath.lastIndexOf('.');
+    if (dot >= 0 && ACTIVE_TYPES.has(filePath.slice(dot).toLowerCase())) { res.setHeader('Content-Disposition', 'attachment'); }
+  };
   const mediaHandlers = new Map();
   for (const lib of dbManager.getAllLibraries()) {
     try {
-      mediaHandlers.set(lib.name, express.static(lib.root_path));
+      mediaHandlers.set(lib.name, express.static(lib.root_path, { setHeaders: mediaHeaders }));
     } catch (err) {
       winston.error(`Failed to mount media library '${lib.name}' (root: ${lib.root_path}) — it will not be served`, { stack: err });
     }
@@ -669,30 +764,83 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     return handler(req, res, next);
   });
 
-  // error handling
+  // Error handling — the terminal translator from thrown errors to HTTP
+  // responses, and the last place log severity gets decided (the policy
+  // itself is classifyError in util/web-error.js, unit-pinned). Handled
+  // rejections log as rejections at warn with ip + user-agent, so a
+  // misbehaving client names itself in the log line (attributing the /ping
+  // one took router logs; never again). Error level + a stack are reserved
+  // for what they imply: genuine server failures.
   mstream.use((error, req, res, _next) => {
-    winston.error(`Server error on route ${req.originalUrl}`, { stack: error });
+    // Both are the sender's text. The user-agent may hold control characters
+    // (a header takes bytes above 0x7f), and the address may hold a credential
+    // in its query string: neither goes into a log line as it came
+    // (util/log-text.js).
+    const from = `${req.ip} ${plainForLog(req.headers['user-agent'] || '-', 80)}`;
+    const address = addressForLog(req.originalUrl);
 
     // Schema validation failures are malformed-request errors: the client
     // sent a body/params we can't accept. That's 400 Bad Request, not 403
     // Forbidden (which means "authenticated but not permitted").
     if (error instanceof Joi.ValidationError) {
+      winston.warn(`Rejected ${req.method} ${address} (${from}) — 400: ${error.message}`);
       return res.status(400).json({ error: error.message });
     }
 
-    if (error instanceof WebError) {
-      return res.status(error.status).json({ error: error.message });
+    const c = classifyError(error);
+    if (c.kind === 'web') {
+      // c.message is set for a request Express itself refused (a body it
+      // could not parse, a URL that does not decode): a fixed text, because
+      // the parser's own message quotes the request back.
+      const message = c.message || error.message;
+      if (c.level === 'error') {
+        winston.error(`Request failed: ${req.method} ${address} (${from}) — ${c.status}: ${message}`);
+      } else {
+        winston.warn(`Rejected ${req.method} ${address} (${from}) — ${c.status}: ${message}`);
+      }
+      return res.status(c.status).json({ error: message });
     }
 
+    // Unchanged wording + stack metadata on purpose: this line now MEANS
+    // something again — anyone grepping for it finds only real crashes.
+    winston.error(`Server error on route ${address}`, { stack: error });
     res.status(500).json({ error: 'Server Error' });
   });
+
+  // Before either path below serves the app: the admin toggles start the
+  // iroh endpoints from inside it.
+  setBridgeTarget(bridgeTarget);
+  setBridgeFallback(bridgeFallback);
 
   // Start the server!
   const protocol = bind.ssl ? 'https' : 'http';
   const onListening = async () => {
     currentBind = bind;
     rebootInFlight = false;   // a reboot's re-serve is complete
+    // A successful listen acknowledges this boot: the headless boot
+    // watchdog's attempt counter (armed pre-boot in cli-boot-wrapper.js)
+    // starts over. Only when this server is the managed install whose boots
+    // are counted: the counter sits in the data home, which every instance
+    // of this user shares, and it is not another instance's to clear.
+    if (updateCheck.isBootRecordOwner()) { bootWatchdog.markBootOk(); }
     winston.info(`Access mStream locally: ${protocol}://localhost:${config.program.port}`);
+
+    // First-boot invitation, keyed to the one-time setupComplete marker
+    // (util/admin.js markSetupComplete — written at the first library or
+    // first user, backfilled above for installs that predate the flag).
+    // The terminal-wizard line appears only when the
+    // player binary is already on this machine (bundles ship it; musl and
+    // docker hosts have no build and get the browser line alone) AND its
+    // libraries load here (headless linux without ALSA can't even run its
+    // --version) — checking is a stat plus at most one ldconfig, never a
+    // download.
+    if (!config.program.setupComplete) {
+      winston.info('This server is not set up yet — open the address above in a browser to add music folders and an admin account.');
+      const wizard = installedPlayerPath();
+      if (wizard && playerLoadableHere()) {
+        winston.info(`Prefer a guided terminal setup? Run: "${wizard}" setup --server ${protocol}://localhost:${config.program.port}`);
+      }
+    }
 
     // A settings change landed while the reboot above was already past its
     // config read (see rebootPending): go straight around again rather than
@@ -709,6 +857,7 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     }
 
     const taskQueue = await import('./db/task-queue.js');
+    taskQueueMod = taskQueue;
     taskQueue.runAfterBoot();
 
     // Torrent completion-watcher (V42-adjacent). Polls the active
@@ -719,35 +868,49 @@ export async function serveIt(configFile, { relisten = null } = {}) {
     const completionWatcher = await import('./torrent/completion-watcher.js');
     completionWatcher.start();
 
+    // Discovery plug-in job runner (V74): re-queues whatever the last
+    // process left running and arms its tick. Idle cost is one timer; it
+    // only does work when a user has asked a plug-in to acquire or hand
+    // off a recommendation.
+    discoveryPluginJobs.start();
+    // Availability probes (yt-dlp, ffmpeg): a plug-in whose probe fails is
+    // listed nowhere until it passes. Runs in the background; the listing
+    // treats an unprobed plug-in as available meanwhile. The youtube probe
+    // is also what fetches mStream's own yt-dlp on a server without one.
+    discoveryPlugins.refreshProbes().catch((err) => winston.warn(`discovery plug-in probes failed: ${err.message}`));
+    // Keep that yt-dlp current: a check shortly after boot, then daily
+    // (src/util/yt-dlp-bootstrap.js). Only armed while the plug-in is on —
+    // the Youtube DL route arms it itself on first use.
+    if (config.program.discoveryPlugins && config.program.discoveryPlugins.youtube && config.program.discoveryPlugins.youtube.enabled) {
+      ytDlpBootstrap.startAutoUpdate();
+    }
+    // Old job rows and staging folders a crash left behind: a pass shortly
+    // after boot, then every few hours.
+    discoveryRetention.start();
+
     if (config.program.dlna.mode !== 'disabled') {
       dlnaSsdp.start();
     }
-    // The separate-port servers are kept listeners (util/kept-listener.js):
-    // reboot() deliberately does NOT stop them, so start() here keeps their
+    // The separate-port DLNA server is a kept listener (util/kept-listener.js):
+    // reboot() deliberately does NOT stop it, so start() here keeps its
     // socket when port/address are unchanged and only recycles it when they
     // are — same rule as the main listener, same Windows/Bun reason. A config
-    // that no longer wants them must therefore stop them HERE.
+    // that no longer wants it must therefore stop it HERE.
     if (config.program.dlna.mode === 'separate-port') {
       dlnaServer.start();
     } else {
       dlnaServer.stop();
     }
-    if (config.program.subsonic.mode === 'separate-port') {
-      subsonicServer.start();
-    } else {
-      subsonicServer.stop();
-    }
 
     // Iroh P2P remote-access tunnel (opt-in; default off). Lazy-loaded so a
     // platform without a prebuilt @number0/iroh binary still boots — a load or
     // start failure just logs and leaves the feature off. The tunnel proxies to
-    // the local HTTP port; it assumes mStream is reachable as plain HTTP there
-    // (the QUIC transport already encrypts end-to-end).
+    // the loopback bridge listener (see bridgeTarget), never TLS (the QUIC
+    // transport already encrypts end-to-end).
     if (config.program.iroh.enabled) {
       try {
         const iroh = await import('./state/iroh.js');
         await iroh.start({
-          targetPort: config.program.port,
           secretKey: config.program.iroh.secretKey,
           connectSecret: config.program.iroh.connectSecret,
         });
@@ -764,7 +927,6 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       try {
         const federation = await import('./state/federation.js');
         await federation.start({
-          targetPort: config.program.port,
           secretKey: config.program.federation.secretKey,
         });
       } catch (err) {
@@ -784,7 +946,17 @@ export async function serveIt(configFile, { relisten = null } = {}) {
           const stack = await import('./state/discovery-p2p-stack.js');
           await stack.startDiscoveryP2pStack();
         } catch (err) {
-          winston.error(`[discovery-p2p] catalog unavailable — feature disabled this boot: ${err.message}`);
+          // Not "disabled this boot" any more: the config says enabled, so
+          // the stack's crash-recovery ladder takes over — 5s/15s/60s/5min,
+          // never giving up, config-gated so a runtime disable still wins.
+          // The likely causes are transient (a flaky first-install sidecar
+          // download, a busy data dir, a slow relay handshake), and the ones
+          // that aren't stay loudly visible: one warn per attempt, and the
+          // admin panel shows "reconnecting" instead of an ambiguous
+          // "not joined yet".
+          winston.error(`[discovery-p2p] catalog unavailable at boot — retrying on the recovery ladder: ${err.message}`);
+          const stack = await import('./state/discovery-p2p-stack.js');
+          stack.armBootRetry('boot start failed');
         }
       })();
     }
@@ -796,9 +968,9 @@ export async function serveIt(configFile, { relisten = null } = {}) {
       mdns.start();
     }
 
-    // Boot server audio (Rust preferred, CLI fallback) — runs CLI detection
-    // eagerly so the admin endpoint has fresh data by the time it's called.
-    serverPlaybackApi.bootRustPlayer().catch(() => {});
+    // Boot server audio — the mstream-player engine, and only when
+    // autoBootServerAudio is on; otherwise this starts nothing.
+    serverAudio.boot().catch(() => {});
   };
 
   if (keepListener) {
@@ -910,7 +1082,8 @@ export async function serveIt(configFile, { relisten = null } = {}) {
           `Port ${bind.port} still held ${Math.round(waitedMs / 1000)}s after reboot — retrying until it frees ` +
           '(mStream is unreachable meanwhile). A child process that was alive during the reboot — a scan, ' +
           'transcode, ffmpeg download or enrichment worker — can hold the old listening socket until it ' +
-          'exits: under Bun <= 1.3.14 on Windows spawned children inherit it (oven-sh/bun#36936).');
+          'exits: under Bun <= 1.3.14 on Windows spawned children inherit it (oven-sh/bun#36936, ' +
+          'fixed in Bun 1.4.0).');
         relistenDiagnosed = true;
         relistenLastLoggedAt = Date.now();
       }
@@ -967,15 +1140,16 @@ export function reboot() {
     transcode.reset();
 
     dlnaSsdp.stop();
-    // The separate-port DLNA/Subsonic servers are NOT stopped here: they are
-    // kept listeners (util/kept-listener.js) and onListening re-ensures them
-    // against the re-read config — kept when their bind is unchanged, recycled
-    // (with same-port patience) when it isn't, stopped when no longer wanted.
-    // Closing them here made every soft reboot on the Windows Bun bundle
-    // re-listen against a child's inherited handle, and their re-listen has
-    // no second chance: the Subsonic API stayed dead until the next restart.
+    // The separate-port DLNA server is NOT stopped here: it is a kept
+    // listener (util/kept-listener.js) and onListening re-ensures it against
+    // the re-read config — kept when its bind is unchanged, recycled (with
+    // same-port patience) when it isn't, stopped when no longer wanted.
+    // Closing it here made every soft reboot on the Windows Bun bundle
+    // re-listen against a child's inherited handle, and that re-listen has
+    // no second chance: the secondary server stayed dead until the next
+    // restart.
     mdns.stop();
-    serverPlaybackApi.killRustPlayer();
+    serverAudio.stop().catch(() => {});
     // Tear down the /remote WebSocket server: it detaches its upgrade/error
     // listeners from the HTTP server (serveIt attaches a fresh one) and closes
     // its clients — an open WS client would otherwise keep a recycled listener
@@ -987,6 +1161,14 @@ export function reboot() {
     // them — without this, each reboot left the old boot timeouts
     // pending alongside the new ones.
     backupManager.shutdown();
+    // The stats retention sweep is re-armed by the setup path on reboot.
+    stopRetentionSweep();
+    // Disarm the plug-in job runner's tick; serveIt's boot path start()s it
+    // again (re-queueing anything still marked running).
+    discoveryPluginJobs.stop();
+    discoveryRetention.stop();
+    // The yt-dlp update check; the boot path re-arms it when the plug-in is on.
+    ytDlpBootstrap.stopAutoUpdate();
 
     // Tear down the Iroh tunnel, the federation endpoint (+ its peer bridges)
     // and the discovery-network gossip stack. Each binds its own sockets
@@ -1019,10 +1201,7 @@ export function reboot() {
       stopOf('federation-client', () => import('./state/federation-client.js').then((m) => m.stopAll())),
       stopOf('federation', () => import('./state/federation.js').then((m) => m.stop())),
     ]);
-    const teardownsDone = Promise.race([
-      teardowns,
-      new Promise((resolve) => setTimeout(resolve, 5000)),
-    ]);
+    const teardownsDone = settleWithin(teardowns, 5000);
 
     // Park the listener rather than closing it: the socket stays bound and
     // answers 503 while the app is rebuilt, and serveIt() either swaps the

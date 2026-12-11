@@ -851,6 +851,22 @@ body.top-bar-hidden #content {
   background-color: rgba(255,255,255,.1);
 }
 
+/* a menu entry that is a button (the queue menu's "Keep a copy…"): drawn
+   as the others — not Materialize's teal when focused */
+.pop-list-btn {
+  display: block;
+  width: 100%;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  line-height: inherit;
+}
+.pop-list-btn:focus { background-color: rgba(255,255,255,.1); outline: none; }
+.pop-list-btn:focus-visible { outline: 2px solid #fa832b; outline-offset: -2px; }
+
 .popperMenu:hover, .downloadDir:hover, .downloadFileplaylist:hover, .fileAddToPlaylist:hover {
   background-color: rgba(255,255,255,.15);
 }
@@ -1183,6 +1199,12 @@ svg {
   height: 40px;
   background-color: #111;
   margin-top: 5px;
+  /* one line: a title longer than the half-width tab ("Peer
+     Recommendations", a connected server's "Name · Panel") wrapped and its
+     second line was cut off, leaving "Peer" */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .selected-tab {
@@ -1201,14 +1223,6 @@ select {
   background-color: #2d333b !important;
   color: #FFF;
   cursor: pointer;
-}
-
-#ytdl_codec {
-  display: block !important;
-  width: auto;
-  margin-left: auto;
-  padding: 4px 8px;
-  height: auto;
 }
 
 .custom-card-img img {
@@ -1369,6 +1383,15 @@ select {
   white-space: nowrap;
 }
 
+.album-grid-artist {
+  font-size: 11px;
+  color: #aaa;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .album-grid-year {
   font-size: 11px;
   color: #888;
@@ -1485,40 +1508,25 @@ select {
 .autodj-root {
   max-width: 560px;
   margin: 0 auto;
-  padding: 16px 12px 32px;
+  /* Generous bottom padding: #filelist is the scroller and the panel
+     is its only child, so this is the sole source of clearance at the
+     scroll end. 32px left the last row grazing the bottom edge once
+     the Filters section grew. */
+  padding: 16px 12px 56px;
   color: #F5F7FA;
 }
 
-.autodj-hero {
-  text-align: center;
-  margin-bottom: 24px;
-}
-.autodj-hero .autodj-icon {
-  font-size: 40px;
-  line-height: 1;
-  margin-bottom: 8px;
-}
-.autodj-hero h2 {
-  font-size: 22px;
-  font-weight: 600;
-  margin: 0 0 4px;
-}
-.autodj-hero-desc {
-  font-size: 13px;
-  color: #b8bcc6;
-  margin: 0;
-}
-
-/* Big primary toggle button. On = orange filled, Off = outlined.
-   Reuses Materialize's `.btn` resets but overrides the colour/size
-   to make it the clear primary action of the panel. */
+/* Big primary toggle button. On = orange filled, Off = outlined. The
+   page's first control (no hero or status line around it); its label
+   carries the DJ's state. */
 .autodj-toggle {
   display: block;
   width: 100%;
-  margin: 16px 0 8px;
+  margin: 0 0 24px;
   padding: 14px 20px;
   font-size: 15px;
   font-weight: 600;
+  line-height: 22px;
   letter-spacing: .4px;
   text-transform: uppercase;
   background: transparent;
@@ -1533,26 +1541,24 @@ select {
   background: #fa832b;
   color: #111;
 }
-
-.autodj-status {
-  text-align: center;
-  font-size: 12px;
-  color: #b8bcc6;
-  margin-bottom: 24px;
-  min-height: 16px;
-}
-.autodj-status.on { color: #fa832b; }
+/* Materialize paints a focused button teal (button:focus). */
+.autodj-toggle:focus { background: transparent; color: #fa832b; }
+.autodj-toggle.on:focus, .autodj-toggle:hover:focus { background: #fa832b; color: #111; }
 
 /* Settings card */
 .autodj-opts {
   background: #262a33;
   border: 1px solid #444c56;
   border-radius: 8px;
-  padding: 4px 16px;
+  /* Extra bottom padding so the last row's controls aren't flush
+     against the card border — the top gets its air from the first
+     section heading's own margin. */
+  padding: 4px 16px 12px;
 }
 .autodj-section-heading {
   font-size: 11px;
   font-weight: 700;
+  line-height: 16px;
   letter-spacing: .6px;
   text-transform: uppercase;
   color: #b8bcc6;
@@ -1563,77 +1569,75 @@ select {
 .autodj-section-heading:first-of-type {
   border-top: none;
   padding-top: 0;
+  margin-top: 12px;
 }
 
-.autodj-opt-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 0;
-  border-bottom: 1px solid #383c47;
-  gap: 16px;
-}
-.autodj-opt-row:last-child { border-bottom: none; }
-
-.autodj-opt-row.autodj-opt-col {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
-}
-
-.autodj-opt-row.autodj-opt-disabled .autodj-opt-label,
-.autodj-opt-row.autodj-opt-disabled .autodj-opt-hint {
-  opacity: 0.45;
-}
-
+/* Sonic Path's field captions (m.js sonicPathPanel). */
 .autodj-opt-label {
   font-size: 14px;
   font-weight: 500;
   color: #F5F7FA;
 }
-.autodj-opt-hint {
-  font-size: 12px;
-  color: #8c919a;
-  margin-top: 2px;
-  line-height: 1.4;
-}
-.autodj-opt-hint em {
-  font-style: italic;
-  color: #b8bcc6;
-}
 
-/* Native select restyled to fit the dark card */
+/* Native select (Rating) and the Batch field, restyled to fit the dark
+   card. Materialize's `select` sets width 100% and 3rem, and its
+   `select:focus` a teal outline. */
 .autodj-select {
   background: #1a1d23;
   color: #F5F7FA;
   border: 1px solid #444c56;
   border-radius: 4px;
+  width: auto;
+  min-width: 140px;
+  height: 44px;
+  box-sizing: border-box;
   padding: 6px 10px;
   font-size: 14px;
+  color-scheme: dark;
   cursor: pointer;
-  min-width: 100px;
 }
 .autodj-select:focus {
   outline: none;
+}
+.autodj-select:focus-visible {
+  outline: 2px solid #fa832b;
+  outline-offset: 0;
   border-color: #fa832b;
 }
 
-/* Vpath pills — pill-shaped buttons, click to toggle inclusion. */
+/* Vpath pills — pill-shaped buttons, click to toggle inclusion. A 30px
+   face (kit d8) in a 44px target: the ::before reaches 7px above and
+   below, and the 7px margins keep wrapped lines 14px apart. */
 .dj-vpath-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 0 6px;
 }
 .dj-vpath-pill {
   appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  margin: 7px 0;
+  padding: 0 12px;
+  box-sizing: border-box;
   background: #1a1d23;
   color: #b8bcc6;
   border: 1px solid #444c56;
-  border-radius: 14px;
-  padding: 5px 12px;
+  border-radius: 15px;
   font-size: 12px;
+  line-height: 16px;
   cursor: pointer;
   transition: background-color .12s ease, color .12s ease, border-color .12s ease;
+}
+.dj-vpath-pill::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -7px;
+  bottom: -7px;
 }
 .dj-vpath-pill:hover {
   background: #2a2e38;
@@ -1644,10 +1648,13 @@ select {
   border-color: #fa832b;
   color: #111;
 }
+.dj-vpath-pill:focus { background: #1a1d23; }
+.dj-vpath-pill.on:focus { background: #fa832b; }
 
 /* Toggle switch — lifted from velvet/webapp/style.css:1369-1374,
-   recoloured for alpha's orange accent.
-   Markup: <label class="toggle-sw"><input type="checkbox"><span class="toggle-sw-track"><span class="toggle-sw-thumb"></span></span></label> */
+   recoloured for alpha's orange accent. Its row's <label> wraps it, so
+   the whole row is the target (m.js autoDjSwitchRowHtml).
+   Markup: <span class="toggle-sw"><input type="checkbox" role="switch"><span class="toggle-sw-track"><span class="toggle-sw-thumb"></span></span></span> */
 .toggle-sw {
   position: relative;
   display: inline-flex;
@@ -1687,7 +1694,7 @@ select {
 }
 .toggle-sw input:disabled ~ .toggle-sw-track {
   opacity: 0.4;
-  cursor: not-allowed;
+  cursor: default;
 }
 /* Suppress Materialize's checkbox decorations bleeding onto the
    .toggle-sw-track <span>:
@@ -1724,56 +1731,16 @@ select {
   outline: 2px solid #fa832b;
   outline-offset: 2px;
 }
-/* Same treatment for the vpath pills + slider — give keyboard
+/* Same treatment for the vpath pills and Start/Stop — give keyboard
    users a visible focus indicator without changing mouse-hover UX. */
 .dj-vpath-pill:focus-visible,
-.autodj-slider:focus-visible,
 .autodj-toggle:focus-visible {
   outline: 2px solid #fa832b;
   outline-offset: 2px;
 }
 
-/* BPM tolerance slider — native range input restyled to fit the card. */
-.autodj-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 140px;
-  height: 4px;
-  background: #444c56;
-  border-radius: 2px;
-  outline: none;
-  cursor: pointer;
-}
-.autodj-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #fa832b;
-  border: none;
-  cursor: pointer;
-}
-.autodj-slider::-moz-range-thumb {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #fa832b;
-  border: none;
-  cursor: pointer;
-}
-
-/* Keyword filter — toggle row sits across the top, tag chips and
-   the text input stack below it (the parent `.autodj-opt-col`
-   already gives us the column layout). Chips reuse the vpath-pill
-   shape but with a built-in × button. */
-.dj-filter-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  width: 100%;
-}
+/* Skip words chips — the vpath-pill shape with a built-in × button,
+   above their editor's field. */
 .dj-filter-tags {
   display: flex;
   flex-wrap: wrap;
@@ -1804,6 +1771,7 @@ select {
   border-radius: 50%;
   transition: background-color .12s ease, color .12s ease;
 }
+.dj-filter-tag-rm:focus { background: transparent; }
 .dj-filter-tag-rm:hover {
   background: #fa832b;
   color: #111;
@@ -1833,12 +1801,10 @@ select {
   cursor: not-allowed;
 }
 
-/* Genre filter — segmented mode toggle (whitelist/blacklist) and
-   suggestion dropdown wrapper. Reuses .dj-filter-* for the chip
-   list + outer input field; the additions below are limited to
-   the two new pieces. */
+/* The Genres page's Tags | Generated | Both switch (#genre_source): a
+   segmented control, the pressed kind in the accent. */
 
-.dj-genre-mode {
+.genre-source {
   display: inline-flex;
   margin-top: 6px;
   border: 1px solid #444c56;
@@ -1847,7 +1813,7 @@ select {
   background: #1a1d23;
   align-self: flex-start;  /* don't stretch full width on the column flex */
 }
-.dj-genre-mode-btn {
+.genre-source-btn {
   appearance: none;
   background: transparent;
   border: none;
@@ -1858,63 +1824,419 @@ select {
   line-height: 1.4;
   transition: background-color .12s ease, color .12s ease;
 }
-.dj-genre-mode-btn + .dj-genre-mode-btn {
+.genre-source-btn + .genre-source-btn {
   border-left: 1px solid #444c56;
 }
-.dj-genre-mode-btn[aria-pressed="true"] {
+.genre-source-btn[aria-pressed="true"] {
   background: #fa832b;
   color: #111;
 }
-.dj-genre-mode-btn:hover:not([aria-pressed="true"]):not(:disabled) {
+.genre-source-btn:hover:not([aria-pressed="true"]) {
   background: #2a2f37;
 }
-.dj-genre-mode-btn:focus-visible {
+.genre-source-btn:focus-visible {
   outline: 2px solid #fa832b;
   outline-offset: -2px;
 }
-.dj-genre-mode-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+/* It sits in the browse bar, beside the search icon. */
+.genre-source {
+  margin: 0 4px 0 6px;
+  align-self: center;
+  flex-shrink: 0;
+}
+.genre-source-btn {
+  padding: 3px 9px;
 }
 
-/* Anchor for the suggestion dropdown — keep it relative so the
-   absolutely-positioned panel sticks to the input. */
-.dj-genre-combo {
-  position: relative;
-}
-.dj-genre-suggest {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  right: 0;
-  margin-top: 2px;
-  max-height: 240px;
-  overflow-y: auto;
-  z-index: 5;
-  background: #1a1d23;
-  border: 1px solid #444c56;
+/* The mood filters (m.js showMoodFilters / moodPanelHtml): the browse
+   bar's Filters button — orange with a dot while a filter is set — and the
+   panel it opens under the bar (Discover draws the same panel in its bar's
+   host). Scales are joined segments (one value each), tags loose chips. */
+.mood-filter-btn {
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  margin: 0 2px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
   border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-}
-.dj-genre-suggest[hidden] { display: none; }
-.dj-genre-suggest-row {
-  padding: 6px 10px;
-  font-size: 13px;
-  color: #b8bcc6;
   cursor: pointer;
 }
-.dj-genre-suggest-row:hover,
-.dj-genre-suggest-row[aria-selected="true"] {
-  background: #fa832b;
+.mood-filter-btn svg path { fill: #fff; transition: fill .15s; }
+.mood-filter-btn:hover svg path { fill: #999; }
+.mood-filter-btn.mood-on svg path { fill: #fa832b; }
+.mood-filter-dot { display: none; fill: #fa832b; }
+.mood-filter-btn.mood-on .mood-filter-dot { display: inline; }
+.mood-filter-btn:focus { background-color: transparent; }
+.mood-filter-btn[aria-expanded="true"], .mood-filter-btn[aria-expanded="true"]:focus { background-color: #31353d; }
+.mood-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin: 2px 8px 8px;
+  padding: 10px 12px;
+  background: #262a33;
+  border: 1px solid #444c56;
+  border-radius: 8px;
+}
+.mood-seg {
+  display: inline-flex;
+  flex-shrink: 0;
+  border: 1px solid #444c56;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #1a1d23;
+}
+.mood-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mood-seg-btn, .mood-chip, .mood-clear {
+  appearance: none;
+  height: 34px;
+  padding: 0 13px;
+  border: 0;
+  background: transparent;
+  color: #d0d3da;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mood-seg-btn + .mood-seg-btn { border-left: 1px solid #444c56; }
+.mood-chip {
+  border: 1px solid #444c56;
+  border-radius: 18px;
+  background: #1a1d23;
+}
+.mood-seg-btn:focus { background-color: transparent; }
+.mood-chip:focus { background-color: #1a1d23; }
+.mood-seg-btn:hover:not([aria-pressed="true"]), .mood-chip:hover:not([aria-pressed="true"]) { background-color: #2a2f37; }
+.mood-seg-btn[aria-pressed="true"], .mood-chip[aria-pressed="true"] {
+  background-color: #fa832b;
+  border-color: #fa832b;
   color: #111;
+  font-weight: 600;
 }
-.dj-genre-suggest-empty,
-.dj-genre-suggest-more {
-  padding: 6px 10px;
+.mood-clear {
+  margin-left: auto;
+  padding: 0 8px;
+  color: #8ea0f0;
+}
+.mood-clear:focus { background-color: transparent; }
+.mood-clear:hover { color: #dfe3ea; }
+/* A song list's Sort (m.js moodSortHtml): its label, then the segments;
+   Match rests, greyed, while no mood is set. Scoped: Auto DJ's row
+   disables its pressed segments too, and those keep their colours. */
+.mood-sort .mood-seg-btn:disabled { color: #5c636e; cursor: default; }
+.mood-sort .mood-seg-btn:disabled:hover { background-color: transparent; }
+.mood-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mood-sort-label {
+  color: #8a919e;
+  font-size: 13px;
+}
+.mood-filter-btn:focus-visible, .mood-seg-btn:focus-visible, .mood-chip:focus-visible, .mood-clear:focus-visible {
+  outline: 2px solid #fa832b;
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .mood-filter-btn { width: 44px; height: 44px; }
+  .mood-seg-btn, .mood-chip, .mood-clear { height: 44px; }
+}
+/* Auto DJ's Smart filters editor: the same segments and chips, laid out
+   like its other filters' controls (shown only while its switch is on). */
+.dj-moods {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  width: 100%;
+}
+/* On Discover the panel is part of the bar's gray chrome (#dpage-head),
+   like "More options", not a card under it. */
+.mood-filters.dpage-moods {
+  margin: 0;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid #2c313a;
+  border-radius: 0;
+}
+
+/* Length's editor — two minute fields side by side (a caption over
+   each), then the "include unknown length" switch row. Reuses
+   .dj-filter-input for the field chrome. */
+.dj-duration-inputs {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+}
+.dj-duration-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.dj-duration-field-label {
   font-size: 12px;
-  color: #8a8f99;
-  font-style: italic;
+  line-height: 17px;
+  color: #a0a7b3;
 }
+/* Hide the spinner arrows — cramped at this width, and with
+   step="any" they'd step by a meaningless 1-minute default. */
+.dj-duration-num::-webkit-inner-spin-button,
+.dj-duration-num::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+.dj-duration-num {
+  -moz-appearance: textfield;
+}
+
+/* Batch — a short numeric field on the right of its row, dressed as
+   .autodj-select so the panel's two "how much" fields match. Native
+   spinners stay: step=1 is meaningful here. */
+.dj-limit-num {
+  width: 5.5em;
+  min-width: 0;
+  text-align: center;
+  cursor: text;
+}
+
+/* Auto DJ panel (design E) */
+/* m.js autoDjPanelHtml: the card's rows (kit d1–d8). A switch row is a
+   <label> around its .toggle-sw; a filter's editor and an amount line
+   show only while their switch is on (`hidden`); Sonic similarity's
+   sub-items are indented and dim while it is off. Materialize, loaded
+   after this file, restyles labels, headings, fields, sliders and
+   focused buttons: the rules below win by class, and every field carries
+   `browser-default`. */
+.autodj-opts > :last-child { border-bottom: 0; }
+.dj-row { display: flex; align-items: center; gap: 16px; min-height: 48px; margin: 0; padding: 0; box-sizing: border-box; border-bottom: 1px solid #383c47; cursor: pointer; font-size: 14px; color: #f5f7fa; }
+.dj-row-label { flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 500; line-height: 20px; color: #f5f7fa; }
+.dj-row.is-disabled { cursor: default; }
+.dj-row.is-disabled .dj-row-label { color: #8c919a; }
+.dj-block { border-bottom: 1px solid #383c47; }
+.dj-block > .dj-row, .dj-sub > .dj-row, .dj-editor .dj-row { border-bottom: 0; }
+.dj-amount { display: flex; align-items: center; gap: 16px; padding: 0 0 6px; }
+.dj-amount-value { flex: 0 0 auto; min-width: 40px; text-align: right; font-size: 14px; line-height: 20px; color: #b8bcc6; }
+.dj-editor { display: flex; flex-direction: column; gap: 10px; padding: 0 0 12px; }
+/* a class's display beats the UA's [hidden] */
+.dj-amount[hidden], .dj-editor[hidden] { display: none; }
+.dj-sources { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; min-height: 48px; box-sizing: border-box; border-bottom: 1px solid #383c47; }
+.dj-sources-label { flex: 1 1 auto; font-size: 14px; font-weight: 500; line-height: 20px; color: #f5f7fa; }
+.dj-field { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 48px; padding: 2px 0; box-sizing: border-box; border-bottom: 1px solid #383c47; }
+.dj-field-label { font-size: 14px; font-weight: 500; line-height: 20px; color: #f5f7fa; }
+
+/* Sonic similarity's sub-items: Learn from skips, Seeds, and Play from
+   federated servers (kit d3) */
+.dj-sub { margin-left: 24px; border-bottom: 1px solid #383c47; }
+.dj-sub-row { padding: 10px 0; }
+.dj-sub-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.dj-sub-title { font-size: 14px; font-weight: 500; line-height: 20px; color: #f5f7fa; }
+.dj-sub-desc { font-size: 12px; line-height: 17px; color: #a0a7b3; }
+.dj-sub.is-dim .dj-row { cursor: default; }
+.dj-sub.is-dim .dj-row-label, .dj-sub.is-dim .dj-sub-title, .dj-sub.is-dim .dj-sub-desc { color: #8c919a; }
+.dj-seeds-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; margin: 0; padding: 0; box-sizing: border-box; border: 0; border-radius: 4px; background: transparent; color: #f5f7fa; font: inherit; text-align: left; cursor: pointer; }
+.dj-seeds-row:focus { background: transparent; }
+.dj-seeds-row:focus-visible { outline: 2px solid #fa832b; outline-offset: -2px; }
+.dj-seeds-row-label { flex: 1 1 auto; min-width: 0; font-size: 14px; font-weight: 500; line-height: 20px; }
+.dj-seeds-tiles { flex: 0 0 auto; display: flex; }
+.dj-seeds-tile { display: block; width: 24px; height: 24px; box-sizing: border-box; border: 2px solid #262a33; border-radius: 4px; object-fit: cover; background: #2d333b; }
+.dj-seeds-tile + .dj-seeds-tile { margin-left: -8px; }
+.dj-seeds-chev { flex: 0 0 auto; color: #b8bcc6; }
+.dj-seeds-row:disabled { color: #8c919a; cursor: default; }
+.dj-seeds-row:disabled .dj-seeds-tiles { opacity: .4; }
+.dj-seeds-row:disabled .dj-seeds-chev { color: #8c919a; }
+
+/* Genres: a value row in the Seeds row's look — its label, its value on one
+   line in the value's tone (Any, or the chosen genres: the accent), the
+   chevron */
+.dj-genres-row .dj-seeds-row-label { flex: 0 0 auto; }
+.dj-genres-value { flex: 1 1 auto; min-width: 0; font-size: 14px; line-height: 20px; color: #b8bcc6; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-genres-value.is-set { color: #fa832b; }
+.dj-genres-row:disabled .dj-genres-value { color: #8c919a; }
+
+/* The editors (Smart filters, Length, Skip words): kit d15 fields, and
+   44px targets for their buttons */
+.dj-editor .dj-filter-tags { margin-top: 0; }
+.dj-editor .dj-filter-tags:empty { display: none; }
+.dj-editor .dj-filter-input { height: 44px; margin: 0; padding: 0 12px; border-radius: 6px; font-size: 13px; color-scheme: dark; }
+.dj-editor .dj-filter-input::placeholder { color: #a0a7b3; opacity: 1; }
+.dj-moods .mood-seg-btn, .dj-moods .mood-chip, .dj-moods .mood-clear { height: 44px; }
+.dj-moods .mood-seg, .dj-moods .mood-chip { border-radius: 22px; }
+
+/* The sliders (Sonic similarity's amount, Beat matching's tolerance): a
+   4px track and a 16px thumb in a 44px box. One rule per vendor
+   pseudo-element — an engine drops a whole selector list holding a
+   pseudo-element it doesn't know. */
+.autodj-opts input[type="range"].autodj-slider { -webkit-appearance: none; appearance: none; display: block; flex: 1 1 auto; min-width: 0; width: 100%; height: 44px; margin: 0; padding: 0; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
+.autodj-opts input[type="range"].autodj-slider::-webkit-slider-runnable-track { height: 4px; border: 0; border-radius: 2px; background: #444c56; }
+.autodj-opts input[type="range"].autodj-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; margin-top: -6px; border: 0; border-radius: 50%; background: #fa832b; box-shadow: none; }
+.autodj-opts input[type="range"].autodj-slider::-moz-range-track { height: 4px; border: 0; border-radius: 2px; background: #444c56; }
+.autodj-opts input[type="range"].autodj-slider::-moz-range-thumb { width: 16px; height: 16px; margin-top: 0; border: 0; border-radius: 50%; background: #fa832b; box-shadow: none; }
+.autodj-opts input[type="range"].autodj-slider:focus { outline: none; }
+.autodj-opts input[type="range"].autodj-slider:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+
+/* Auto DJ seeds drawer (design B) */
+/* m.js autoDjSeedsOpen: a 420px modal drawer from the right (kit d13b) in
+   the house window's colours, its scrim a .dmodal-shadow (so the player's
+   hotkeys and YouTube paste stay off under it) laid out as a drawer. The
+   lists step: Drift | Stay close (kit d7), More like and Less like rows
+   (kit d11) with their ⋮ menus (kit d12a), Add song, and the box (kit
+   d14). The Add song step: the library row, the search (kit d15) and pick
+   rows. Materialize, loaded after this file, restyles buttons (a teal
+   focused ground), headings, labels, fields and checkboxes: every rule
+   below wins by class, and the field carries `browser-default`. */
+/* clip, not only hidden: a hidden box still scrolls to a focused control,
+   and the drawer takes the keyboard while it slides in from beyond the
+   right edge (that scroll would cancel or offset the slide). Above a pick
+   banner left up (#spath-banner, 9999), which would cover the drawer's
+   head and offer its Cancel under a modal; below the toasts (99999). */
+.dmodal-shadow.dj-seeds-shade { z-index: 10000; align-items: stretch; justify-content: flex-end; padding: 0; overflow: hidden; overflow: clip; }
+.dj-seeds { position: relative; display: flex; flex-direction: column; width: 420px; max-width: 100%; height: 100%; margin: 0; padding: 0; box-sizing: border-box; border-left: 1px solid #444c56; background: #2d333b; color: #dfe3ea; box-shadow: -16px 0 48px rgba(0,0,0,.6); font-size: 13px; line-height: 1.4; text-align: left; }
+.dj-seeds:focus { outline: none; }
+.dj-seeds button { -webkit-appearance: none; appearance: none; margin: 0; font-family: inherit; }
+.dj-seeds :focus-visible { outline: 2px solid #fa832b; outline-offset: -2px; }
+/* this file paints every svg white (svg { fill: #FFF }), over an icon's own
+   fill="none": the drawer's icons get their fills back — none for the
+   stroked ones (an outline pin must not read as pinned), currentColor for
+   the ⋮ and the note */
+.dj-seeds svg { fill: none; }
+.dj-seeds .dj-seed-more svg, .dj-seeds .dj-seed-art.is-none svg { fill: currentColor; }
+/* (and the drawer's opener, the panel's Seeds row: its chevron is a stroke) */
+.dj-seeds-row .dj-seeds-chev { fill: none; }
+.dj-seeds-close { position: absolute; top: 4px; right: 4px; z-index: 2; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: #a0a7b3; cursor: pointer; }
+.dj-seeds-close:focus { background: transparent; color: #a0a7b3; }
+.dj-seeds-close:hover { background: #363d47; color: #f0f2f5; }
+.dj-seeds-head { flex: 0 0 auto; padding: 18px 56px 14px 20px; }
+.dj-seeds-head.is-step { display: flex; align-items: center; gap: 4px; min-height: 52px; padding: 4px 52px 4px 8px; box-sizing: border-box; }
+.dj-seeds-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.25; color: #f0f2f5; }
+.dj-seeds-back { flex: 0 0 auto; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: #dfe3ea; cursor: pointer; }
+.dj-seeds-back:focus { background: transparent; }
+.dj-seeds-back:hover { background: #363d47; color: #f0f2f5; }
+.dj-seeds-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px 20px; border-top: 1px solid #3a4149; }
+
+/* Drift | Stay close, and the mode's line */
+.dj-seeds-mode { display: flex; margin: 0; padding: 0; min-width: 0; border: 1px solid #444c56; border-radius: 6px; overflow: hidden; background: #1a1d23; }
+.dj-seeds-mode-btn { flex: 1 1 0; min-width: 0; height: 44px; padding: 0 16px; border: 0; background: transparent; color: #b8bcc6; font-size: 13px; font-weight: 400; line-height: 18px; cursor: pointer; }
+.dj-seeds-mode-btn + .dj-seeds-mode-btn { border-left: 1px solid #444c56; }
+.dj-seeds-mode-btn:focus { background: transparent; }
+.dj-seeds-mode-btn[aria-pressed="true"], .dj-seeds-mode-btn[aria-pressed="true"]:focus { background: #fa832b; color: #111111; font-weight: 600; }
+.dj-seeds-mode-btn:hover:not([aria-pressed="true"]) { background: #2a2f37; }
+.dj-seeds-mode-desc { margin: 8px 0 16px; font-size: 13px; line-height: 18px; color: #a0a7b3; }
+
+/* More like / Less like: the headings, the reason, the rows */
+.dj-seeds-h { margin: 16px 0 4px; font-size: 11px; font-weight: 700; line-height: 16px; letter-spacing: .6px; text-transform: uppercase; color: #b8bcc6; }
+.dj-seeds-reason { margin: 0 0 4px; font-size: 12px; line-height: 17px; color: #a0a7b3; }
+.dj-seeds-list, .dj-pick-list { list-style: none; margin: 0; padding: 0; }
+.dj-seed { position: relative; display: flex; align-items: center; gap: 12px; min-height: 56px; box-sizing: border-box; border-bottom: 1px solid #3a4149; }
+.dj-seed-art { display: block; width: 40px; height: 40px; flex: 0 0 40px; border-radius: 4px; object-fit: cover; }
+.dj-seed-art.is-none { display: flex; align-items: center; justify-content: center; background: rgba(255,255,255,.05); color: #6f7683; }
+.dj-seed-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.dj-seed-title { font-size: 14px; font-weight: 500; line-height: 20px; color: #f5f7fa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-seed-artist { font-size: 12px; line-height: 17px; color: #b8bcc6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-seed-acts { flex: 0 0 auto; display: flex; }
+.dj-seed-btn { width: 44px; height: 44px; padding: 0; border: 0; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: #b8bcc6; cursor: pointer; }
+.dj-seed-btn:focus { background: transparent; }
+.dj-seed-pin[aria-pressed="true"] { color: #fa832b; }
+.dj-seed-pin[aria-disabled="true"] { cursor: default; }
+.dj-seed-more:hover, .dj-seed-more[aria-expanded="true"], .dj-seed-more[aria-expanded="true"]:focus { background: #414957; color: #f5f7fa; }
+.dj-seed.is-dim .dj-seed-art { opacity: .45; }
+.dj-seed.is-dim .dj-seed-title, .dj-seed.is-dim .dj-seed-artist { color: #8c919a; }
+.dj-seed.is-dim .dj-seed-pin { opacity: .4; }
+
+/* Add song (each list's last row) and "Pick a song from the library" */
+.dj-seeds-add { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0; box-sizing: border-box; border: 0; background: transparent; color: #fa832b; font-size: 14px; font-weight: 600; line-height: 20px; text-align: left; cursor: pointer; }
+.dj-seeds-add:focus { background: transparent; }
+.dj-seeds-add:disabled { color: #8c919a; cursor: default; }
+.dj-seeds-add-ic { width: 40px; flex: 0 0 40px; display: flex; justify-content: center; }
+.dj-seeds-library { margin: 0 0 8px; }
+
+/* A row's ⋮ menu: under its ⋮, right-aligned, over the rows below (up
+   when it would hang past the body) */
+.dj-seeds-menu { position: absolute; z-index: 5; right: 0; top: 52px; min-width: 140px; padding: 4px 0; box-sizing: border-box; background: #2a2a2e; border: 1px solid #444444; border-radius: 6px; box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+.dj-seeds-menu.is-up { top: auto; bottom: 52px; }
+.dj-seeds-menu-item { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 0 14px; box-sizing: border-box; border: 0; background: transparent; color: #dddddd; font-size: 13px; line-height: 19.5px; text-align: left; white-space: nowrap; cursor: pointer; }
+.dj-seeds-menu-item:focus { background: transparent; outline: none; }
+.dj-seeds-menu-item:hover { background: rgba(255,255,255,.1); }
+.dj-seeds-menu-item:focus-visible { background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 2px #fa832b; outline: none; }
+.dj-seeds-menu-item[aria-disabled="true"] { color: #8c919a; cursor: default; }
+
+/* "Clear pins when the queue is cleared": the whole label is the target;
+   Materialize's own box (a span after the input, its ::before / ::after
+   tick) is turned off */
+.dj-seeds-foot { margin-top: 12px; padding-top: 4px; border-top: 1px solid #3a4149; }
+.dj-check { display: flex; align-items: center; gap: 12px; min-height: 44px; margin: 0; cursor: pointer; font-size: 14px; line-height: 20px; color: #f5f7fa; }
+.dj-check-ctl { position: relative; flex: 0 0 auto; width: 18px; height: 18px; }
+.dj-check input[type="checkbox"] { position: absolute; left: 0; top: 0; width: 18px; height: 18px; margin: 0; opacity: 0; }
+.dj-check input[type="checkbox"] + .dj-check-box { position: absolute; left: 0; top: 0; width: 18px; height: 18px; padding: 0; box-sizing: border-box; border: 2px solid #b8bcc6; border-radius: 3px; display: flex; align-items: center; justify-content: center; line-height: normal; font-size: 0; }
+/* (0,4,2): above Materialize's [type="checkbox"]:not(.filled-in) + span:not(.lever)::after (0,3,2), which loads later */
+.dj-check .dj-check-ctl input[type="checkbox"] + .dj-check-box::before { content: none; }
+.dj-check .dj-check-ctl input[type="checkbox"] + .dj-check-box::after { content: none; }
+.dj-check input[type="checkbox"]:checked + .dj-check-box { border-color: #fa832b; background: #fa832b; }
+.dj-check-box svg { visibility: hidden; }
+.dj-check input:checked + .dj-check-box svg { visibility: visible; }
+.dj-check input:focus-visible + .dj-check-box { outline: 2px solid #fa832b; outline-offset: 2px; }
+
+/* Add song's search field (kit d15): it keeps its own ring */
+.dj-add-search { position: relative; display: block; height: 44px; }
+.dj-add-search-ic { position: absolute; left: 12px; top: 13px; pointer-events: none; }
+.dj-add-search .dj-filter-input { display: block; width: 100%; height: 44px; margin: 0; padding: 0 12px 0 40px; border-radius: 6px; font-size: 13px; color-scheme: dark; }
+.dj-add-search .dj-filter-input::placeholder { color: #a0a7b3; opacity: 1; }
+.dj-add-search .dj-filter-input:focus-visible { outline: 2px solid #fa832b; outline-offset: 0; border-color: #fa832b; }
+
+/* Pick rows (Up next, Skipped, Recently played, the hits): the whole row
+   is the button; the song playing is marked as the queue marks its row,
+   without the tint */
+.dj-pick { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 0 8px; box-sizing: border-box; border: 0; border-bottom: 1px solid #3a4149; background: transparent; color: #dfe3ea; text-align: left; cursor: pointer; }
+.dj-pick:focus { background: transparent; }
+.dj-pick:hover { background: rgba(255,255,255,.05); }
+.dj-pick .dj-seed-title { color: #f0f2f5; }
+.dj-pick[aria-current="true"] { padding-left: 5px; border-left: 3px solid #657ee4; }
+.dj-pick[aria-disabled="true"] { cursor: default; }
+.dj-pick[aria-disabled="true"] .dj-seed-art { opacity: .45; }
+.dj-pick[aria-disabled="true"] .dj-seed-title, .dj-pick[aria-disabled="true"] .dj-seed-artist { color: #8c919a; }
+
+/* It slides in from the right (not under reduced motion) */
+@keyframes dj-seeds-in { from { transform: translateX(100%); } to { transform: none; } }
+.dj-seeds { animation: dj-seeds-in .18s ease-out; }
+@media (prefers-reduced-motion: reduce) { .dj-seeds { animation: none; } }
+
+/* Auto DJ genres drawer */
+/* m.js autoDjGenresOpen: the Seeds drawer's shell and kit (its scrim,
+   drawer, Close, head, title, body, segmented control, box and search
+   field, worn with the Genres drawer's own ids) and the rules below: the
+   cap's "200 max" beside the title (the phone's title row), Generated |
+   Tags | Mixed under Only | Skip, the search, one box per genre, and the
+   list's states. A kind's label stays on one line, cut short inside its
+   own segment where a translation is longer than a third of the drawer. */
+.dj-genres-head { display: flex; align-items: baseline; gap: 8px; }
+.dj-genres-max { font-size: 14px; font-weight: 600; line-height: 20px; color: #f5a05b; white-space: nowrap; }
+.dj-genres-kind-box:empty { display: none; }
+.dj-genres-kind { margin-top: 10px; }
+.dj-genres-kind .dj-seeds-mode-btn { padding: 0 4px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dj-genres-search { margin-top: 10px; }
+.dj-genres-list { margin-top: 8px; }
+.dj-genres-rows { list-style: none; margin: 0; padding: 0; }
+.dj-genres-rows > li + li { border-top: 1px solid #3a4149; }
+.dj-genres-item { overflow-wrap: anywhere; }
+.dj-genres-item.is-off { color: #8c919a; cursor: default; }
+.dj-genres-item.is-off input[type="checkbox"] + .dj-check-box { border-color: #5c6370; cursor: default; }
+.dj-genres-state { margin: 0; padding: 16px; text-align: center; font-size: 14px; line-height: 20px; color: #a0a7b3; }
+.dj-genres-state:not(:only-child) { padding: 4px 16px 8px; }
+.dj-genres-state.is-error { color: #ec8a90; }
+.dj-genres-state .spinner { width: 32px; height: 32px; }
 
 /* Now-playing BPM/key pills — sit alongside the existing metadata
    card "Year:" line. Compact pill row that only renders when at
@@ -2125,24 +2447,55 @@ select {
 }
 .discover-artist-play { color: #657ee4; }
 .discover-artist-play:hover { color: #8ea0f0; }
-/* "From the network" — same row anatomy as local results, but visually
-   marked as leads (teal match bar + peer name where genre tags would be)
-   since these tracks aren't in the library and can't be queued. */
-.discover-network {
-  /* Deterministically bounded: at most ~3 lead rows visible (the inner
-     list scrolls for the rest), so it can never starve the local song
-     list of panel height — local results are playable, these are leads. */
+/* One source at a time (docs/designs/discover-panel, alternate A): the
+   switch under the header names each source with its colour and count;
+   the chosen source's view takes the whole slot. */
+.discover-seg {
+  display: flex;
+  gap: 3px;
+  margin: 0 14px 6px 14px;
+  padding: 3px;
+  background: #1a1e25;
+  border-radius: 6px;
   flex-shrink: 0;
-  border-top: 1px solid #21252d;
-  margin-top: 4px;
 }
-.discover-network .discover-rows { min-height: 0; max-height: 116px; }
-.discover-network-header {
+.discover-seg > a {
+  flex: 1;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 6px 14px 2px 14px;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8a919e;
+  white-space: nowrap;
 }
+.discover-seg > a:hover { color: #dfe3ea; }
+.discover-seg > a > i { width: 7px; height: 7px; border-radius: 50%; background: #657ee4; flex-shrink: 0; }
+.discover-seg > a.discover-seg-network > i { background: #4fb8a8; }
+.discover-seg > a.discover-seg-peers > i { background: #d9a441; }
+.discover-seg > a > small { font-weight: 400; font-size: 10.5px; color: #6f7683; }
+.discover-seg > a.discover-seg-on { background: #262b33; color: #dfe3ea; box-shadow: inset 0 0 0 1px #444c56; }
+.discover-seg > a.discover-seg-on > small { color: #8a919e; }
+/* The similar-artists strip above the library list: no divider. */
+.discover-artists-top { border-top: 0; margin-top: 0; padding-top: 0; }
+/* A remote source's view: a line for who answered and the toggle, the
+   list, the footer — laid out like the library's so the list scrolls. */
+.discover-view { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.discover-listbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px 4px 14px;
+  font-size: 11px;
+  color: #6f7683;
+  flex-shrink: 0;
+}
+/* "The network" — same row anatomy as local results, but visually marked
+   as leads (teal match bar + peer name where genre tags would be) since
+   these tracks aren't in the library and can't be queued. */
 .discover-network-toggle {
   font-size: 10px;
   letter-spacing: 0.5px;
@@ -2162,6 +2515,413 @@ select {
 .discover-match-fill-p2p { background: #4fb8a8; }
 .discover-mb-link { color: #6f7683; }
 .discover-mb-link:hover { color: #4fb8a8; }
+/* No hover on a touch screen: the add icons stay visible. */
+@media (hover: none) {
+  .discover-add { opacity: 1; }
+}
+/* ── Recommendation modal (docs/designs/discover-modal) ────────────────
+   One window for a network or peer row. Same palette as the panel; the
+   source colour (--src) follows the row: teal = network, gold = a
+   connected server. Fixed overlay above the player and the nav bar (their
+   z-indexes are 1000 / 2500); hystmodal windows sit at 5000+, and this
+   never coexists with one. Top-anchored: a section that grows or a late
+   answer moves only the window's bottom edge. */
+.dmodal-shadow {
+  position: fixed;
+  inset: 0;
+  /* One above the phone layout's floating menu button (.fixed-action-btn,
+     4000), which otherwise sits on the window's form and close button. */
+  z-index: 4001;
+  background: rgba(0, 0, 0, .6);
+  overflow-y: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 40px 12px;
+}
+/* The window's tokens: every colour inside it is one of these. --t4 is
+   the one muted text colour (4.5:1 on every surface it sits on). */
+.dmodal {
+  --win: #2d333b; --card: #23282f; --well: #1a1e25; --btn: #363d47; --btn-h: #414957; --hover: #2c323c;
+  --div: #3a4149; --bord: #444c56; --field: #6b7482;
+  --t1: #f0f2f5; --t2: #dfe3ea; --t3: #b8bcc6; --t4: #a0a7b3;
+  --ink: #0f1216; --ok: #4fc27a; --warn: #f5a05b; --err: #e0616a; --errt: #ec8a90; --other: #b8bcc6;
+  --canon: #657ee4; --canon-t: #8ea0f0;
+  --src: #4fb8a8; --src-2: #5ec9b9;
+  position: relative;
+  width: 520px;
+  max-width: 100%;
+  margin: 0;
+  background: var(--win);
+  border-radius: 6px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .6), 0 0 0 1px rgba(255, 255, 255, .04);
+  color: var(--t2);
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: left;
+}
+.dmodal-peer { --src: #d9a441; --src-2: #e6b85c; }
+/* The window itself takes focus only from a click on its body (so a key
+   there is still the window's); it is not a control. */
+.dmodal:focus { outline: none; }
+/* One focus ring for every control in the window. */
+.dmodal-shadow .dmodal :focus-visible { outline: 2px solid var(--t1); outline-offset: 2px; }
+/* Materialize styles bare <button>s (and paints a focused one teal). */
+.dmodal button { -webkit-appearance: none; appearance: none; margin: 0; font-family: inherit; }
+.dmodal-close {
+  position: absolute; top: 8px; right: 8px; width: 32px; height: 32px; border-radius: 4px; z-index: 2; padding: 0; border: 0;
+  display: flex; align-items: center; justify-content: center; background: transparent; color: var(--t4); cursor: pointer;
+}
+.dmodal-close:focus { background: transparent; color: var(--t4); }
+.dmodal-close:hover { background: var(--btn); color: var(--t1); }
+.dmodal-head { display: flex; gap: 14px; padding: 18px 52px 14px 20px; }
+.dmodal-art {
+  width: 72px; height: 72px; border-radius: 4px; flex-shrink: 0; display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #2a3140, #1a1e25); color: rgba(255, 255, 255, .3); border: 1px solid var(--div);
+  background-size: cover; background-position: center; box-sizing: border-box;
+}
+/* An artist's window: a person in a circle; a folder's: the file
+   explorer's own folder on the well */
+.dmodal-art.dmodal-art-artist { border-radius: 50%; }
+.dmodal-art.dmodal-art-folder { background: var(--well); }
+.dmodal-head-text { min-width: 0; flex: 1; padding-top: 1px; }
+.dmodal .dmodal-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--t1); line-height: 1.25; overflow-wrap: anywhere; }
+.dmodal-artist { font-size: 13px; color: var(--t3); margin-top: 3px; overflow-wrap: anywhere; }
+/* One meta line: the server's status, the format, the match — "·" between */
+.dmodal-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-top: 6px; font-size: 11.5px; line-height: 1.45; color: var(--t4); font-variant-numeric: tabular-nums; }
+/* each part after the first carries its "·": a wrap takes it to the new line */
+.dmodal-meta-part { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.dmodal-meta-part > span { min-width: 0; overflow-wrap: anywhere; }
+.dmodal-isrc { font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; background: var(--well); padding: 1px 5px; border-radius: 3px; }
+.dmodal-status { display: inline-flex; align-items: center; gap: 6px; }
+.dmodal-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--t4); flex-shrink: 0; }
+.dmodal-status i.dmodal-dot-ok { background: var(--ok); }
+.dmodal-status i.dmodal-dot-off { background: var(--err); }
+/* Sections */
+.dmodal-section { border-top: 1px solid var(--div); padding: 12px 20px 14px; }
+.dmodal-section-h { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.dmodal .dmodal-label { margin: 0; font-size: 10.5px; line-height: 1.4; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--t4); white-space: nowrap; }
+.dmodal-hint { font-size: 11px; line-height: 1.4; color: var(--t4); font-style: italic; text-align: right; }
+.dmodal-note { font-size: 11.5px; font-style: italic; color: var(--t4); margin-right: 4px; }
+.dmodal-note-plain { font-style: normal; }
+/* Option rows */
+.dm-opt { display: flex; align-items: center; gap: 10px; padding: 7px 10px; background: var(--card); border-radius: 4px; }
+.dm-opt + .dm-opt { margin-top: 6px; }
+.dm-opt-ic { width: 28px; height: 28px; border-radius: 6px; background: var(--well); display: flex; align-items: center; justify-content: center; color: var(--t3); flex-shrink: 0; }
+.dm-opt-ic-on { background: var(--src); color: var(--ink); }
+.dm-opt-ic-ok { color: var(--ok); }
+.dm-opt-ic-err { color: var(--errt); }
+.dm-opt-body { flex: 1; min-width: 0; }
+.dm-opt-title { font-size: 12.5px; color: var(--t2); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.dm-opt-sub { font-size: 11px; color: var(--t4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dm-opt-act { display: flex; gap: 6px; flex-shrink: 0; align-items: center; }
+.dm-opt-muted .dm-opt-title, .dm-opt-muted .dm-opt-sub { color: var(--t4); }
+/* A row whose buttons sit on their own line under the text (three never fit beside it). */
+.dm-opt-wrap { flex-wrap: wrap; }
+.dm-opt-wrap > .dm-opt-act, .dm-opt-wrap > .dm-form { flex-basis: 100%; padding-left: 38px; justify-content: flex-start; margin-top: 2px; flex-wrap: wrap; }
+.dm-attrib { font-size: 10.5px; color: var(--t4); margin-top: 3px; }
+/* Preview tiles: two up; the whole tile is the play / stop button */
+.dm-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.dm-tiles > .dm-opt { margin-top: 0; }
+.dm-opt-btn { cursor: pointer; user-select: none; transition: background .12s; }
+.dm-opt-btn:hover, .dm-opt-btn:focus-visible { background: var(--hover); outline: none; }
+.dm-opt-btn:focus-visible, .dm-opt-playing, .dm-opt-playing:hover { box-shadow: inset 0 0 0 1px var(--src); }
+/* Buttons: real <button>s (an <a href> for a URL), one height. Kinds:
+   .dm-btn (secondary) · -primary (one gold fill per state) · -ghost ·
+   -quiet · -icon (square); .dm-link is a Listen link. The kind rules name
+   :focus too: Materialize paints a focused <button> teal. Disabled =
+   aria-disabled="true" (still focusable, the handler a no-op — never
+   pointer-events: none); in flight adds .is-busy. */
+.dm-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; margin: 0;
+  box-sizing: border-box; border: 0; border-radius: 4px; cursor: pointer; text-decoration: none;
+  font-size: 12.5px; font-weight: 600; line-height: 1; background: var(--btn); color: var(--t2); white-space: nowrap;
+}
+.dm-btn:focus { background: var(--btn); color: var(--t2); }
+.dm-btn:hover { background: var(--btn-h); color: var(--t1); }
+.dm-btn.dm-btn-primary, .dm-btn.dm-btn-primary:focus { background: var(--src); color: var(--ink); }
+.dm-btn.dm-btn-primary:hover { background: var(--src-2); color: var(--ink); }
+.dm-btn.dm-btn-ghost, .dm-btn.dm-btn-ghost:focus { background: transparent; border: 1px solid var(--bord); color: var(--t2); }
+.dm-btn.dm-btn-ghost:hover { background: transparent; border-color: var(--src); color: var(--t1); }
+.dm-btn.dm-btn-quiet, .dm-btn.dm-btn-quiet:focus { background: transparent; padding: 0 8px; color: var(--t3); }
+.dm-btn.dm-btn-quiet:hover { background: var(--hover); color: var(--t1); }
+.dm-btn.dm-btn-icon { width: 32px; padding: 0; }
+.dm-btn[aria-disabled="true"] { opacity: .45; cursor: default; }
+.dm-btn[aria-disabled="true"].is-busy { opacity: .6; cursor: progress; }
+.dm-btn svg { flex-shrink: 0; }
+/* A Listen link: a button that reads as a gold word */
+.dm-link, .dm-link:focus {
+  display: inline-flex; align-items: center; height: 32px; padding: 0 8px; margin: 0; box-sizing: border-box; border: 0; border-radius: 4px;
+  background: transparent; color: var(--src); font-size: 12px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+.dm-link:hover { background: transparent; color: var(--src-2); text-decoration: underline; }
+/* Invite form (inline, one line) */
+.dm-form { display: flex; gap: 6px; align-items: center; }
+.dm-input, .dm-input[type="text"] {
+  flex: 1; min-width: 0; height: 28px; margin: 0; padding: 0 8px; box-sizing: border-box;
+  font-size: 12px; color: #dfe3ea; background: #1a1e25; border: 1px solid #444c56; border-radius: 4px; box-shadow: none;
+}
+.dm-input[type="text"]:focus { border-color: var(--src); box-shadow: none; }
+/* Find elsewhere: "Search", then ghost chips (links out, and Copy title);
+   a canonical page leads, in the blue outline */
+.dm-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dm-chips-lead { font-size: 12px; color: var(--t4); margin-right: 2px; }
+.dm-chip, .dm-chip:focus {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; margin: 0; box-sizing: border-box;
+  border: 1px solid var(--bord); border-radius: 4px; background: transparent; color: var(--t2);
+  font-size: 12px; line-height: 1; text-decoration: none; white-space: nowrap; cursor: pointer;
+}
+.dm-chip:hover { background: transparent; border-color: var(--t4); color: var(--t1); }
+.dm-chip.dm-chip-canon, .dm-chip.dm-chip-canon:focus { border-color: var(--canon); color: var(--canon-t); }
+.dm-chip.dm-chip-canon:hover { background: rgba(101, 126, 228, .12); color: var(--canon-t); }
+.dm-tag {
+  display: inline-flex; align-items: center; font-size: 9.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  padding: 1px 6px; border-radius: 8px; background: var(--well); color: var(--t4); white-space: nowrap; vertical-align: middle;
+}
+.dm-tag-ok { color: var(--ok); }
+.dm-tag-src { color: var(--src); }
+/* error text is --errt: --err (#e0616a) is never text (4.29:1 on a row) */
+.dm-tag-err { color: var(--errt); }
+/* Get it's job rows: the row is its job */
+.dm-opt-sub-err { color: var(--errt); }
+/* The lookup card: the upload "Get it" would fetch, and the others to pick from */
+.dm-thumb { width: 52px; height: 29px; border-radius: 4px; background: var(--well) center / cover no-repeat; flex-shrink: 0; }
+.dm-thumb-sm { width: 40px; height: 23px; }
+.dm-others { flex-basis: 100%; padding-left: 38px; margin-top: 4px; display: grid; gap: 2px; }
+.dm-other { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.dm-other:hover, .dm-other:focus-visible { background: var(--hover); outline: none; }
+.dm-other-t { min-width: 0; line-height: 1.3; }
+.dm-other-t b { display: block; font-size: 12px; font-weight: 400; color: var(--t2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dm-other-t small { display: block; font-size: 10.5px; color: var(--t4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dm-progress { height: 4px; background: #1a1e25; border-radius: 2px; overflow: hidden; margin-top: 6px; }
+.dm-progress i { display: block; height: 100%; background: var(--src); border-radius: 2px; transition: width .4s ease; }
+.dm-progress-indet i { width: 35%; animation: dm-indet 1.4s ease-in-out infinite; }
+@keyframes dm-indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+/* Where files land (dm-dest): the path bar in the section whose copy or
+   download uses it — where a copy of the chosen scope lands, a song's
+   file, whose choice it is, Change… — and the editor that replaces it in
+   place. A path is never cut short: it wraps, each "›" travelling with the
+   folder after it, so it breaks between folders first, then inside one. */
+.dm-dest { display: grid; gap: 2px; margin: 0; padding: 9px 10px 4px 12px; background: var(--well); border-radius: 6px; }
+.dm-dest-line { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
+.dm-dest-line > svg { color: var(--src); flex-shrink: 0; margin-top: 1px; }
+.dm-dest-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-height: 32px; padding-left: 22px; }
+.dm-dest-source { font-size: 11.5px; line-height: 1.4; color: var(--t4); }
+.dm-dest-acts { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+.dm-opt + .dm-dest, .dm-opt + .dm-dest-ed, .dm-dest + .dm-opt, .dm-dest-ed + .dm-opt { margin-top: 6px; }
+/* A path (dm-dest-path): the bar's, a copy's Into / In line, the preview */
+.dm-dest-path { flex: 1 1 auto; min-width: 0; }
+.dm-dest-crumbs { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.dm-dest-crumbs b { font-weight: 600; }
+.dm-dest-crumb { display: inline-block; max-width: 100%; }
+.dm-dest-crumb > i { font-style: normal; margin: 0 5px; color: var(--t4); }
+.dm-dest-crumb-note { color: var(--t3); }
+/* A slot ("‹artist›": each song's own tag) drawn as the note is, inside its
+   folder's text — in the preview's bold source colour too — and the one
+   line under the path that says why */
+.dm-dest-slot { color: var(--t3); font-weight: 400; }
+.dm-dest-file { margin-top: 2px; font: 11.5px/1.45 ui-monospace, Consolas, monospace; color: var(--t3); overflow-wrap: anywhere; }
+.dm-dest-slots { margin-top: 2px; font-size: 11px; line-height: 1.4; color: var(--t4); }
+.dm-dest-path-bar .dm-dest-crumbs, .dm-dest-path-preview .dm-dest-crumbs { color: var(--t2); }
+.dm-dest-path-bar .dm-dest-pre { color: var(--t3); }
+.dm-dest-path-bar b, .dm-dest-path-preview b { color: var(--t1); }
+.dm-dest-path-preview .dm-dest-crumb-rendered { color: var(--src); font-weight: 600; }
+.dm-dest-path-state { margin-top: 8px; }
+.dm-dest-path-state + .dm-dest-path-state { margin-top: 2px; }
+.dm-dest-path-state .dm-dest-crumbs { font-size: 11.5px; color: var(--t3); }
+.dm-dest-path-state .dm-dest-pre { color: var(--t4); }
+.dm-dest-path-state b { color: var(--t2); }
+/* The editor ("Where copies land": the phone's destination sheet in the
+   window's look): a header — the title, whose choice is in force, what it
+   is for, Cancel — then where this item would land, the library chips,
+   the layouts as one radio group (the folder list, then Custom's field and
+   its variables under it), Use the library default and Save */
+.dm-dest-ed { display: grid; gap: 14px; margin: 0; padding: 12px; border: 1px solid var(--bord); border-radius: 6px; }
+.dm-dest-ed-h { display: flex; align-items: flex-start; gap: 8px; }
+.dm-dest-ed-titles { flex: 1 1 auto; min-width: 0; }
+.dm-dest-ed-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.dm-dest-ed-title { font-size: 13px; line-height: 1.3; font-weight: 600; color: var(--t1); }
+.dm-dest-tag { display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border: 1px solid var(--bord); border-radius: 10px; font-size: 11px; line-height: 16px; color: var(--t3); white-space: nowrap; }
+.dm-dest-tag > svg { flex-shrink: 0; }
+.dm-dest-ed-sub { margin-top: 2px; font-size: 12px; line-height: 1.4; color: var(--t3); }
+.dm-dest-ed-h > .dm-btn { flex: none; margin: -6px -6px 0 0; }
+/* Where this item would land: the bar's well, its folder icon; the file
+   the path's last crumb */
+.dm-dest-preview { display: flex; gap: 8px; align-items: flex-start; padding: 9px 10px 9px 12px; background: var(--well); border-radius: 6px; }
+.dm-dest-preview > svg { flex-shrink: 0; margin-top: 1px; color: var(--src); }
+.dm-dest-preview > .dm-c-warn { color: var(--warn); }
+.dm-dest-preview-body { flex: 1 1 auto; min-width: 0; }
+.dm-dest-preview-note { flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--t3); }
+.dm-dest-lands { margin-bottom: 1px; font-size: 11.5px; line-height: 1.4; color: var(--t3); overflow-wrap: anywhere; }
+.dm-dest-path-preview .dm-dest-slot { font-style: italic; }
+.dm-dest-crumb-file { color: var(--t2); }
+.dm-dest-field { display: grid; gap: 6px; min-width: 0; }
+.dm-dest-label { font-size: 10.5px; line-height: 1.4; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--t4); }
+/* The libraries: real buttons; the chosen one as the chosen segment is
+   (the source edge), with a check. A long name ends in "…" inside the
+   window, whole in its title */
+.dm-dest-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.dm-dest-chip, .dm-dest-chip:focus {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 88px; max-width: 100%; height: 32px; padding: 0 12px; margin: 0; box-sizing: border-box;
+  border: 1px solid var(--bord); border-radius: 6px; background: transparent; color: var(--t2); font-size: 12.5px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+.dm-dest-chip > svg { flex-shrink: 0; }
+.dm-dest-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dm-dest-chip:hover { background: transparent; border-color: var(--t4); color: var(--t1); }
+.dm-dest-chip.dm-on, .dm-dest-chip.dm-on:focus, .dm-dest-chip.dm-on:hover { background: var(--btn); border-color: var(--src); color: var(--t1); }
+.dm-dest-chip.dm-on > svg { color: var(--src); }
+.dm-dest-chip[aria-disabled="true"] { opacity: .6; cursor: default; }
+/* The layouts: one radio group, each row its native radio (back from
+   under Materialize's own drawing), its name and its template (spans: a
+   label holds phrasing content). The radio is last in its label, drawn
+   first: Materialize draws a radio of its own from a "+ span" */
+.dm-dest-opts { display: grid; gap: 2px; }
+.dm-dest-opt { display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 0; padding: 4px 8px; box-sizing: border-box; border-radius: 4px; cursor: pointer; }
+.dm-dest-opt:hover { background: var(--hover); }
+.dmodal .dm-dest-opt .dm-dest-radio { order: -1; position: static; flex: none; width: 16px; height: 16px; margin: 0; opacity: 1; pointer-events: auto; accent-color: var(--src); cursor: pointer; }
+.dm-dest-opt-text { display: block; min-width: 0; }
+.dm-dest-opt-label { display: block; font-size: 12.5px; line-height: 1.35; color: var(--t2); }
+.dm-dest-opt.dm-on .dm-dest-opt-label { font-weight: 600; color: var(--t1); }
+.dm-dest-opt-sub { display: block; font-size: 11px; line-height: 1.4; color: var(--t4); overflow-wrap: anywhere; }
+.dm-dest-mono { font-family: ui-monospace, Consolas, monospace; }
+/* "Start from an existing folder…" and its list under the layouts, then
+   Custom's field under its row's name: the variables, how a layout reads */
+.dm-dest-custom { display: grid; gap: 6px; min-width: 0; padding-left: 34px; }
+.dm-dest-folders { display: grid; justify-items: start; gap: 6px; min-width: 0; padding-left: 26px; }
+.dm-dest-folders > .dm-dest-tree { justify-self: stretch; }
+.dm-dest-ed .dm-input, .dm-dest-ed .dm-input[type="text"] {
+  height: 32px; padding: 0 10px; font-size: 12.5px; color: var(--t1); background: var(--well); border-color: var(--field);
+}
+.dm-dest-ed .dm-input::placeholder { color: var(--t4); }
+.dm-dest-ed .dm-input[type="text"]:focus { border-color: var(--src); }
+.dm-dest-ed .dm-input.is-warn, .dm-dest-ed .dm-input[type="text"].is-warn { border-color: var(--warn); }
+.dm-dest-ed .dm-input.is-err, .dm-dest-ed .dm-input[type="text"].is-err { border-color: var(--err); }
+.dm-dest-ed .dm-dest-mono[type="text"] { flex: none; width: 100%; font-size: 12px; }
+/* Empty, Custom's field and its example ("e.g. From friends or
+   {{ARTIST}}/{{ALBUM}}") take the window's font: narrower than monospace,
+   so the example is not cut on a phone */
+.dm-dest-ed .dm-dest-mono[type="text"]:placeholder-shown { font-family: inherit; }
+.dm-dest-hint { font-size: 11px; line-height: 1.4; color: var(--t4); }
+.dm-dest-err, .dm-dest-warn { display: flex; gap: 6px; align-items: flex-start; font-size: 11.5px; line-height: 1.4; color: var(--errt); }
+.dm-dest-warn { color: var(--warn); }
+.dm-dest-err > svg, .dm-dest-warn > svg { flex-shrink: 0; margin-top: 2px; }
+.dm-dest-missing { font-size: 11.5px; line-height: 1.4; color: var(--t3); }
+/* The layout's variables: real buttons, all alike */
+.dm-dest-vars { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dm-dest-var, .dm-dest-var:focus {
+  display: inline-flex; align-items: center; height: 32px; padding: 0 9px; margin: 0; box-sizing: border-box; border: 0; border-radius: 4px;
+  background: var(--btn); color: var(--t2); font: 500 11.5px/1 ui-monospace, Consolas, monospace; white-space: nowrap; cursor: pointer;
+}
+.dm-dest-var:hover { background: var(--btn-h); color: var(--t1); }
+.dm-dest-var[aria-disabled="true"] { opacity: .45; cursor: default; }
+/* "Start from an existing folder…": one level of folders, each row a
+   button, the folder the layout starts in pressed */
+.dm-dest-tree { background: var(--well); border: 1px solid var(--bord); border-radius: 4px; max-height: 224px; overflow-y: auto; }
+.dm-dest-tree-h {
+  display: flex; flex-wrap: wrap; align-items: center; min-height: 32px; padding: 0 10px; box-sizing: border-box;
+  font-size: 11.5px; line-height: 1.4; color: var(--t3); border-bottom: 1px solid var(--div); overflow-wrap: anywhere;
+}
+.dm-dest-tree-h b { color: var(--t2); font-weight: 600; }
+.dm-dest-tree-h > i { font-style: normal; margin: 0 5px; color: var(--t4); }
+.dm-dest-node, .dm-dest-node:focus {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 10px; margin: 0; box-sizing: border-box;
+  border: 0; border-radius: 0; background: transparent; color: var(--t2); font-family: inherit; font-size: 12px; line-height: 1.3;
+  text-align: left; overflow-wrap: anywhere; cursor: pointer;
+}
+.dm-dest-node > svg { flex-shrink: 0; color: var(--t3); }
+.dm-dest-node:hover, .dm-dest-node[aria-pressed="true"] { background: var(--btn); }
+.dm-dest-node[aria-pressed="true"] > svg { color: var(--src); }
+.dm-dest-node[aria-disabled="true"] { opacity: .6; cursor: default; }
+.dm-dest-node.dm-dest-node-new { border-top: 1px solid var(--div); color: var(--src); }
+.dm-dest-node-new > svg { color: var(--src); }
+.dmodal-shadow .dmodal .dm-dest-node:focus-visible { outline-offset: -2px; }
+.dm-dest-naming { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 10px; border-top: 1px solid var(--div); color: var(--src); }
+.dm-dest-naming > svg { flex-shrink: 0; }
+.dm-dest-tree-note { padding: 8px 10px; font-size: 11.5px; font-style: italic; color: var(--t4); }
+.dm-dest-tree-warn { border-top: 1px solid var(--div); font-style: normal; color: var(--warn); }
+/* Use the library default at the start, Save at the end */
+.dm-dest-ed-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--div); }
+.dm-dest-ed-foot > .dm-btn-quiet { margin-right: auto; }
+/* Phones: every target 44 px tall; Use the library default and Save share
+   their row */
+@media (max-width: 600px) {
+  .dm-dest { padding: 8px 10px 4px 10px; }
+  .dm-dest-foot { min-height: 44px; }
+  .dm-dest-chip, .dm-dest-chip:focus { height: 44px; }
+  .dm-dest-opt { min-height: 44px; }
+  .dm-dest-custom { padding-left: 8px; }
+  .dm-dest-var, .dm-dest-var:focus { height: 44px; }
+  .dm-dest-node, .dm-dest-node:focus { min-height: 44px; }
+  .dm-dest-tree { max-height: 308px; }
+  .dm-dest-ed .dm-input, .dm-dest-ed .dm-input[type="text"] { height: 44px; }
+  .dm-dest-ed-foot > .dm-btn { flex: 1 1 0; }
+  .dm-dest-ed-foot > .dm-btn-quiet { margin-right: 0; }
+}
+/* Phones: a bottom sheet, every target 44 px tall. The sheet sits on the
+   bottom edge by its auto top margin, not by flex-end: a window taller than
+   the screen would overflow above the overlay's top, where no scroll can
+   reach its title and Close. The auto margin is 0 then, and the overlay
+   scrolls from the top. */
+@media (max-width: 600px) {
+  .dmodal-shadow { padding: 24px 0 0; align-items: flex-start; }
+  .dmodal { width: 100%; margin: auto 0 0; border-radius: 14px 14px 0 0; }
+  .dmodal-close { top: 6px; right: 6px; width: 44px; height: 44px; }
+  .dmodal-head { padding: 12px 52px 10px 16px; }
+  .dmodal-art { width: 56px; height: 56px; }
+  .dmodal-section { padding: 10px 16px 12px; }
+  .dmodal-section-h { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .dmodal-hint { text-align: left; }
+  .dm-btn, .dm-link, .dm-link:focus, .dm-chip, .dm-chip:focus { height: 44px; }
+  .dm-btn.dm-btn-icon { width: 44px; }
+}
+@media (max-width: 480px) {
+  .dm-tiles { grid-template-columns: minmax(0, 1fr); }
+}
+/* Downloads strip: plug-in jobs that outlive the window that started them */
+.discover-tray { border-top: 1px solid #21252d; margin-top: 4px; padding-bottom: 6px; }
+.discover-tray-h {
+  display: flex; align-items: center; gap: 8px; padding: 6px 14px 4px; font-size: 10px; font-weight: 700;
+  letter-spacing: 1.2px; text-transform: uppercase; color: #6f7683;
+}
+.discover-tray-h > svg { flex-shrink: 0; }
+.discover-tray-count { font-weight: 600; letter-spacing: 0; text-transform: none; color: #8a919e; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.discover-job { display: flex; align-items: center; gap: 10px; padding: 4px 14px 4px 12px; }
+.discover-job:hover { background: #1e222a; }
+.discover-job-ic {
+  width: 22px; height: 22px; border-radius: 5px; background: #1a1e25; display: flex; align-items: center;
+  justify-content: center; color: #b8bcc6; flex-shrink: 0;
+}
+.discover-job-ic-on { background: #4fb8a8; color: #0f1216; }
+.discover-job-ic-peer { background: #d9a441; color: #0f1216; }
+.discover-job-ic-ok { color: #4fc27a; }
+.discover-job-ic-err { color: #e0616a; }
+.discover-job-t { flex: 1; min-width: 0; line-height: 1.3; }
+.discover-job-t b { display: block; font-size: 12px; color: #dfe3ea; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.discover-job-t small { display: block; font-size: 10.5px; color: #8a919e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.discover-job .dm-progress { --src: #4fb8a8; margin-top: 3px; height: 3px; background: #262b33; }
+.discover-job .dm-progress-peer { --src: #d9a441; }
+.discover-job-act { display: flex; gap: 4px; flex-shrink: 0; }
+.discover-job-act a { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 4px; color: #8a919e; }
+.discover-job-act a:hover { background: #262b33; color: #dfe3ea; }
+/* Downloads panel (m.js discoverDownloadsPanel): the usual file rows with
+   the song's provenance under its name. */
+.dl-panel { padding-bottom: 4px; }
+.dl-lead { margin: 0 0 8px; color: #b8bcc6; font-size: 14px; }
+.dl-bar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.dl-totals { font-size: 13px; color: #8a919e; }
+.dl-toggle { font-size: 13px; }
+.dl-toggle span { padding-left: 28px; }
+.dl-empty { color: #8a919e; }
+.dl-item .dl-ic { color: #8bb7f0; flex-shrink: 0; }
+.dl-item .dl-facts { display: block; font-size: 12px; color: #8a919e; }
+.dl-item .dl-where { display: block; font-size: 11.5px; color: #6f7683; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.dl-item-muted .dl-ic, .dl-item-muted b, .dl-item-muted .dl-facts { color: #6f7683; }
+.dl-dead { cursor: default; }
+.dl-remove { cursor: pointer; color: #e0616a; font-size: 12px; padding: 0 6px; }
+.dl-remove:hover { text-decoration: underline; }
+.discover-tray-f { display: flex; align-items: center; padding: 4px 14px 0 12px; font-size: 11px; color: #657ee4; font-weight: 600; min-height: 16px; }
+.discover-tray-f a { color: #657ee4; }
+.discover-tray-f a:hover { color: #8ea0f0; }
 /* "From your peers" — federation leads. Same anatomy as the network
    section; the amber match bar + peer name mark rows as coming from a
    PAIRED server (playable once the federation stream proxy lands). */
@@ -2243,3 +3003,1234 @@ select {
 .hotkey-btn { cursor: pointer; font-size: 12px; text-transform: uppercase; opacity: 0.7; min-width: 52px; text-align: right; }
 .hotkey-btn:hover { opacity: 1; }
 .hotkeys-disabled { opacity: 0.4; pointer-events: none; }
+
+/* ── Federation: the server picker + read-only chrome ──────────────────────
+   The app points at one server at a time. `body.on-federated-server` is the
+   single switch: it hides every nav entry a federated server cannot serve
+   and reveals the read-only note. Driven by a BODY class rather than by
+   toggling .super-hide on each item, so it composes with the flag gates
+   that already hide some entries (Sonic Path) instead of fighting them. */
+.nav-server-wrap {
+  display: flex;
+  align-items: center;
+  margin-right: 12px;
+}
+
+.nav-server-select {
+  padding: 6px 10px;
+  background-color: #262a33;
+  color: #F5F7FA;
+  border: 1px solid #444c56;
+  border-radius: 4px;
+  font-family: 'Jura', sans-serif;
+  font-size: 14px;
+  font-weight: bold;
+  cursor: pointer;
+  min-width: 150px;
+  display: block;
+  height: auto;
+}
+
+.nav-server-select:hover,
+.nav-server-select:focus {
+  border-color: #657ee4;
+  outline: none;
+}
+
+body.on-federated-server .side-nav-item.local-only {
+  display: none !important;
+}
+
+.side-nav-note {
+  display: none;
+  padding: 8px 14px;
+  margin: 4px 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #d6b45f;
+  background-color: rgba(214, 180, 95, 0.1);
+  border-left: 3px solid #d6b45f;
+}
+
+body.on-federated-server .side-nav-note {
+  display: block;
+}
+
+/* The escape hatch back to this server, shown inside the read-only note. It
+   lives in the side-nav so it survives top-bar-hidden (which hides the top-bar
+   switcher), the one state where a federated search hit could otherwise strand
+   you on a peer with no visible way home. */
+.nav-note-back {
+  display: inline-block;
+  margin-top: 6px;
+  color: #657ee4;
+  font-weight: bold;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* ── Keep a copy, from browsing a connected server (m.js browseKeep*) ────
+   The page header above the list (#browse-head: an album, an artist, a
+   folder below the library root), the row ⋯ in the ▾ / ↓ slot, the card ⋯
+   (Discover's .dpage-album-more), and the marks a copy's state leaves on
+   the page — in the window's words and colours. Focus outside the window
+   is the house ring, #fa832b. */
+/* the header: tile · title and sub · the action row under them; in a
+   column under 420 px the action row takes the column's full width */
+#browse-head { flex-shrink: 0; container-type: inline-size; }
+.browse-head { position: relative; display: grid; grid-template-columns: 72px minmax(0, 1fr); column-gap: 14px; align-items: start; padding: 12px 12px 12px 6px; }
+.browse-head-tile { grid-row: 1 / span 2; position: relative; width: 72px; height: 72px; box-sizing: border-box; border-radius: 4px; border: 1px solid #3a4149; background: #2d333b; color: #b8bcc6; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.browse-head-tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.browse-head-tile-artist { border-radius: 50%; }
+.browse-head-text { min-width: 0; }
+.browse-head-title { margin: 0; font-size: 20px; line-height: 1.2; font-weight: 600; color: #f0f2f5; overflow-wrap: anywhere; }
+.browse-head-sub { margin-top: 3px; font-size: 13px; line-height: 1.45; color: #b8bcc6; overflow-wrap: anywhere; }
+.browse-head-acts { grid-column: 2; min-width: 0; margin-top: 10px; }
+.browse-head-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 32px; }
+.browse-head-line { flex: 1 1 200px; min-width: 0; font-size: 12.5px; line-height: 1.35; color: #a0a7b3; overflow-wrap: anywhere; }
+.browse-head-live { margin-top: 6px; font-size: 12px; line-height: 1.4; color: #a0a7b3; overflow-wrap: anywhere; }
+.browse-head-live:empty { display: none; }
+/* the bar's holder takes no cell of the grid (no row, no row gap): the bar
+   sits on the header's foot */
+.browse-head > [data-head="bar"] { display: contents; }
+.browse-head-bar { position: absolute; left: 6px; right: 12px; bottom: 0; height: 3px; border-radius: 2px; background: #363d47; overflow: hidden; }
+.browse-head-bar i { display: block; height: 100%; border-radius: 2px; background: #d9a441; }
+@container (max-width: 419px) {
+  .browse-head { grid-template-columns: 56px minmax(0, 1fr); row-gap: 10px; }
+  .browse-head-tile { grid-row: auto; width: 56px; height: 56px; }
+  .browse-head-title { font-size: 18px; }
+  .browse-head-acts { grid-column: 1 / -1; margin-top: 0; }
+}
+/* "Keep a copy…": gold-outlined; once a copy has a state the box stays
+   and the words change (the same states as the window's) */
+.browse-keep { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; margin: 0; box-sizing: border-box; border-radius: 4px; border: 1px solid rgba(217, 164, 65, .6); background: transparent; color: #e6b85c; font-family: inherit; font-size: 13px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer; flex: none; }
+.browse-keep .browse-keep-ic { flex: none; display: block; color: #d9a441; }
+.browse-keep:focus { background-color: transparent; outline: none; }
+.browse-keep:hover { background-color: rgba(217, 164, 65, .12); border-color: #d9a441; }
+.browse-keep:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+.browse-keep-on { color: #dfe3ea; }
+.browse-keep-on.bk-other, .browse-keep-on.bk-kept, .browse-keep-on.bk-yours, .browse-keep-on.bk-skipped,
+.browse-keep-on.bk-stopped, .browse-keep-on.bk-refused, .browse-keep-on.bk-failed { border-color: #444c56; }
+.browse-keep-pct { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; color: #e6b85c; }
+.browse-keep-plain { display: inline-flex; align-items: center; min-height: 32px; font-size: 13px; font-weight: 600; }
+/* never past the column (a long server's name in "Copying from …", at a
+   phone's width): the words shrink to an ellipsis — the full words are in
+   the name and the tooltip — the glyph and the figure keep their size */
+.browse-keep, .browse-keep-plain { max-width: 100%; min-width: 0; }
+.browse-keep-plain .browse-keep-st { max-width: 100%; min-width: 0; }
+.browse-keep .browse-keep-w, .browse-keep-plain .browse-keep-w { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* a state's words and glyph: a gold dot while it copies (grey for another
+   server's), a clock while it waits, a check once in, a warning otherwise */
+.browse-keep-st { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.browse-keep-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: #d9a441; }
+.bk-other .browse-keep-dot { background: #b8bcc6; }
+.bk-queued, .bk-copying, .bk-stopping, .bk-other, .bk-yours { color: #dfe3ea; }
+.bk-kept { color: #4fc27a; }
+.bk-skipped, .bk-stopped, .bk-refused { color: #f5a05b; }
+.bk-failed { color: #ec8a90; }
+.bk-queued .browse-keep-ic, .bk-yours .browse-keep-ic { color: #b8bcc6; }
+/* the header button's glyph follows its state (gold is the idle one's) */
+.browse-keep.bk-kept .browse-keep-ic { color: #4fc27a; }
+.browse-keep.bk-queued .browse-keep-ic, .browse-keep.bk-yours .browse-keep-ic { color: #b8bcc6; }
+.browse-keep.bk-skipped .browse-keep-ic, .browse-keep.bk-stopped .browse-keep-ic, .browse-keep.bk-refused .browse-keep-ic { color: #f5a05b; }
+.browse-keep.bk-failed .browse-keep-ic { color: #ec8a90; }
+/* the marks: after an album page's song's artist, on an album card's line
+   (under the year, a fixed height: a state that arrives never grows the
+   card), after a folder row's name */
+.browse-keep-row { white-space: nowrap; font-size: 13px; }
+.browse-keep-row .browse-keep-st { gap: 4px; vertical-align: -1px; line-height: 1; }
+.browse-keep-sep { color: #a0a7b3; }
+.browse-keep-card { height: 16px; margin-top: 2px; font-size: 11px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.browse-keep-card .browse-keep-st { gap: 4px; max-width: 100%; vertical-align: top; }
+.browse-keep-card .browse-keep-w { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.browse-keep-card .browse-keep-dot, .browse-keep-folder .browse-keep-dot { width: 7px; height: 7px; margin: 0 1.5px; }
+.browse-keep-card .bk-copying { color: #d9a441; }
+.browse-keep-folder { margin-left: 10px; font-size: 13px; white-space: nowrap; vertical-align: top; }
+.browse-keep-folder:empty { display: none; }
+.browse-keep-folder .browse-keep-st { gap: 4px; }
+.browse-keep-folder .bk-copying { color: #d9a441; }
+/* the row ⋯: the tab it replaces (▾ Add To Playlist, ↓ Download Directory),
+   at the same metrics, so a connected server's rows look like this one's */
+.browse-keep-tab { float: right; min-width: 28px; height: 14px; padding: 0 3px; margin: 0; box-sizing: border-box; border: 0; border-right: 1px solid rgba(255, 255, 255, .1); border-bottom-left-radius: 3px; background-color: rgba(255, 255, 255, .08); color: #bbb; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.song-button-box .browse-keep-tab svg { display: block; padding-top: 0; }
+.browse-keep-tab:focus { background-color: rgba(255, 255, 255, .08); outline: none; }
+.browse-keep-tab:hover { background-color: rgba(255, 255, 255, .15); color: #fff; }
+.browse-keep-tab:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; position: relative; z-index: 101; }
+/* no hover (a touch screen, any width): every browse row's controls — this
+   server's rows too, so a mixed search stays one system — come into the
+   row's flow at 44 px, and the card ⋯ stays up with a 44 px target */
+@media (hover: none) {
+  #filelist .collection-item { align-items: center; min-height: 54px; box-sizing: border-box; }
+  #filelist .collection-item > .dirz, #filelist .collection-item > .filez, #filelist .collection-item > .playlistz,
+  #filelist .collection-item > .fileplaylistz { flex: 1 1 auto; min-width: 0; }
+  #filelist .collection-item > .song-button-box { position: static; display: flex; align-self: center; flex: none; gap: 0; padding-right: 4px; }
+  #filelist .song-button-box > .songDropdown, #filelist .song-button-box > .fileAddToPlaylist, #filelist .song-button-box > .downloadDir,
+  #filelist .song-button-box > .addFileplaylist, #filelist .song-button-box > .downloadFileplaylist, #filelist .song-button-box > .browse-keep-tab {
+    float: none; width: 44px; min-width: 44px !important; height: 44px; padding: 0 !important; display: flex; align-items: center; justify-content: center;
+    background-color: transparent; border: 0; border-radius: 0; color: #c9ccd1;
+  }
+  #filelist .song-button-box > * > svg { width: 18px; height: 18px; padding-top: 0; vertical-align: middle !important; fill: #c9ccd1; }
+  #filelist .song-button-box > .browse-keep-tab > svg { height: 6px; }
+  #filelist .song-button-box > .renamePlaylist, #filelist .song-button-box > .deletePlaylist, #filelist .song-button-box > .removePlaylistSong {
+    float: none; height: 44px; display: flex; align-items: center;
+  }
+  .browse-keep { height: 44px; }
+  .browse-head-row { min-height: 44px; }
+  .browse-keep-more::before { content: ''; position: absolute; inset: -4px; border-radius: 50%; }
+}
+
+/* Header above each server's block in a multi-server search result. */
+.search-server-header {
+  padding: 12px 12px 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #8bb7f0;
+}
+
+.search-server-note {
+  color: #999;
+  font-weight: 400;
+}
+/* A connected server's window: Listen (the play row, then the album and
+   the artist as fact rows: a label column, the name and its facts, the
+   links), then Keep a copy (one card: a choice of scope, where the copy
+   lands, one Add — the card is the job) */
+.dm-play { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+/* The play disc, in every window: a gold glyph on a grey disc (teal in a
+   network window) — never a second gold fill beside Keep's primary */
+.dm-play-btn, .dm-play-btn:focus {
+  width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: var(--btn); color: var(--src);
+  display: flex; align-items: center; justify-content: center; flex-shrink: 0; cursor: pointer;
+}
+.dm-play-btn:hover { background: var(--btn-h); color: var(--src); }
+/* a folder's, until it is counted: dimmed, still focusable */
+.dm-play-btn[aria-disabled="true"] { opacity: .45; cursor: default; }
+.dm-play-body { flex: 1 1 160px; min-width: 0; }
+.dm-play-title { font-size: 13px; font-weight: 600; color: var(--t1); }
+.dm-play-sub { font-size: 11.5px; color: var(--t4); overflow-wrap: anywhere; }
+.dm-play-act { display: flex; gap: 6px; flex-shrink: 0; }
+.dm-facts { margin-top: 8px; }
+.dm-fact { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; column-gap: 10px; align-items: center; min-height: 36px; }
+.dm-fact-label { font-size: 11.5px; color: var(--t4); }
+.dm-fact-body { min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.dm-fact-name { font-size: 12px; font-weight: 600; color: var(--t2); margin-right: 8px; }
+.dm-fact-more { font-size: 11.5px; color: var(--t4); }
+.dm-fact-links { display: flex; flex-wrap: nowrap; margin-right: -8px; }
+/* Keep a copy: one card — the choice strip, under Artist the only-missing
+   checkbox, then the path bar or the copy's state (dm-keep-body), then its
+   actions, the primary last */
+.dm-keep { background: var(--card); border-radius: 6px; padding: 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.dm-keep > *, .dm-keep-body > * { min-width: 0; }
+.dm-keep-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+/* What to copy: a radio group drawn as segments, equal columns, every one
+   as tall as the tallest; the radio itself out of sight but focusable, its
+   ring drawn on the segment. A segment with a state of its own (not the
+   chosen one) leads with a marker, its state word in the sub's place. */
+.dm-segs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: stretch; gap: 3px; padding: 3px; background: var(--well); border-radius: 6px; }
+.dm-seg {
+  position: relative; display: flex; flex-direction: column; justify-content: center; min-width: 0; min-height: 40px; margin: 0;
+  padding: 5px 9px; box-sizing: border-box; border-radius: 4px; background: transparent; cursor: pointer; font-size: 13px; color: var(--t3);
+}
+.dm-seg:hover { background: var(--hover); }
+.dm-seg.dm-on { background: var(--btn); box-shadow: inset 0 0 0 1px var(--src); }
+.dm-seg-text { display: flex; flex-direction: column; min-width: 0; }
+.dm-seg-label { display: flex; align-items: center; gap: 5px; font-size: 12.5px; line-height: 1.3; font-weight: 600; color: var(--t3); }
+.dm-seg.dm-on .dm-seg-label { color: var(--t1); }
+.dm-seg-sub { font-size: 11px; line-height: 1.3; color: var(--t4); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.dm-seg.dm-on .dm-seg-sub { color: var(--t3); }
+.dm-seg-mark { display: flex; flex: none; }
+.dm-seg-mark > i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+/* Materialize hides radios with (0,2,0) and draws its own from a "+ span" */
+.dmodal .dm-seg .dm-seg-input { position: absolute; left: 0; top: 0; width: 1px; height: 1px; margin: 0; padding: 0; opacity: 0; pointer-events: none; }
+.dmodal-shadow .dmodal .dm-seg:has(.dm-seg-input:focus-visible) { outline: 2px solid var(--t1); outline-offset: 1px; }
+.dm-c-t3 { color: var(--t3); }
+.dm-c-src { color: var(--src); }
+.dm-c-other { color: var(--other); }
+.dm-c-ok { color: var(--ok); }
+.dm-c-warn { color: var(--warn); }
+.dm-c-errt { color: var(--errt); }
+/* "Only the albums you don't have": the native box, back from under
+   Materialize's own drawing ((0,2,0) hides it) */
+.dm-check { display: flex; align-items: center; gap: 8px; min-height: 32px; margin: 0; font-size: 12.5px; line-height: 1.35; color: var(--t2); cursor: pointer; }
+.dmodal .dm-check input[type="checkbox"] { position: static; flex: none; width: 16px; height: 16px; margin: 0; opacity: 1; pointer-events: auto; accent-color: var(--src); }
+/* The outcome block, on the card itself: a tile tinted by what happened,
+   the headline in its colour with the % beside it, the server's line, at
+   most one muted line, the bar, where the files go or went */
+.dm-out { display: flex; gap: 12px; align-items: flex-start; }
+.dm-out-tile { width: 32px; height: 32px; flex: none; border-radius: 6px; display: flex; align-items: center; justify-content: center; }
+.dm-out-tile-gold { background: rgba(217, 164, 65, .16); color: #d9a441; }
+.dm-out-tile-ok { background: rgba(79, 194, 122, .14); color: var(--ok); }
+.dm-out-tile-warn { background: rgba(245, 160, 91, .14); color: var(--warn); }
+.dm-out-tile-err { background: rgba(224, 97, 106, .16); color: var(--errt); }
+.dm-out-tile-grey { background: rgba(184, 188, 198, .12); color: var(--t3); }
+.dm-out-text { flex: 1 1 auto; min-width: 0; }
+.dm-out-head { display: flex; align-items: baseline; gap: 8px; }
+.dm-out-headline { flex: 1 1 auto; min-width: 0; font-size: 14px; line-height: 1.3; font-weight: 600; color: var(--t1); overflow-wrap: anywhere; }
+.dm-out-headline.dm-tone-ok { color: var(--ok); }
+.dm-out-headline.dm-tone-warn { color: var(--warn); }
+.dm-out-headline.dm-tone-err { color: var(--errt); }
+.dm-out-pct { flex: none; font-size: 13px; line-height: 1.3; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--src); }
+.dm-out-pct.dm-out-pct-other { color: var(--other); }
+.dm-out-sub, .dm-out-muted { margin-top: 2px; font-size: 12px; line-height: 1.45; color: var(--t3); overflow-wrap: anywhere; }
+.dm-out-muted { color: var(--t4); }
+.dm-out .dm-progress { margin-top: 8px; background: var(--btn); }
+.dm-out .dm-progress-other i { background: var(--other); }
+@media (prefers-reduced-motion: reduce) {
+  .dm-out .dm-progress-indet i { width: 100%; margin: 0; opacity: .35; animation: none; }
+}
+/* What only a screen reader hears: the finished headline's sub */
+.dm-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* A start the server did not take: why, above the actions */
+.dm-keep-line { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; line-height: 1.45; color: var(--t2); }
+.dm-keep-line > svg { flex: none; margin-top: 2px; color: var(--warn); }
+/* A right lost while the window was open: the card holds this line alone */
+.dm-keep-plain { display: flex; gap: 10px; align-items: center; min-height: 32px; font-size: 12.5px; line-height: 1.45; color: var(--t3); }
+.dm-keep-plain > svg { flex: none; color: var(--t4); }
+.dm-keep-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+/* Under Artist, what an artist copy leaves out */
+.dm-keep-out { display: flex; gap: 8px; align-items: flex-start; margin-top: -2px; font-size: 12px; line-height: 1.45; color: var(--t4); overflow-wrap: anywhere; }
+.dm-keep-out > svg { flex: none; margin-top: 2px; }
+/* A folder past the songs one copy takes here: the card holds this alone */
+.dm-keep-cap { display: flex; gap: 10px; align-items: flex-start; min-height: 32px; font-size: 12.5px; line-height: 1.45; color: var(--t2); overflow-wrap: anywhere; }
+.dm-keep-cap > svg { flex: none; margin-top: 1px; color: var(--warn); }
+/* a name with no space in it (a folder's, an album's) breaks anywhere,
+   never past the card */
+.dm-keep-out > span, .dm-keep-cap > span, .dm-land-note > span { min-width: 0; }
+/* Where a folder lands: one radio group, each row its native radio (back
+   from under Materialize's own drawing, last in its label, drawn first),
+   its name and what it means; the chosen row as the chosen segment is.
+   Under it the chosen landing's place: as on the peer in the bar's well
+   (its files under the path, the peer's path in the foot), into a folder
+   in its own box — the libraries, this server's folders, where the files
+   go, that nothing is saved */
+.dm-land-label { margin-bottom: 6px; font-size: 12px; line-height: 1.4; font-weight: 600; color: var(--t2); }
+.dm-land { display: grid; gap: 2px; }
+.dm-land-opt {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 10px; align-items: center; min-height: 40px; margin: 0;
+  padding: 6px 10px; box-sizing: border-box; border-radius: 4px; cursor: pointer;
+}
+.dm-land-opt:hover { background: var(--hover); }
+.dm-land-opt.dm-on { background: var(--btn); box-shadow: inset 0 0 0 1px var(--src); }
+.dmodal .dm-land-opt .dm-land-radio { grid-column: 1; grid-row: 1; position: static; width: 16px; height: 16px; margin: 0; opacity: 1; pointer-events: auto; accent-color: var(--src); cursor: pointer; }
+/* the row draws the keyboard's ring, as the stacked segments do */
+.dmodal-shadow .dmodal .dm-land-opt:has(.dm-land-radio:focus-visible) { outline: 2px solid var(--t1); outline-offset: 1px; }
+.dmodal-shadow .dmodal .dm-land-opt .dm-land-radio:focus-visible { outline: none; }
+.dm-land-text { grid-column: 2; grid-row: 1; display: block; min-width: 0; }
+.dm-land-name { display: block; font-size: 12.5px; line-height: 1.35; font-weight: 600; color: var(--t2); overflow-wrap: anywhere; }
+.dm-land-opt.dm-on .dm-land-name { color: var(--t1); }
+.dm-land-sub { display: block; font-size: 11px; line-height: 1.4; color: var(--t4); }
+.dm-land-files { display: grid; gap: 1px; margin-top: 4px; padding-left: 22px; min-width: 0; }
+.dm-land-file { font: 11.5px/1.45 ui-monospace, Consolas, monospace; color: var(--t3); overflow-wrap: anywhere; }
+.dm-land-more { font-size: 11.5px; line-height: 1.45; color: var(--t4); }
+.dm-land-into { display: grid; gap: 12px; padding: 12px; min-width: 0; border: 1px solid var(--bord); border-radius: 6px; }
+.dm-land-into > * { min-width: 0; }
+.dm-land-field { display: grid; gap: 6px; min-width: 0; }
+.dm-land-field > .dm-land-label { margin-bottom: 0; }
+.dm-land-into .dm-input, .dm-land-into .dm-input[type="text"] {
+  height: 32px; padding: 0 10px; font-size: 12.5px; color: var(--t1); background: var(--well); border-color: var(--field);
+}
+.dm-land-into .dm-input::placeholder { color: var(--t4); }
+.dm-land-into .dm-input[type="text"]:focus { border-color: var(--src); }
+.dm-land-preview { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; background: var(--well); border-radius: 4px; }
+.dm-land-preview > svg { flex-shrink: 0; margin-top: 1px; color: var(--src); }
+.dm-land-preview-body { flex: 1 1 auto; min-width: 0; }
+.dm-land-preview .dm-land-files { padding-left: 0; }
+.dm-land-note { display: flex; gap: 6px; align-items: flex-start; font-size: 11.5px; line-height: 1.4; color: var(--t4); overflow-wrap: anywhere; }
+.dm-land-note > svg { flex: none; margin-top: 2px; }
+.dm-land-foot { font-size: 11.5px; line-height: 1.4; color: var(--t4); overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .dm-play-btn, .dm-play-btn:focus { width: 44px; height: 44px; }
+  /* every target 44 px tall; the actions share their row, a lone one the
+     card's width, the primary still last */
+  .dm-keep { padding: 10px; }
+  .dm-seg { min-height: 44px; }
+  .dm-check { min-height: 44px; }
+  .dm-keep-acts > .dm-btn { flex: 1 1 0; }
+  .dm-land-opt { min-height: 44px; }
+  .dm-land-into { padding: 10px; }
+  .dm-land-into .dm-input, .dm-land-into .dm-input[type="text"] { height: 44px; }
+}
+/* Phones: the queue buttons under the play row's title; a fact row's
+   links under its facts, never alone on a line of their own; the choice
+   strip as stacked rows, each with its radio in sight */
+@media (max-width: 480px) {
+  .dm-play { row-gap: 6px; }
+  .dm-play-act { flex-basis: 100%; padding-left: 56px; flex-wrap: wrap; }
+  .dm-fact { grid-template-columns: 44px minmax(0, 1fr); align-items: baseline; padding-top: 6px; }
+  .dm-fact-links { grid-column: 2; flex-wrap: wrap; margin: 0 0 0 -8px; }
+  .dm-segs { grid-auto-flow: row; grid-template-columns: minmax(0, 1fr); }
+  .dm-seg { display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 10px; align-items: center; min-height: 44px; padding: 8px 10px; }
+  .dmodal .dm-seg .dm-seg-input { position: static; grid-column: 1; grid-row: 1; width: 16px; height: 16px; opacity: 1; pointer-events: auto; accent-color: var(--src); }
+  .dmodal-shadow .dmodal .dm-seg .dm-seg-input:focus-visible { outline: none; }   /* the row draws the ring */
+  .dm-seg-text { grid-column: 2; grid-row: 1; }
+  .dm-seg-label { font-size: 13px; }
+  .dm-seg-sub { font-size: 11.5px; line-height: 1.35; }
+}
+
+/* ── Add from YouTube (alpha/ytdl-ui.js) ────────────────────────────────
+   The sidenav entry's state pill, the left column's panel, and its two
+   windows ("Where new songs land", "Choose a folder"). The panel is on
+   the page, not in a .dmodal: it declares the window's tokens itself, and
+   the resets the window scopes to .dmodal; its focus ring is the page's
+   orange. The windows are .dmodal-shadow > .dmodal (the house sheet below
+   600 px). Teal --src is the accent; gold (a connected server) never
+   shows here. */
+
+/* The pill: glyph + number, outlined in its state's colour; the words in
+   its place are #nav-ytdl-sr (.dm-sr). #sidenav svg fills and stretches
+   every sidenav svg — not this one. */
+#sidenav .nav-ytdl-pill {
+  margin-left: auto; margin-right: 12px; flex: none; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px;
+  box-sizing: border-box; border: 1px solid rgba(79, 184, 168, .55); border-radius: 9px; color: #4fb8a8;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen-Sans, Ubuntu, Cantarell, 'Helvetica Neue', sans-serif;
+  font-size: 11.5px; line-height: 1; font-weight: 700;
+}
+#sidenav .nav-ytdl-pill svg { display: block; flex: none; width: 11px; height: 11px; margin: 0; fill: none; }
+#sidenav .nav-ytdl-pill.is-failed { border-color: rgba(245, 160, 91, .55); color: #f5a05b; }
+#sidenav .nav-ytdl-pill.is-added { border-color: rgba(79, 194, 122, .55); color: #4fc27a; }
+
+/* The panel: the window's tokens on the page */
+.ytdl-panel {
+  --win: #2d333b; --card: #23282f; --well: #1a1e25; --btn: #363d47; --btn-h: #414957; --hover: #2c323c;
+  --div: #3a4149; --bord: #444c56; --field: #6b7482;
+  --t1: #f0f2f5; --t2: #dfe3ea; --t3: #b8bcc6; --t4: #a0a7b3;
+  --ink: #0f1216; --ok: #4fc27a; --warn: #f5a05b; --err: #e0616a; --errt: #ec8a90;
+  --src: #4fb8a8; --src-2: #5ec9b9;
+  display: flex; flex-direction: column; gap: 12px; padding: 0 12px 16px 6px;
+  color: var(--t2); font-size: 13px; line-height: 1.4; text-align: left;
+}
+/* Materialize styles bare <button>s, labels, headings and radios */
+.ytdl-panel button { -webkit-appearance: none; appearance: none; margin: 0; font-family: inherit; }
+.ytdl-panel :focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+.ytdl-panel .ytp-label, .ytw .ytw-label {
+  display: block; margin: 0; font-size: 10.5px; line-height: 1.4; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--t4); white-space: nowrap;
+}
+.ytdl-panel .ytp-input {
+  display: block; width: 100%; height: 32px; box-sizing: border-box; margin: 0; padding: 0 10px;
+  background: var(--well); border: 1px solid var(--bord); border-radius: 4px; box-shadow: none;
+  color: var(--t2); font-family: inherit; font-size: 13px; line-height: normal;
+}
+.ytdl-panel .ytp-input:focus { color: var(--t1); box-shadow: none; }
+.ytdl-panel .ytp-input::placeholder { color: var(--t4); opacity: 1; }
+.ytdl-panel .ytp-input.is-warn { border-color: var(--warn); }
+/* one height below 28 px for a row's buttons */
+.dm-btn.yt-btn-sm { height: 28px; }
+.yt-mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.yt-ic { display: block; flex: none; }
+
+/* The link field, and its one line when needed */
+.ytp-linkbox { display: flex; flex-direction: column; gap: 8px; }
+.ytp-link { position: relative; }
+.ytdl-panel .ytp-link-input { color: var(--t1); }
+.ytdl-panel .ytp-link-input.has-clear { padding-right: 38px; }
+.ytdl-panel .ytp-clear, .ytdl-panel .ytp-clear:focus {
+  position: absolute; right: 2px; top: 2px; width: 28px; height: 28px; display: flex; align-items: center; justify-content: center;
+  padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--t4); cursor: pointer;
+}
+.ytdl-panel .ytp-clear:hover { background: var(--btn); color: var(--t1); }
+.ytp-note { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; line-height: 16px; color: var(--t2); }
+.ytp-note-ic { display: flex; margin-top: 1px; }
+.ytp-note-text { min-width: 0; }
+.ytp-note.is-err, .ytp-note.is-err .ytp-note-ic { color: var(--errt); }
+.ytp-note.is-warn .ytp-note-ic { color: var(--warn); }
+.ytp-note.is-note { padding-left: 1px; color: var(--t4); }
+
+/* The card */
+.ytp-card { display: flex; flex-direction: column; gap: 12px; padding: 14px; background: var(--card); border-radius: 6px; }
+.ytp-card.ytp-card-wait { gap: 10px; }
+.ytp-card.ytp-card-slow { gap: 6px; }
+.ytp-reading { font-size: 12.5px; line-height: 18px; color: var(--t3); }
+.ytp-slow { display: flex; flex-wrap: wrap; align-items: center; column-gap: 2px; min-height: 32px; font-size: 12.5px; line-height: 18px; }
+.ytp-slow-text { margin-right: 2px; color: var(--t3); }
+.yt-bar { height: 4px; background: var(--well); border-radius: 2px; overflow: hidden; }
+.yt-bar.yt-bar-3 { height: 3px; }
+.yt-bar i { display: block; width: 35%; height: 100%; background: var(--src); border-radius: 2px; animation: yt-indet 1.4s ease-in-out infinite; }
+@keyframes yt-indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+/* a line with a glyph: warnings (--warn glyph, --t2 words), errors
+   (--errt), and the quiet offline one */
+.ytp-line { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.45; }
+.ytp-line-ic { flex: none; display: flex; margin-top: 1px; }
+.ytp-line-body { flex: 1 1 auto; min-width: 0; }
+.ytp-line-text { color: var(--t2); overflow-wrap: anywhere; }
+.ytp-line.is-warn .ytp-line-ic { color: var(--warn); }
+.ytp-line.is-err .ytp-line-ic, .ytp-line.is-err .ytp-line-text { color: var(--errt); }
+.ytp-line.is-muted .ytp-line-ic { color: var(--t4); }
+.ytp-line.is-muted .ytp-line-text { color: var(--t3); }
+.ytp-line-links { display: flex; flex-wrap: wrap; align-items: center; column-gap: 2px; margin-left: -8px; }
+.ytp-dot { flex: none; color: var(--t4); font-size: 12px; line-height: 1; }
+.ytp-retry { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.ytp-late { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 12.5px; line-height: 1.45; }
+.ytp-late-ic { flex: none; display: flex; color: var(--t4); }
+.ytp-late-body { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 2px; }
+.ytp-late-text { margin-right: 2px; color: var(--t2); }
+.ytp-late-note { color: var(--t4); }
+/* the thumbnail (the video's, else flat blocks) and the four fields */
+.ytp-found { display: flex; gap: 12px; align-items: flex-start; }
+.ytp-thumb {
+  position: relative; width: 128px; height: 72px; flex: none; border-radius: 4px; overflow: hidden;
+  background: #2b313a center / cover no-repeat;
+}
+.ytp-thumb i, .ytp-rthumb i { position: absolute; left: 0; right: 0; bottom: 0; height: 38%; background: #20252c; }
+.ytp-thumb b, .ytp-rthumb b { position: absolute; left: 34%; top: 24%; width: 32%; height: 44%; border-radius: 3px; background: #3a414b; }
+.ytp-thumb.is-blank { background: var(--well); }
+.ytp-fields { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 8px; }
+.ytp-field { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ytp-field.ytp-wide { grid-column: 1 / -1; }
+.ytdl-panel .ytp-fields .ytp-label { line-height: 14px; }
+.ytp-help { grid-column: 1 / -1; font-size: 12px; line-height: 16px; color: var(--t4); }
+/* where the tags came from; what the clean-up took out, to put back */
+.ytp-source { display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--t4); }
+.ytp-source-ic { display: flex; color: var(--t4); }
+.ytp-source.is-ok .ytp-source-ic { color: var(--ok); }
+.ytp-source.is-warn { color: var(--t2); }
+.ytp-source.is-warn .ytp-source-ic { color: var(--warn); }
+.ytp-cleaned { display: flex; flex-direction: column; gap: 6px; }
+.ytp-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding-left: 20px; }
+.ytdl-panel .ytp-chip, .ytdl-panel .ytp-chip:focus, .ytw .ytp-chip, .ytw .ytp-chip:focus {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; box-sizing: border-box;
+  border: 1px solid var(--bord); border-radius: 4px; background: transparent; color: var(--t2);
+  font-size: 12px; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+.ytdl-panel .ytp-chip:hover, .ytw .ytp-chip:hover { border-color: var(--t4); color: var(--t1); }
+.ytp-chip-ic { display: flex; color: var(--t4); }
+.ytp-div { height: 1px; background: var(--div); }
+/* SAVES TO: the crumbs with a NEW pill on each folder that will be made,
+   Change at the right; "about _.mp3 · letters…" under them */
+.ytp-saves { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 10px; row-gap: 2px; align-items: center; min-height: 32px; }
+.ytdl-panel .ytp-change { margin-right: -8px; }
+.ytp-saves-path { min-width: 0; font-size: 13px; line-height: 18px; color: var(--t2); }
+.ytp-letters { grid-column: 2 / 3; margin-top: -6px; font-size: 12px; line-height: 16px; color: var(--t4); }
+.ytp-letters .yt-mono { font-size: 11.5px; color: var(--t3); }
+.yt-crumbs { overflow-wrap: break-word; }
+/* A narrow column (a 600–1024 px window, a long label in German): the
+   label goes over the path before a folder name has to break. */
+.ytdl-panel { container-type: inline-size; }
+@container (max-width: 420px) {
+  .ytp-saves { grid-template-columns: minmax(0, 1fr) auto; }
+  .ytp-saves-label { grid-column: 1 / -1; }
+  .ytp-letters { grid-column: 1 / -1; margin-top: 0; }
+}
+.yt-sep { margin: 0 5px; color: var(--t4); }
+/* each folder name its own bidi run: a right-to-left name keeps the ›
+   order (the text joins wrap each in an isolate, ytdl-ui.js crumbLine) */
+.yt-crumb, .ytw-tree-h b, .ytw-tree-h span { unicode-bidi: isolate; }
+.yt-crumb.is-trap { color: var(--warn); }
+.dm-tag.yt-new { margin-left: 6px; line-height: 1.4; vertical-align: 1px; }
+/* why Add is off, over the button */
+.ytp-reason { margin-bottom: -6px; font-size: 12px; line-height: 16px; color: var(--t3); text-align: right; }
+.ytp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ytp-foot .ytp-add { flex: none; }
+
+/* The format menu (opens upward at the card's foot) and an Added row's ⋯:
+   the board's menu colours (there is no house menu) */
+.yt-fmt, .yt-more { position: relative; flex: none; }
+.dm-btn.yt-fmt-btn { position: relative; }
+.yt-fmt.is-open > .dm-btn, .yt-fmt.is-open > .dm-btn:focus { background: var(--btn-h); color: var(--t1); }
+.yt-menu {
+  position: absolute; z-index: 5; box-sizing: border-box; background: #2a2a2e; border: 1px solid #444444; border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .5);
+}
+.yt-fmt-menu { left: 0; width: 280px; max-width: calc(100vw - 32px); padding: 4px 0; }
+.yt-fmt-menu.is-up { bottom: calc(100% + 4px); }
+.yt-fmt-menu.is-down { top: calc(100% + 4px); }
+.yt-menu .yt-fmt-item, .yt-menu .yt-fmt-item:focus {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; margin: 0; padding: 6px 10px; box-sizing: border-box; border: 0;
+  background: transparent; font-family: inherit; text-align: left; white-space: nowrap; cursor: pointer;
+}
+.yt-menu .yt-fmt-item:hover, .yt-menu .yt-fmt-item:focus-visible, .yt-menu .yt-more-item:hover, .yt-menu .yt-more-item:focus-visible {
+  background: rgba(255, 255, 255, .1); outline: none;
+}
+/* the keyboard's item: the tint and a ring inside it (the panel's orange,
+   the window's white — the tint alone is 1.4:1) */
+.ytdl-panel .yt-menu .yt-fmt-item:focus-visible, .ytdl-panel .yt-menu .yt-more-item:focus-visible { box-shadow: inset 0 0 0 2px #fa832b; }
+.ytw .yt-menu .yt-fmt-item:focus-visible, .ytw .yt-menu .yt-more-item:focus-visible { box-shadow: inset 0 0 0 2px var(--t1); }
+.yt-fmt-check { flex: none; width: 14px; display: flex; margin-top: 3px; color: var(--src); }
+.yt-fmt-text { flex: 1 1 auto; min-width: 0; display: block; }
+.yt-fmt-name { display: block; font-size: 13px; line-height: 19.5px; color: #dddddd; }
+.yt-fmt-help { display: block; font-size: 11.5px; line-height: 16px; color: var(--t4); white-space: normal; }
+.yt-menu .yt-fmt-item:hover .yt-fmt-help, .yt-menu .yt-fmt-item:focus-visible .yt-fmt-help { color: var(--t3); }
+.yt-more { position: absolute; right: 6px; top: 50%; margin-top: -14px; }
+.ytdl-panel .yt-more-btn, .ytdl-panel .yt-more-btn:focus {
+  width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 4px;
+  background: transparent; color: var(--t2); cursor: pointer;
+}
+.ytdl-panel .yt-more-btn:hover, .yt-more.is-open .yt-more-btn, .yt-more.is-open .yt-more-btn:focus { background: var(--btn-h); color: var(--t1); }
+.yt-more-menu { right: 0; min-width: 150px; overflow: hidden; }
+.yt-more-menu.is-down { top: calc(100% + 4px); }
+.yt-more-menu.is-up { bottom: calc(100% + 4px); }
+.yt-menu .yt-more-item, .yt-menu .yt-more-item:focus {
+  display: block; width: 100%; margin: 0; padding: 6px 10px; box-sizing: border-box; border: 0; background: transparent;
+  font-family: inherit; font-size: 13px; line-height: 19.5px; color: #dddddd; text-align: left; white-space: nowrap; cursor: pointer;
+}
+
+/* The lists: Adding, Needs a look, Added */
+.ytp-sec { margin-top: 8px; }
+.ytp-sec-h { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.ytp-hint { font-size: 11px; line-height: 1.4; font-style: italic; color: var(--t4); text-align: right; }
+.ytdl-panel .ytp-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ytp-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background: var(--card); border-radius: 4px; }
+.ytp-row.ytp-row-top { align-items: flex-start; }
+.ytp-rthumb {
+  position: relative; width: 64px; height: 36px; flex: none; border-radius: 3px; overflow: hidden;
+  background: #2b313a center / cover no-repeat;
+}
+.ytp-rbody { flex: 1 1 auto; min-width: 0; display: block; }
+.ytp-rtitle { display: block; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--t1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* a row's folders cut at the start, so the last one stays ("… › Homework"):
+   the box runs right to left, its words (one left-to-right run) overflow
+   at its left */
+.ytp-rcrumbs {
+  display: block; font-size: 12px; line-height: 16px; color: var(--t4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  direction: rtl; text-align: left;
+}
+.ytp-rcrumbs > span { unicode-bidi: isolate; }
+.ytp-rstatus { margin-top: 2px; font-size: 12px; line-height: 16px; color: var(--t3); overflow-wrap: anywhere; }
+.ytp-rstatus .yt-mono { font-size: 11.5px; }
+.ytp-rside { flex: none; width: 132px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.ytp-rside > .yt-bar { width: 100%; }
+.ytp-rside.ytp-rside-bar { width: 96px; padding-top: 8px; }
+.ytp-rstate { font-size: 12px; line-height: 16px; color: var(--t3); white-space: nowrap; }
+.ytp-look {
+  display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 10px; align-items: start;
+  padding: 8px 10px; background: var(--card); border-radius: 4px;
+}
+.ytp-look.ytp-look-inline { grid-template-columns: 16px minmax(0, 1fr) auto; }
+.ytp-look-ic { display: flex; margin-top: 1px; color: var(--warn); }
+.ytp-look-ic.is-unsure { color: var(--t3); }
+.ytp-look-acts { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 8px; }
+.ytp-look-inline .ytp-look-acts { grid-column: auto; align-self: center; margin-top: 0; }
+.ytp-added { position: relative; display: flex; }
+.ytdl-panel .ytp-added-btn, .ytdl-panel .ytp-added-btn:focus {
+  display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; margin: 0; padding: 8px 10px; box-sizing: border-box;
+  border: 0; border-radius: 4px; background: var(--card); font-family: inherit; text-align: left; cursor: pointer;
+}
+.ytdl-panel .ytp-added:hover .ytp-added-btn, .ytdl-panel .ytp-added:focus-within .ytp-added-btn { background: var(--hover); padding-right: 46px; }
+.ytdl-panel .ytp-added.is-missing .ytp-added-btn { background: var(--card); padding-right: 10px; cursor: default; }
+.ytp-added-ic { flex: none; display: flex; color: var(--ok); }
+.ytp-added.is-missing .ytp-added-ic { color: var(--t4); }
+.ytp-added.is-missing .ytp-rtitle { color: var(--t3); }
+.ytp-added-facts { flex: none; font-size: 12px; line-height: 16px; color: var(--t4); white-space: nowrap; }
+/* the ⋯ shows on hover or keyboard focus — always on a touch screen */
+.ytp-added .yt-more { opacity: 0; }
+.ytp-added:hover .yt-more, .ytp-added:focus-within .yt-more, .ytp-added .yt-more.is-open { opacity: 1; }
+@media (hover: none) {
+  .ytp-added .yt-more { opacity: 1; }
+  .ytdl-panel .ytp-added-btn, .ytdl-panel .ytp-added-btn:focus { padding-right: 46px; }
+}
+.ytp-earlier { margin-top: 6px; }
+
+/* The windows: Where new songs land, Choose a folder */
+.ytw-head { padding: 18px 52px 0 20px; }
+.ytw .dmodal-title { margin: 0; }
+.ytw-sub { margin-top: 3px; font-size: 13px; line-height: 1.4; color: var(--t3); }
+.ytw-body { display: grid; gap: 14px; padding: 14px 20px 16px; }
+.ytw-preview { display: flex; gap: 8px; align-items: flex-start; padding: 9px 10px 9px 12px; background: var(--well); border-radius: 6px; }
+.ytw-preview-ic { flex: none; display: flex; margin-top: 1px; }
+.ytw-preview-ic.is-src { color: var(--src); }
+.ytw-preview-ic.is-warn { color: var(--warn); }
+.ytw-preview-text { flex: 1 1 auto; min-width: 0; }
+.ytw-lands { margin-bottom: 1px; font-size: 11.5px; line-height: 1.4; color: var(--t4); }
+.ytw-path { font-size: 13px; line-height: 1.45; color: var(--t1); }
+.ytw-path .dm-tag.yt-new { background: var(--btn); color: var(--t3); }
+.ytw-fix { font-size: 12px; line-height: 1.45; color: var(--t3); }
+.ytw-line { display: flex; gap: 8px; align-items: flex-start; }
+.ytw-line-ic { flex: none; display: flex; margin-top: 1px; }
+.ytw-line.is-warn .ytw-line-ic { color: var(--warn); }
+.ytw-line.is-note .ytw-line-ic { color: var(--t4); }
+.ytw-line-text { flex: 1 1 auto; min-width: 0; font-size: 12.5px; line-height: 1.4; color: var(--t2); }
+.ytw-line.is-note .ytw-line-text { color: var(--t3); }
+.ytw-line-links { margin: 2px 0 0 -8px; }
+.ytw-group { display: grid; gap: 6px; }
+.ytw-libs { display: flex; flex-wrap: wrap; gap: 0 4px; margin: 0 -8px; }
+.ytw-lays { display: grid; gap: 0; margin: 0 -8px; }
+.ytw .ytw-opt { display: flex; align-items: center; gap: 10px; min-height: 32px; margin: 0; padding: 0 8px; box-sizing: border-box; border-radius: 4px; cursor: pointer; }
+.ytw .ytw-opt:hover { background: var(--hover); }
+.ytw .ytw-opt.is-off { opacity: .45; cursor: default; }
+.ytw .ytw-opt.is-off:hover { background: transparent; }
+/* the native radio, back from Materialize (it sits after its words in
+   the markup so Materialize's "+ span" circle never draws) */
+.ytw .ytw-opt .ytw-radio {
+  order: -1; position: static; flex: none; width: 16px; height: 16px; margin: 0; opacity: 1; pointer-events: auto;
+  accent-color: var(--src); cursor: pointer;
+}
+.ytw .ytw-opt.is-off .ytw-radio { cursor: default; }
+.ytw-opt-label { font-size: 12.5px; line-height: 1.35; white-space: nowrap; color: var(--t2); }
+.ytw-opt.is-on .ytw-opt-label { font-weight: 600; color: var(--t1); }
+.ytw-custom { display: grid; gap: 6px; margin-top: 2px; padding-left: 26px; }
+.ytw .dm-input.ytw-custom-input, .ytw .dm-input.ytw-custom-input[type="text"] {
+  display: block; width: 100%; height: 32px; padding: 0 10px; border-color: var(--bord); color: var(--t1);
+  font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+}
+.ytw .dm-input.ytw-custom-input:focus { border-color: var(--src); }
+.ytw .dm-input.ytw-custom-input.is-err { border-color: var(--err); }
+/* the window's ring would draw round the field the teal border marks */
+.dmodal-shadow .dmodal.ytw .ytw-custom-input:focus-visible { outline: none; }
+.ytw-err { display: flex; gap: 6px; align-items: flex-start; font-size: 11.5px; line-height: 1.4; color: var(--errt); }
+.ytw-err-ic { flex: none; display: flex; margin-top: 2px; }
+.ytw-vars { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ytw .ytw-var, .ytw .ytw-var:focus {
+  display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 10px; box-sizing: border-box; border: 0; border-radius: 4px;
+  background: var(--btn); color: var(--t2); font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+.ytw .ytw-var:hover { background: var(--btn-h); color: var(--t1); }
+.ytw-var-ic { display: flex; color: var(--src); }
+.ytw-foot { display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--div); }
+.ytw-foot.ytw-foot-end { justify-content: flex-end; }
+.ytw-kept { margin-right: auto; font-size: 11px; line-height: 1.4; color: var(--t4); }
+.ytw-tree { max-height: 308px; overflow-y: auto; background: var(--well); border: 1px solid var(--bord); border-radius: 4px; }
+.ytw-tree-h {
+  display: flex; flex-wrap: wrap; align-items: center; min-height: 32px; padding: 0 10px; box-sizing: border-box;
+  border-bottom: 1px solid var(--div); font-size: 11.5px; line-height: 1.4; color: var(--t3); overflow-wrap: anywhere;
+}
+.ytw-tree-h b { font-weight: 600; color: var(--t2); }
+.ytw-tree-h i { margin: 0 5px; font-style: normal; color: var(--t4); }
+.ytw .ytw-node, .ytw .ytw-node:focus {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 10px; margin: 0; box-sizing: border-box;
+  border: 0; border-radius: 0; background: transparent; color: var(--t2); font-family: inherit; font-size: 12px; line-height: 1.3;
+  text-align: left; cursor: pointer;
+}
+.ytw .ytw-node:hover { background: var(--hover); }
+/* inside the tree's scroll box: the ring drawn inside the row (the house
+   destination tree's) */
+.dmodal-shadow .dmodal .ytw-node:focus-visible { outline-offset: -2px; }
+.ytw-node-ic { flex: none; display: flex; color: var(--t3); }
+.ytw-node-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.ytw-node-go { flex: none; display: flex; color: var(--t4); }
+.ytw-folder { display: block; flex: none; }
+.ytw-tree-empty { padding: 8px 10px; font-size: 11.5px; line-height: 1.4; font-style: italic; color: var(--t4); }
+.ytw-tree-wait { padding: 12px 10px; }
+.ytw-line.is-err .ytw-line-ic, .ytw-line.is-err .ytw-line-text { color: var(--errt); }
+
+/* The explorer's window, "Add from YouTube" for the folder on screen
+   (WebWindow): the link, the found card's 96 × 54 thumbnail and 2 × 2
+   fields, then INTO — the folder, or the subfolder radios in its place —
+   and the format and Add here at its foot */
+.yth-body { display: flex; flex-direction: column; gap: 12px; padding: 14px 20px 14px; }
+.yth-body:last-child { padding-bottom: 16px; }
+.yth-linkbox { display: flex; flex-direction: column; gap: 8px; }
+.yth-link { position: relative; }
+.ytw .dm-input.yth-input, .ytw .dm-input.yth-input[type="text"] {
+  display: block; flex: none; width: 100%; height: 28px; padding: 0 8px; border-color: var(--bord); color: var(--t2); font-size: 12.5px;
+}
+.ytw .dm-input.yth-link-input, .ytw .dm-input.yth-link-input[type="text"] { height: 32px; padding: 0 10px; color: var(--t1); font-size: 13px; }
+.ytw .dm-input.yth-link-input.has-clear { padding-right: 38px; }
+.ytw .dm-input.yth-input::placeholder { color: var(--t4); opacity: 1; }
+.ytw .dm-input.yth-input:focus { border-color: var(--src); color: var(--t1); }
+.ytw .dm-input.yth-input.is-warn { border-color: var(--warn); }
+/* the teal border marks the focused field; the window's ring would too */
+.dmodal-shadow .dmodal.ytw .yth-input:focus-visible { outline: none; }
+.ytw .yth-clear, .ytw .yth-clear:focus {
+  position: absolute; right: 2px; top: 2px; width: 28px; height: 28px; display: flex; align-items: center; justify-content: center;
+  padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--t4); cursor: pointer;
+}
+.ytw .yth-clear:hover { background: var(--btn); color: var(--t1); }
+.yth-wait { display: flex; flex-direction: column; gap: 8px; }
+.yth-found { display: flex; gap: 12px; align-items: flex-start; }
+.ytp-thumb.yth-thumb { width: 96px; height: 54px; }
+.yth-fields { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.yth-field { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.ytw .yth-field .ytw-label { line-height: 14px; }
+.yth-into { display: grid; gap: 8px; padding: 10px 20px 16px; border-top: 1px solid var(--div); }
+.yth-into-row { display: flex; align-items: center; gap: 10px; min-height: 32px; }
+.yth-into-row .ytw-label { flex: none; }
+.yth-crumbs { flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 18px; color: var(--t2); }
+.ytw .yth-sort { flex: none; margin-right: -8px; }
+.yth-path { font-size: 13px; line-height: 1.45; color: var(--t2); }
+.yth-path .dm-tag.yt-new { background: var(--btn); color: var(--t3); }
+.yth-letters { font-size: 12px; line-height: 16px; color: var(--t4); }
+.yth-letters .yt-mono { font-size: 11.5px; color: var(--t3); }
+.yth-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.yth-foot .yth-add { flex: none; }
+
+/* The explorer bar's Add from YouTube here: a real button among the bar's
+   bare icons, in their look (white, #999 under the pointer) */
+#directory_bar > .ytdl-bar-btn {
+  flex-shrink: 0; width: 32px; height: 32px; margin: 0; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border: 0; border-radius: 4px; cursor: pointer;
+}
+#directory_bar > .ytdl-bar-btn:focus { background-color: transparent; }
+#directory_bar > .ytdl-bar-btn:focus-visible { outline: 2px solid #fa832b; outline-offset: -2px; }
+#directory_bar > .ytdl-bar-btn svg { display: block; }
+#directory_bar > .ytdl-bar-btn svg path { fill: #fff; transition: fill .15s; }
+#directory_bar > .ytdl-bar-btn:hover svg path { fill: #999; }
+
+/* The strip in the slot under the bar while an add into this folder runs:
+   teal words, a turning arc, "See all" — no box, no left border */
+.ytdl-strip {
+  display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 14px 0 12px; box-sizing: border-box;
+  font-size: 13px; line-height: 18px; color: #4fb8a8;
+}
+.ytdl-strip-ic { flex: none; display: flex; }
+.ytdl-strip-ic svg { display: block; animation: ytdl-turn 1s linear infinite; }
+@keyframes ytdl-turn { to { transform: rotate(360deg); } }
+.ytdl-strip-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ytdl-strip-dot { flex: none; color: #a0a7b3; }
+.ytdl-strip .ytdl-strip-all, .ytdl-strip .ytdl-strip-all:focus {
+  -webkit-appearance: none; appearance: none; flex: none; margin: 0; padding: 0; border: 0; background: transparent;
+  color: #4fb8a8; font-family: inherit; font-size: 13px; font-weight: 600; line-height: 18px;
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.ytdl-strip .ytdl-strip-all:hover { color: #5ec9b9; }
+.ytdl-strip .ytdl-strip-all:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+
+/* The row an add just put in the folder on screen: a 2 px teal ring over
+   it (the row's !important background and borders stay), fading after
+   2 s (m.js ytdlRing) */
+#filelist .collection-item.ytdl-new-row::after {
+  content: ''; position: absolute; inset: 0; z-index: 2; box-shadow: inset 0 0 0 2px #4fb8a8; pointer-events: none;
+  transition: opacity .6s ease;
+}
+#filelist .collection-item.ytdl-new-row.is-fading::after { opacity: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .yt-bar i { animation: none; margin-left: 32%; }
+  .ytdl-strip-ic svg { animation: none; }
+  #filelist .collection-item.ytdl-new-row::after { transition: none; }
+}
+
+/* Below 600 px the panel fills the File Explorer tab and a window is the
+   house sheet: 40 px controls (the boards'), the close 44 */
+@media (max-width: 600px) {
+  .ytdl-panel { padding: 0 12px 16px; }
+  .ytdl-panel .ytp-input { height: 40px; }
+  .ytdl-panel .ytp-link-input.has-clear { padding-right: 44px; }
+  .ytdl-panel .ytp-clear, .ytdl-panel .ytp-clear:focus { right: 0; top: 0; width: 40px; height: 40px; }
+  .ytp-card { padding: 12px; gap: 10px; }
+  .ytp-thumb { width: 96px; height: 54px; }
+  /* one field a row, Title beside the thumbnail (WebNarrow), as the
+     explorer's window below */
+  .ytp-found { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px 12px; align-items: end; }
+  .ytp-fields { display: contents; }
+  .ytp-field, .ytp-help { grid-column: 1 / -1; }
+  .ytp-field.ytp-f-title { grid-column: 2; }
+  .ytp-field.ytp-year { width: 120px; }
+  .ytp-saves { grid-template-columns: minmax(0, 1fr) auto; }
+  .ytp-saves-label { grid-column: 1 / -1; }
+  .ytp-letters { grid-column: 1 / -1; margin-top: 0; }
+  .ytdl-panel .dm-btn, .ytdl-panel .dm-link, .ytdl-panel .dm-link:focus, .ytdl-panel .ytp-chip, .ytdl-panel .ytp-chip:focus,
+  .ytw .dm-btn, .ytw .dm-link, .ytw .dm-link:focus, .ytw .ytp-chip, .ytw .ytp-chip:focus { height: 40px; }
+  .yt-menu .yt-fmt-item, .yt-menu .yt-fmt-item:focus, .yt-menu .yt-more-item, .yt-menu .yt-more-item:focus { min-height: 40px; align-items: center; }
+  .yt-menu .yt-more-item, .yt-menu .yt-more-item:focus { display: flex; }
+  .yt-fmt-check { margin-top: 0; }
+  .ytp-foot .ytp-add { flex: 1 1 0; }
+  .ytdl-panel .yt-more-btn, .ytdl-panel .yt-more-btn:focus { width: 40px; height: 40px; }
+  .yt-more { margin-top: -20px; }
+  .ytdl-panel .ytp-added-btn, .ytdl-panel .ytp-added-btn:focus,
+  .ytdl-panel .ytp-added:hover .ytp-added-btn, .ytdl-panel .ytp-added:focus-within .ytp-added-btn { padding-right: 58px; }
+  .ytw-head { padding: 12px 52px 0 16px; }
+  .ytw-body { padding: 12px 16px 16px; }
+  .ytw .ytw-opt { min-height: 44px; }
+  .ytw .ytw-var, .ytw .ytw-var:focus, .ytw .ytw-node, .ytw .ytw-node:focus { min-height: 40px; height: auto; }
+  .ytw .dm-input.ytw-custom-input, .ytw .dm-input.ytw-custom-input[type="text"] { height: 40px; }
+  .ytw-foot > .dm-btn { flex: 1 1 0; }
+  .ytw-kept { flex-basis: 100%; }
+  .ytw-foot { flex-wrap: wrap; }
+  /* the explorer's window: one field a row, Title beside the thumbnail;
+     INTO above its folder */
+  .yth-body { gap: 10px; padding: 10px 16px 12px; }
+  .ytw .dm-input.yth-input, .ytw .dm-input.yth-input[type="text"], .ytw .dm-input.yth-link-input, .ytw .dm-input.yth-link-input[type="text"] {
+    height: 40px; padding: 0 10px; font-size: 13px;
+  }
+  .ytw .dm-input.yth-link-input.has-clear { padding-right: 44px; }
+  .ytw .yth-clear, .ytw .yth-clear:focus { right: 0; top: 0; width: 40px; height: 40px; }
+  .yth-found { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px 12px; align-items: end; }
+  .yth-fields { display: contents; }
+  .yth-field:not(.yth-f-title) { grid-column: 1 / -1; }
+  .yth-field.yth-f-year { width: 120px; }
+  .yth-into { padding: 10px 16px 12px; }
+  .yth-into-row { flex-wrap: wrap; gap: 8px; min-height: 40px; }
+  .yth-into-row .ytw-label { flex-basis: 100%; }
+  .yth-foot .yth-add { flex: 1 1 0; }
+  .ytdl-strip { min-height: 40px; }
+  .ytdl-strip .ytdl-strip-all, .ytdl-strip .ytdl-strip-all:focus { min-height: 40px; margin: 0 -8px; padding: 0 8px; }
+}
+
+/* ── The Discover page (m.js discoveryPanel) ─────────────────────────────
+   The history-seeded page in #browser: a gray configuration bar (the
+   window, "More options" → the seed chips).
+   Discover (play now): small labels with their source's dot — library
+   #657ee4, connected servers #d9a441 — over album strips, then the songs
+   in two columns where the page's content box is ≥ 560 px (a 1440 window with the Now Playing panel open) (the @container
+   rule below, so the sidenav and the queue panel count), stacked under
+   it. With no connected server the library's songs flow column-major over
+   both columns. Peer Recommendations (the network, #4fb8a8) draws its
+   peer strip over its leads, which flow the same way (.prec-*, below). */
+.dpage { padding: 0 0 16px 0; color: #dfe3ea; font-size: 13px; line-height: 1.4; container-type: inline-size; container-name: dpage; }
+.dpage .grow { flex-grow: 1; }
+.dpage-busy .dpage-seeds, .dpage-busy .dpage-strip, .dpage-busy .dpage-songs, .dpage-busy .prec-acts { opacity: .6; transition: opacity .15s; }
+/* The bar's host: #dpage-head, in the #browser column's chrome above the
+   #filelist scroller (as #directory_bar is for the other panels), so the bar
+   never scrolls. Its own .dpage (.dpage-chrome) carries the page's type and
+   colour without the page's bottom padding. The host carries the one line
+   under it: the last child drops its own. The open picker is capped, so a
+   long seed list never eats the scroll box. */
+#dpage-head { flex-shrink: 0; background: #262a33; border-bottom: 1px solid #2c313a; }
+#dpage-head .dpage-chrome { padding: 0; }
+#dpage-head .dpage-chrome > :last-child { border-bottom: 0; }
+#dpage-head .dpage-options { max-height: 45vh; overflow-y: auto; }
+/* the configuration bar: one quiet gray row (the sidenav's surface) */
+.dpage-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 6px 10px 6px 14px; background: #262a33; border-bottom: 1px solid #2c313a; font-size: 12px; }
+.dpage-bar-r { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.dpage-bar-opt { height: 28px; padding: 0 4px; display: inline-flex; align-items: center; gap: 5px; background: transparent; border: 0; border-radius: 4px; color: #8ea0f0; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.dpage-bar-opt:hover { color: #dfe3ea; }
+.dpage-bar-opt[aria-expanded="true"] { color: #dfe3ea; }
+.dpage-bar-caret { font-size: 10px; }
+/* the drawer under the bar: the seed picker */
+.dpage-options { background: #23282f; border-bottom: 1px solid #2c313a; }
+.dpage-options > .dpage-hint { padding-left: 14px; }
+.dpage-window { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #8a919e; }
+/* Its fill is the global select rule's (#2d333b, !important): a step up from the bar. */
+.dpage-window select.browser-default { height: 28px; padding: 0 8px; border: 1px solid #444c56; border-radius: 4px; color: #F5F7FA; font-size: 13px; width: auto; }
+.dpage-icon-btn { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 0; border-radius: 4px; color: #dfe3ea; cursor: pointer; }
+.dpage-icon-btn:hover { background: rgba(255, 255, 255, .08); }
+/* dim, but AA on the page (a column's only line in some states) */
+.dpage-hint { padding: 6px 16px 10px 16px; font-size: 12px; font-style: italic; color: #8a919e; }
+.dpage-hint b { color: #dfe3ea; font-style: normal; }
+.dpage-hint a { color: #8ea0f0; font-style: normal; }
+.dpage-hint-btn { margin-left: 8px; font-style: normal; vertical-align: middle; }
+.dpage-off .dpage-hint { padding: 18px 14px; font-size: 13px; }
+
+/* seeds */
+.dpage-seeds { padding: 10px 14px; }
+.dpage-seeds-h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 8px; }
+.dpage-cap { font-size: 11px; font-weight: 700; letter-spacing: 1.6px; text-transform: uppercase; color: #8a919e; }
+.dpage-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.dpage-dropped { margin-top: 8px; }
+.dpage-chip { height: 36px; max-width: 100%; display: inline-flex; align-items: center; gap: 8px; padding: 0 10px 0 4px; border: 1px solid #444c56; border-radius: 18px; background: #262b33; color: #dfe3ea; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.dpage-chip:hover { border-color: #657ee4; }
+.dpage-chip-pin { border-color: #657ee4; }
+.dpage-chip-dim { opacity: .6; }
+.dpage-chip-art { width: 28px; height: 28px; border-radius: 4px; background: #2d333b; color: #6f7683; display: flex; align-items: center; justify-content: center; flex-shrink: 0; overflow: hidden; }
+.dpage-chip-art img { width: 100%; height: 100%; object-fit: cover; }
+.dpage-chip-label { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dpage-chip-tag { font-size: 10.5px; color: #657ee4; }
+.dpage-chip-x { color: #6f7683; margin-left: 2px; }
+.dpage-chip:hover .dpage-chip-x { color: #e0616a; }
+.dpage-dropped .dpage-chip:hover .dpage-chip-x { color: #4fc27a; }
+.dpage-chip-more { padding-left: 10px; color: #8a919e; }
+.dpage-chip-add { padding-left: 10px; color: #8ea0f0; border-style: dashed; }
+
+/* the states' card */
+.dpage-card { margin: 10px 14px; padding: 14px 16px; border: 1px solid #444c56; border-radius: 6px; background: #23282f; }
+.dpage-card-t { font-size: 14px; color: #f0f2f5; margin-bottom: 4px; }
+.dpage-card-s { font-size: 12px; color: #b8bcc6; }
+.dpage-card-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.dpage-card-note { margin-top: 8px; font-size: 11px; font-style: italic; color: #6f7683; }
+.dpage-btn { height: 30px; padding: 0 12px; border-radius: 4px; border: 1px solid #444c56; background: #1a1e25; color: #dfe3ea; font-size: 12px; cursor: pointer; }
+.dpage-btn:hover { border-color: #8ea0f0; color: #f0f2f5; }
+.dpage-btn.pri { background: #657ee4; border-color: #657ee4; color: #0f1216; font-weight: 600; }
+.dpage-btn.pri:hover { background: #8ea0f0; border-color: #8ea0f0; }
+
+/* the play page's labels: small letter-spaced caps after the source dot */
+.dpage-label { display: flex; align-items: center; gap: 10px; margin: 0; padding: 16px 16px 10px 16px; font-size: 12px; font-weight: 700; letter-spacing: 1.4px; text-transform: uppercase; color: #8a919e; line-height: 1.4; }
+.dpage-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: #657ee4; }
+.dpage-src-peers .dpage-dot { background: #d9a441; }
+
+/* album strips: the grid's cards, one row that scrolls sideways */
+.album-grid.dpage-albums { display: grid; grid-auto-flow: column; grid-auto-columns: 150px; grid-template-columns: none; overflow-x: auto; gap: 16px; padding: 0 16px 6px 16px; scroll-snap-type: x mandatory; scroll-padding-inline: 16px; }
+.dpage-album { position: relative; min-width: 0; scroll-snap-align: start; }
+/* the strips' play button: the source's accent; shown on hover, on keyboard
+   focus inside the card, and always where there is no hover */
+.dpage-src-library .album-grid-play { background: #657ee4; }
+.dpage-src-library .album-grid-play:hover, .dpage-src-library .album-grid-play:focus { background: #8ea0f0; }
+.dpage-src-peers .album-grid-play { background: #d9a441; }
+.dpage-src-peers .album-grid-play:hover, .dpage-src-peers .album-grid-play:focus { background: #e6b85c; }
+.dpage .album-grid-play svg { fill: #0f1216; }
+/* keyboard focus only (:focus-visible): a mouse click focuses the button
+   too, and focus comes back to it when the menu or window it opened
+   closes — :focus-within would keep the controls up until the next click */
+.dpage .album-grid-card:has(:focus-visible) .album-grid-play { opacity: 1; transform: translateY(0); }
+.dpage .album-grid-play:focus { outline: none; }
+.dpage .album-grid-play:focus-visible, .dpage-peer-card:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+.dpage-peer-card:focus { outline: none; }
+.dpage-peer-card:focus-visible { border-radius: 8px; }
+/* a connected album's ⋯ (its recommendation window): the art's top-right
+   corner, shown as the play button is — on hover, on keyboard focus inside
+   the card, and always where there is no hover. The same ⋯ on a connected
+   server's browse cards (m.js browseKeepCard), so not under .dpage */
+.dpage-album-more { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: rgba(15, 18, 22, .72); color: #dfe3ea; font-size: 16px; line-height: 1; display: flex; align-items: center; justify-content: center; cursor: pointer; opacity: 0; transition: opacity .2s, background .15s; }
+.album-grid-card:hover .dpage-album-more, .album-grid-card:has(:focus-visible) .dpage-album-more { opacity: 1; }
+/* so is the card's play button, which Tab reaches first: keyboard focus
+   inside any card shows it, with the house ring — never a press on a
+   button no one can see */
+.album-grid-card:has(:focus-visible) .album-grid-play { opacity: 1; transform: translateY(0); }
+.album-grid-play:focus { outline: none; background-color: rgba(30, 215, 96, .9); }
+.album-grid-play:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+.dpage-album-more:hover, .dpage-album-more:focus { background: rgba(15, 18, 22, .9); color: #f0f2f5; outline: none; }
+.dpage-album-more:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+.dpage-skel-card i { display: block; aspect-ratio: 1; border-radius: 8px; background: #262b33; }
+.dpage-skel-card b { display: block; height: 10px; width: 70%; margin-top: 8px; border-radius: 3px; background: #262b33; }
+.dpage-skel-card b + b { width: 45%; }
+
+/* the songs: library | connected servers */
+.dpage-songs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 32px; padding-top: 4px; }
+.dpage-col { min-width: 0; }
+.dpage-rows { padding: 0 8px; }
+.dpage-row { min-height: 52px; gap: 12px; padding: 6px 6px 6px 8px; border-radius: 4px; }
+.dpage-songs .discover-row-title { font-size: 13px; color: #F5F7FA; }
+.dpage-songs .discover-row-sub { font-size: 12px; }
+.dpage-art { width: 40px; height: 40px; border-radius: 3px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #2d333b; }
+.dpage-art img { width: 100%; height: 100%; object-fit: cover; }
+.dpage-art-ph { background: #262a33; border: 1px solid #444c56; box-sizing: border-box; color: #8a919e; }
+.dpage-skel-row { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 6px 8px; }
+.dpage-skel-row i { width: 40px; height: 40px; border-radius: 3px; background: #262b33; flex-shrink: 0; }
+.dpage-skel-row span { flex-grow: 1; }
+.dpage-skel-row b { display: block; height: 10px; width: 46%; margin: 4px 0; border-radius: 3px; background: #262b33; }
+.dpage-skel-row b + b { width: 30%; }
+.dpage-more { display: inline-block; margin: 6px 0 0 16px; padding: 4px 0; background: transparent; border: 0; color: #8ea0f0; font-size: 12px; cursor: pointer; }
+.dpage-more:hover { color: #dfe3ea; }
+.dpage-more:focus { background-color: transparent; outline: none; }
+@container dpage (min-width: 560px) {
+  .dpage-songs:not(.dpage-songs-solo) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  /* no connected server: rows 1–8 left, 9–16 right (m.js columnBlocks) */
+  .dpage-flow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: repeat(var(--dpage-per, 8), auto); grid-auto-flow: column; column-gap: 32px; }
+}
+/* In the two-column range on a pointer device the hidden verbs would
+   otherwise reserve their width inside a ~300 px column and clip every
+   title: they float over the row's right end on hover instead (the row
+   and the verbs share the hover ground). Touch keeps them inline and
+   always visible (the hover: none rule below). */
+@container dpage (min-width: 560px) and (max-width: 899px) {
+  @media (hover: hover) {
+    .dpage-row { position: relative; }
+    .dpage-verbs { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); padding-left: 10px; background: #1e222a; pointer-events: none; }
+    .dpage-row:hover .dpage-verbs, .dpage-row:has(:focus-visible) .dpage-verbs { pointer-events: auto; }
+  }
+}
+
+/* rows' hover verbs */
+/* a row's badge and bar slots (patched in place on a job poll): no box */
+.dpage-slot { display: contents; }
+.dpage-verbs { display: flex; align-items: center; gap: 6px; flex-shrink: 0; opacity: 0; transition: opacity .12s; }
+.dpage-row:hover .dpage-verbs, .dpage-row:has(:focus-visible) .dpage-verbs { opacity: 1; }
+/* a browser without :has() keeps the old rule, so the keyboard still
+   reaches the controls */
+@supports not selector(:has(*)) {
+  .album-grid-card:focus-within .album-grid-play { opacity: 1; transform: translateY(0); }
+  .album-grid-card:focus-within .dpage-album-more, .dpage-row:focus-within .dpage-verbs { opacity: 1; pointer-events: auto; }
+}
+.dpage-vb { height: 26px; min-width: 26px; padding: 0 8px; border-radius: 4px; border: 1px solid #444c56; background: #1a1e25; color: #dfe3ea; font-size: 11.5px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; white-space: nowrap; }
+.dpage-vb:hover { border-color: #8ea0f0; color: #f0f2f5; }
+/* keyboard focus: the house outline (a mouse click draws none) */
+.dpage-chip:focus, .dpage-btn:focus, .dpage-vb:focus, .dpage-icon-btn:focus,
+.dpage-bar-opt:focus, .dpage a:focus { outline: none; }
+/* materialize paints every focused button teal (button:focus); a control
+   that was re-focused after a re-render, or tabbed to, keeps its own face. */
+.dpage-icon-btn:focus, .dpage-bar-opt:focus { background-color: transparent; }
+.dpage-icon-btn:focus:hover { background-color: rgba(255, 255, 255, .08); }
+.dpage-chip:focus { background-color: #262b33; }
+.dpage-btn:not(.pri):focus { background-color: #1a1e25; }
+.dpage-vb:focus { background-color: #1a1e25; }
+.dpage-chip:focus-visible, .dpage-btn:focus-visible, .dpage-vb:focus-visible,
+.dpage-icon-btn:focus-visible, .dpage-bar-opt:focus-visible, .dpage-more:focus-visible, .dpage a:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+.dpage-badge { font-size: 11px; white-space: nowrap; flex-shrink: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+.dpage-badge-src { color: #4fb8a8; }
+.dpage-badge-ok { color: #4fc27a; }
+.dpage-badge-err { color: #e0616a; }
+.dpage-badge-dim { color: #8a919e; }
+.dpage-prog { height: 3px; background: #262b33; border-radius: 2px; margin-top: 4px; overflow: hidden; }
+.dpage-prog i { display: block; height: 100%; background: #4fb8a8; border-radius: 2px; }
+/* the play page's copies (connected-server rows and album cards): the word
+   and what it acts on, never a number; the bar is drawn by a scale */
+.dpage-prog-thin i { width: 100%; transform-origin: left center; }
+/* a connected row's badge shares the subtitle line ("Artist · Album" gives
+   way first) and its bar is pinned to the row's bottom edge: neither adds a
+   line, so a badge arriving on the poll never changes the row's height */
+.dpage-songs .dpage-row { position: relative; }
+.dpage-subline { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.dpage-subtext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dpage-subline .dpage-badge { flex-shrink: 0; max-width: 60%; }
+.dpage-songs .dpage-row .dpage-prog-thin { position: absolute; left: 8px; right: 6px; bottom: 1px; margin: 0; height: 2px; }
+/* a connected album card's state line: kept on every card, a fixed line
+   box the badge fills — a badge that appears on the poll's beat never
+   grows the card, so the strip never changes height under the user */
+.dpage-strip .dpage-cstate { display: block; height: 16px; margin-top: 2px; overflow: hidden; }
+.dpage-strip .dpage-cstate .dpage-badge { display: block; max-width: 100%; margin: 0; line-height: 16px; }
+.dpage-src-peers .album-grid-art .dpage-prog { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; border-radius: 0; background: rgba(15, 18, 22, .6); }
+.dpage-src-peers .album-grid-art .dpage-prog i { border-radius: 0; }
+/* the whole-list verbs, under a column's header and ahead of its rows */
+.dpage-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 0 16px 8px 16px; font-size: 12px; }
+.dpage-acts a { color: #8a919e; }
+.dpage-acts a:hover { color: #dfe3ea; }
+.dpage-acts a.dpage-acts-pri { color: #657ee4; }
+.dpage-acts a.dpage-acts-pri:hover { color: #8ea0f0; }
+.dpage-src-peers .dpage-acts a.dpage-acts-pri { color: #d9a441; }
+.dpage-sep { color: #6f7683; }
+
+/* ── Peer Recommendations (m.js peerRecs*) ─────────────────────────────
+   The peer strip over the leads (the songs' column-major flow above),
+   a lead's open button and its always-shown play icon, the band at the
+   column's foot. Sizes and colours are the web board's (PeerWeb). */
+.prec-strip-row { display: flex; align-items: flex-start; gap: 4px; padding: 14px 16px 10px 16px; overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: thin; }
+.prec-peer { flex: none; width: 86px; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 0; margin: 0; border: 0; border-radius: 8px; background: transparent; color: #8a919e; font: inherit; cursor: pointer; scroll-snap-align: start; }
+.prec-peer[aria-disabled="true"] { cursor: default; }
+/* the first "+" sits a little apart from the shelf */
+.prec-peer:not(.prec-add) + .prec-add { margin-left: 8px; }
+/* a 64 px circle: a shelf peer's monogram on its hue (--h), dimmed offline */
+.prec-circle { position: relative; width: 64px; height: 64px; flex: none; box-sizing: border-box; border-radius: 50%; display: flex; align-items: center; justify-content: center; line-height: 1; font-size: 22px; font-weight: 700; background: hsl(var(--h, 0), 55%, 74%); color: #0f1216; }
+.prec-off .prec-circle { background: hsl(var(--h, 0), 18%, 30%); color: hsl(var(--h, 0), 25%, 82%); }
+.prec-all .prec-circle { background: #262a33; border: 1px solid #444c56; color: #4fb8a8; }
+/* the selected tab: a 2 px teal ring */
+.prec-peer.is-on .prec-circle { box-shadow: 0 0 0 2px #1e2228, 0 0 0 4px #4fb8a8; }
+.prec-name { display: block; max-width: 86px; max-height: 32px; overflow: hidden; font-size: 12px; line-height: 16px; text-align: center; overflow-wrap: break-word; }
+.prec-peer.is-on .prec-name { font-weight: 600; color: #F5F7FA; }
+.prec-online { position: absolute; right: 3px; bottom: 3px; width: 12px; height: 12px; border-radius: 50%; background: #4fc27a; box-shadow: 0 0 0 2px #1e2228; }
+/* an admin's addable peer: a dashed "+", then its Add's state */
+.prec-add .prec-circle { background: transparent; border: 1.5px dashed rgba(79, 184, 168, .6); color: #5ec9b9; }
+.prec-adding .prec-circle { background: hsla(var(--h, 0), 55%, 74%, .35); border: 0; color: #F5F7FA; }
+.prec-adding .prec-circle::after { content: ''; position: absolute; inset: 0; border-radius: 50%; border: 2px solid rgba(79, 184, 168, .25); border-top-color: #4fb8a8; animation: prec-spin 1.2s linear infinite; }
+.prec-failed .prec-circle { border: 2px solid #e0616a; color: #ec8a90; }
+.prec-noroom .prec-circle { border: 1.5px solid #444c56; color: #8a919e; }
+/* the state under the name, in the item's width: a long one wraps at its
+   spaces onto a second line as the name does, never inside a word; a word
+   wider than the item is cut with an ellipsis. The breaking is set here,
+   not inherited, so no rule on the strip or the page around it changes it */
+.prec-state { display: block; max-width: 86px; max-height: 32px; overflow: hidden; margin-top: -6px; font-size: 12px; line-height: 16px; font-weight: 600; text-align: center; white-space: normal; overflow-wrap: normal; word-break: normal; line-break: auto; hyphens: manual; text-overflow: ellipsis; color: #5ec9b9; }
+.prec-failed .prec-state { color: #ec8a90; }
+.prec-noroom .prec-state { color: #8a919e; }
+/* the acts line: Preview all (the network's teal) · Copy list */
+.prec-acts { padding-top: 4px; line-height: 18px; }
+.prec-act { display: inline-flex; align-items: center; gap: 5px; height: auto; padding: 0; margin: 0; border: 0; background: transparent; font: inherit; font-size: 12px; line-height: 18px; color: #8a919e; cursor: pointer; }
+.prec-act:hover { color: #dfe3ea; }
+.prec-act-all { color: #4fb8a8; }
+.prec-act-all:hover, .prec-act-all[aria-pressed="true"] { color: #5ec9b9; }
+.prec-act svg { width: 11px; height: 11px; flex: none; }
+.prec-retry { padding: 6px 16px 10px 16px; }
+/* a lead: the open button (tile, title, "Artist · Album"), then the play icon */
+.prec-open { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 12px; height: auto; padding: 0; margin: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.prec-open .discover-row-title, .prec-open .discover-row-sub { display: block; }
+.prec-open .discover-row-title { line-height: 18px; }
+.prec-open .discover-row-sub { margin-top: 1px; line-height: 16px; }
+/* the server's tile: its letter on its hue */
+.prec-tile { background: hsl(var(--h, 0), 22%, 24%); color: hsl(var(--h, 0), 30%, 72%); font-size: 18px; font-weight: 600; line-height: 1; }
+.prec-play { position: relative; width: 28px; height: 28px; flex: none; display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; border: 0; border-radius: 50%; background: #4fb8a8; color: #0f1216; cursor: pointer; }
+.prec-play:hover { background: #5ec9b9; }
+/* being asked for (or a 429's wait): a ring turns around it */
+.prec-play.is-busy::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid transparent; border-top-color: #4fb8a8; animation: prec-spin 1s linear infinite; }
+/* no preview for this lead this visit: quiet, and inert */
+.prec-play.is-none, .prec-play.is-none:hover { background: #363d47; color: #8a919e; cursor: default; }
+/* the live lead's title in teal (browsers without :has() keep it white) */
+.prec-row:has(.prec-play.is-live) .discover-row-title { color: #5ec9b9; }
+@keyframes prec-spin { to { transform: rotate(360deg); } }
+
+/* the band (#dpage-band): the clip, at the column's foot, out of the scroller */
+#dpage-band { flex-shrink: 0; container-type: inline-size; }
+.prec-band { position: relative; height: 56px; box-sizing: border-box; display: flex; align-items: center; gap: 12px; padding: 0 8px 0 12px; background: #15171c; border-top: 1px solid #2c313a; color: #dfe3ea; font-size: 13px; line-height: 1.4; }
+.prec-band-prog { position: absolute; left: 0; right: 0; top: -1px; height: 2px; background: #262b33; overflow: hidden; }
+.prec-band-prog i { display: block; width: 100%; height: 100%; background: #4fb8a8; transform-origin: left center; }
+.prec-band .prec-band-art { width: 44px; height: 44px; }
+.prec-band-text { flex: 1 1 auto; min-width: 0; }
+.prec-band-title { font-size: 13px; line-height: 18px; color: #F5F7FA; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.prec-band-sub { display: flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 12px; line-height: 16px; color: #8a919e; white-space: nowrap; }
+.prec-band-artist { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.prec-band-credit { flex: none; font-size: 11px; color: #a0a7b3; }
+a.prec-band-credit { text-decoration: underline; text-underline-offset: 2px; }
+a.prec-band-credit:hover { color: #dfe3ea; }
+.prec-band-acts { display: flex; align-items: center; gap: 4px; flex: none; }
+.prec-band-toggle, .prec-band-icon { position: relative; width: 32px; height: 32px; flex: none; display: flex; align-items: center; justify-content: center; padding: 0; margin: 0; border: 0; cursor: pointer; }
+.prec-band-toggle { border-radius: 50%; background: #4fb8a8; color: #0f1216; }
+.prec-band-toggle svg { width: 14px; height: 14px; }
+.prec-band-toggle.is-busy::after { content: ''; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid transparent; border-top-color: #4fb8a8; animation: prec-spin 1s linear infinite; }
+.prec-band-icon { border-radius: 4px; background: transparent; color: #dfe3ea; }
+.prec-band-icon:hover { background: rgba(255, 255, 255, .08); }
+.prec-band-getit { position: relative; height: 28px; padding: 0 10px; margin: 0 2px; box-sizing: border-box; border: 1px solid rgba(79, 184, 168, .6); border-radius: 4px; background: transparent; color: #5ec9b9; font: inherit; font-size: 12.5px; font-weight: 600; line-height: 1; white-space: nowrap; cursor: pointer; }
+.prec-band-getit:hover { border-color: #5ec9b9; }
+/* materialize paints a focused button teal; the keyboard's ring is the house one */
+.prec-peer:focus, .prec-act:focus, .prec-open:focus, .prec-band-icon:focus, .prec-band-getit:focus { outline: none; background-color: transparent; }
+.prec-play:focus, .prec-band-toggle:focus { outline: none; background-color: #4fb8a8; }
+.prec-play.is-none:focus { background-color: #363d47; }
+.prec-band-icon:focus:hover { background-color: rgba(255, 255, 255, .08); }
+.prec-peer:focus-visible, .prec-act:focus-visible, .prec-open:focus-visible, .prec-play:focus-visible, .prec-band button:focus-visible, .prec-band a:focus-visible { outline: 2px solid #fa832b; outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  .prec-adding .prec-circle::after, .prec-play.is-busy::after, .prec-band-toggle.is-busy::after { animation: none; }
+}
+/* touch: every play icon and band button takes a 44 px tap (the icons
+   keep their drawn size) */
+@media (pointer: coarse) {
+  .prec-play::before, .prec-band-toggle::before { content: ''; position: absolute; inset: -8px; }
+  .prec-band-toggle::before { inset: -6px; }
+  .prec-band-icon { width: 44px; height: 44px; }
+  .prec-band-getit::before { content: ''; position: absolute; left: 0; right: 0; top: -8px; bottom: -8px; }
+  .prec-band-acts { gap: 6px; }
+}
+@media (max-width: 600px) {
+  .prec-band { padding: 0 12px 0 16px; }
+}
+/* a band under 560 px (the phone, a narrow column) has no room for
+   "Artist · attribution" beside its buttons: once resolved, the
+   attribution takes the second line whole, in the artist's place, and
+   wraps rather than run under them — only the title truncates; a third
+   line grows the band */
+@container (max-width: 559px) {
+  .prec-band { height: auto; min-height: 56px; padding-top: 4px; padding-bottom: 4px; }
+  .prec-band-sub { white-space: normal; line-height: 14px; }
+  .prec-band-sub:has(.prec-band-credit) > :not(.prec-band-credit) { display: none; }
+  .prec-band-credit { flex: 0 1 auto; min-width: 0; }
+}
+/* The turnOn mode (m.js peerRecsTurnOn*): an admin's form to turn the
+   network on. One centred block in the states' card look; its fields in
+   the window's input look (browser-default: no materialize underline), its
+   button the page's. */
+.prec-on { box-sizing: border-box; width: calc(100% - 32px); max-width: 440px; margin: 32px auto 0 auto; padding: 16px; border: 1px solid #444c56; border-radius: 6px; background: #23282f; }
+.prec-on-text { margin: 0 0 8px 0; font-size: 13px; line-height: 1.5; color: #b8bcc6; }
+.prec-on > .prec-on-text:last-child { margin-bottom: 0; }
+.prec-on-field { display: block; margin-top: 14px; }
+.prec-on-label { display: block; margin-bottom: 6px; font-size: 12px; line-height: 16px; color: #8a919e; }
+.prec-on-input, .prec-on-input[type="text"] { display: block; width: 100%; height: 32px; margin: 0; padding: 0 10px; box-sizing: border-box; border: 1px solid #444c56; border-radius: 4px; background: #1a1e25; color: #F5F7FA; font-size: 13px; box-shadow: none; }
+.prec-on-input[type="text"]:focus { outline: none; border-color: #4fb8a8; box-shadow: none; }
+.prec-on-input:disabled { opacity: .6; }
+.prec-on-acts { margin-top: 16px; }
+/* the network setting up after the page turned it on: an endless bar and its line */
+.prec-setup { box-sizing: border-box; width: calc(100% - 32px); max-width: 440px; margin: 32px auto 0 auto; }
+.prec-setup-bar { height: 4px; background: #262b33; border-radius: 2px; overflow: hidden; }
+.prec-setup-bar i { display: block; width: 35%; height: 100%; background: #4fb8a8; border-radius: 2px; animation: prec-indet 1.4s ease-in-out infinite; }
+@keyframes prec-indet { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+.prec-setup-text { margin: 12px 0 0 0; font-size: 13px; line-height: 1.5; color: #b8bcc6; text-align: center; }
+@media (prefers-reduced-motion: reduce) {
+  .prec-setup-bar i { width: 100%; animation: prec-setup-calm 2.4s ease-in-out infinite; }
+}
+@keyframes prec-setup-calm { 0%, 100% { opacity: .35; } 50% { opacity: .9; } }
+.prec-on-btn { min-width: 96px; }
+.prec-on .dpage-btn.pri:focus { background-color: #657ee4; }
+.prec-on-btn:disabled, .prec-on-btn:disabled:hover, .prec-on-btn[aria-disabled="true"], .prec-on-btn[aria-disabled="true"]:hover { opacity: .5; background-color: #657ee4; border-color: #657ee4; cursor: default; }
+.prec-on-err { margin: 8px 0 0 0; font-size: 12px; line-height: 1.5; color: #ec8a90; overflow-wrap: anywhere; }
+/* touch: 44 px targets; 16 px field text, or iOS Safari zooms the page
+   into the focused field and the form pans sideways */
+@media (pointer: coarse) {
+  .prec-on-input, .prec-on-input[type="text"], .prec-on .dpage-btn { height: 44px; }
+  .prec-on-input, .prec-on-input[type="text"] { font-size: 16px; }
+}
+
+/* the now-playing panel's "Discover page →": where the ping has the page */
+.discover-page-footer { display: none; }
+body.has-discover-page .discover-page-footer { display: flex; }
+body.on-federated-server .discover-page-footer { display: none; }
+.discover-page-link { font-size: 11.5px; font-weight: 600; color: #8ea0f0; }
+.discover-page-link:hover { color: #dfe3ea; }
+
+/* no hover (a touch screen, any width): the verbs stay, with room to tap */
+@media (hover: none) {
+  .dpage-verbs { opacity: 1; }
+  .dpage .album-grid-play { opacity: 1; transform: translateY(0); }
+  .dpage-vb { min-width: 40px; height: 40px; }
+  .dpage-album-more { opacity: 1; width: 36px; height: 36px; }
+}
+
+@media (max-width: 600px) {
+  .dpage-bar { padding: 6px 16px; }
+  .dpage-bar .grow { display: none; }
+  .dpage-bar-r { flex: 1 0 100%; justify-content: flex-end; }
+  .dpage-seeds { padding-left: 16px; padding-right: 16px; }
+  .dpage-options > .dpage-hint { padding-left: 16px; }
+  .dpage-chip { height: 30px; font-size: 12px; }
+  .dpage-chip-art { width: 22px; height: 22px; }
+  /* no hover on a phone: the verbs stay; the row's own tap queues */
+  .dpage-verbs { opacity: 1; }
+}
+/* a narrow content box (a phone, or the sidenav and queue open on a tablet):
+   smaller cards and art */
+@container dpage (max-width: 600px) {
+  .album-grid.dpage-albums { grid-auto-columns: 120px; gap: 12px; }
+  .dpage-art, .dpage-skel-row i { width: 36px; height: 36px; }
+}

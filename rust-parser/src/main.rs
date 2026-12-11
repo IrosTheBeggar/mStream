@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,8 +14,10 @@ use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::FileType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, ItemValue};
-use lofty::picture::{MimeType, PictureType};
+use lofty::tag::{ItemKey, ItemValue, TagType};
+use lofty::picture::{MimeType, Picture, PictureType, APE_PICTURE_TYPES};
+use lofty::error::FileParseError;
+use lofty::file::TaggedFile;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use walkdir::WalkDir;
@@ -174,6 +176,10 @@ struct ScanConfig {
     // the same logic in src/db/scanner.mjs.
     #[serde(rename = "albumArtPriority", default = "default_art_priority")]
     album_art_priority: String,
+    // V73: artist names never delimiter-split (exact spelling, list order).
+    // Mirrors scanOptions.artistSplitExceptions / scanner.mjs.
+    #[serde(rename = "artistSplitExceptions", default)]
+    artist_split_exceptions: Vec<String>,
 }
 
 impl ScanConfig {
@@ -343,6 +349,15 @@ struct ExtractedTrack {
     album_artists: Vec<String>,
     track_artists: Vec<String>,
     is_compilation: bool,
+    // V72: index-aligned to album_artists / track_artists (empty = none).
+    track_artist_sorts: Vec<String>,
+    album_artist_sorts: Vec<String>,
+    track_artist_mbids: Vec<String>,
+    album_artist_mbids: Vec<String>,
+    // V73: the ARTIST tag as written (plural values joined with ", ") and
+    // the non-performer credits: (role, names in tag order).
+    artist_display: Option<String>,
+    role_credits: Vec<(&'static str, Vec<String>)>,
 
     lyrics_embedded: Option<String>,
     lyrics_synced_lrc: Option<String>,
@@ -359,7 +374,7 @@ struct ExtractedTrack {
     bpm_source: Option<&'static str>,
 
     // V36: provenance label from embedded tags. NULL when no recognised
-    // marker is present. See detect_source_from_tag().
+    // marker is present. See detect_source().
     source: Option<String>,
 
     // V55: external-service IDs from embedded tags. mbz_recording_id is the
@@ -655,6 +670,26 @@ fn main() {
     // "incapable" — exactly right.
     if args.len() == 2 && args[1] == "--hash-generation" {
         println!("{}", HASH_GENERATION);
+        return;
+    }
+
+    // Capability probe: `rust-parser --schema-contract` prints the schema
+    // version whose write contract this binary was built for (see
+    // SCANNER_SCHEMA_CONTRACT). Pre-probe binaries fall into the JSON-input
+    // path and exit non-zero, which task-queue reads as "too old".
+    if args.len() == 2 && args[1] == "--schema-contract" {
+        println!("{}", SCANNER_SCHEMA_CONTRACT);
+        return;
+    }
+
+    // Capability probe: `rust-parser --journal-mode-contract` prints
+    // JOURNAL_MODE_CONTRACT. Binaries before it forced WAL on every database
+    // they opened, which switches one the server put in the DELETE fallback
+    // (src/db/journal-mode.js) back to WAL for every process;
+    // task-queue refuses them while the database is not in WAL. Pre-probe
+    // binaries fall into the JSON-input path and exit non-zero ("too old").
+    if args.len() == 2 && args[1] == "--journal-mode-contract" {
+        println!("{}", JOURNAL_MODE_CONTRACT);
         return;
     }
 
@@ -1075,6 +1110,230 @@ fn reconcile_album_art(
 // Wall-clock subsecond nanos as the entropy source — Instant is an
 // opaque monotonic point (elapsed-since-now is always ~0), and pulling
 // in a rand dependency for one modulus would be overkill.
+// ── V71: album aggregate refresh ─────────────────────────────────────────────
+//
+// Since V71 an album row's year, year_min, year_max, track_count,
+// duration_total, compilation and album_artist are DERIVED from its tracks.
+// The tracks_ai_agg / tracks_ad_agg / tracks_au_agg triggers (SCHEMA_V71)
+// flag rows `agg_dirty = 1` as their tracks change; this recomputes every
+// flagged row at scan end — after the orphan sweep, so reaped rows are not
+// recomputed first — in 200-row autocommit chunks with the same schema
+// guard + inter-chunk yield as the sweep. The flag lives in the row, so an
+// interrupted scan leaves its work for the next one.
+//
+// Mirrors refreshDirtyAlbums in src/db/album-aggregate.js — keep the SQL
+// and the tie-breaks byte-identical (the scanner-parity snapshot compares
+// these columns across engines):
+//   name          most common tracks.tag_album (tie → smallest, BINARY)
+//   year          most common non-NULL track year (tie → earliest)
+//   year_min/max  MIN / MAX track year
+//   compilation   any track flagged (MAX of tag_compilation)
+//   album_artist  most common non-NULL tracks.tag_album_artist (tie →
+//                 smallest, BINARY); NULL when no track carries one
+// A trackless row (a starred ghost the orphan sweep keeps) zeroes its
+// counts and keeps its display fields.
+const ALBUM_AGG_CHUNK: usize = 200;
+
+// One statement reads the current row and every consensus value; every
+// scalar subquery seeks idx_tracks_album.
+const ALBUM_CONSENSUS_SQL: &str = "
+  SELECT a.name, a.year, a.year_min, a.year_max, a.track_count, a.duration_total,
+         a.compilation, a.album_artist,
+         (SELECT COUNT(*)                            FROM tracks t WHERE t.album_id = a.id) AS n,
+         (SELECT COALESCE(SUM(t.duration), 0)        FROM tracks t WHERE t.album_id = a.id) AS dur,
+         (SELECT MIN(t.year)                         FROM tracks t WHERE t.album_id = a.id) AS ymin,
+         (SELECT MAX(t.year)                         FROM tracks t WHERE t.album_id = a.id) AS ymax,
+         (SELECT COALESCE(MAX(t.tag_compilation), 0) FROM tracks t WHERE t.album_id = a.id) AS comp,
+         (SELECT t.year FROM tracks t WHERE t.album_id = a.id AND t.year IS NOT NULL
+            GROUP BY t.year ORDER BY COUNT(*) DESC, t.year ASC LIMIT 1) AS mode_year,
+         (SELECT t.tag_album FROM tracks t WHERE t.album_id = a.id AND t.tag_album IS NOT NULL
+            GROUP BY t.tag_album ORDER BY COUNT(*) DESC, t.tag_album ASC LIMIT 1) AS mode_name,
+         (SELECT t.tag_album_artist FROM tracks t WHERE t.album_id = a.id AND t.tag_album_artist IS NOT NULL
+            GROUP BY t.tag_album_artist ORDER BY COUNT(*) DESC, t.tag_album_artist ASC LIMIT 1) AS mode_album_artist
+    FROM albums a WHERE a.id = ?";
+
+struct AlbumConsensus {
+    name: String,
+    year: Option<i64>,
+    year_min: Option<i64>,
+    year_max: Option<i64>,
+    compilation: i64,
+    album_artist: Option<String>,
+    n: i64,
+    dur: f64,
+    ymin: Option<i64>,
+    ymax: Option<i64>,
+    comp: i64,
+    mode_year: Option<i64>,
+    mode_name: Option<String>,
+    mode_album_artist: Option<String>,
+}
+
+fn refresh_one_album(conn: &Connection, id: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let r: Option<AlbumConsensus> = conn
+        .prepare_cached(ALBUM_CONSENSUS_SQL)?
+        .query_row([id], |r| Ok(AlbumConsensus {
+            name: r.get(0)?, year: r.get(1)?, year_min: r.get(2)?, year_max: r.get(3)?,
+            // columns 4/5 (track_count, duration_total) are read by the JS
+            // twin for its identical SELECT; unused here.
+            compilation: r.get(6)?, album_artist: r.get(7)?,
+            n: r.get(8)?, dur: r.get(9)?, ymin: r.get(10)?, ymax: r.get(11)?, comp: r.get(12)?,
+            mode_year: r.get(13)?, mode_name: r.get(14)?, mode_album_artist: r.get(15)?,
+        }))
+        .optional()?;
+    let Some(r) = r else { return Ok(()); }; // deleted between pick and refresh
+
+    // The core write always runs (it is also what clears agg_dirty — a
+    // separate "clear" would rewrite the row anyway). name has its own
+    // statement because an UPDATE that lists `name` in its SET clause fires
+    // the albums_au_fts fan-out into every fts_tracks row of the album,
+    // changed or not — so it runs only when the name actually changes.
+    let mut write = conn.prepare_cached(
+        "UPDATE albums SET year = ?, year_min = ?, year_max = ?, track_count = ?,
+                           duration_total = ?, compilation = ?, album_artist = ?,
+                           agg_dirty = 0 WHERE id = ?")?;
+    if r.n == 0 {
+        write.execute(rusqlite::params![r.year, r.year_min, r.year_max, 0i64, 0.0f64,
+                                        r.compilation, r.album_artist, id])?;
+        return Ok(());
+    }
+    write.execute(rusqlite::params![r.mode_year, r.ymin, r.ymax, r.n, r.dur,
+                                    if r.comp != 0 { 1i64 } else { 0i64 },
+                                    r.mode_album_artist, id])?;
+    let name = r.mode_name.clone().unwrap_or_else(|| r.name.clone());
+    if name != r.name {
+        conn.prepare_cached("UPDATE albums SET name = ? WHERE id = ?")?
+            .execute(rusqlite::params![name, id])?;
+    }
+    Ok(())
+}
+
+/// Refresh every dirty album. Returns the number of albums refreshed.
+fn refresh_dirty_albums(
+    conn: &Connection, expected_schema_version: i64,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let pick_sql = format!("SELECT id FROM albums WHERE agg_dirty = 1 ORDER BY id LIMIT {}", ALBUM_AGG_CHUNK);
+    let mut refreshed = 0usize;
+    loop {
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if v != expected_schema_version {
+            return Err(format!(
+                "{}DB schema changed mid-refresh (V{} -> V{}) — aborting album aggregate refresh",
+                SCHEMA_GUARD_ERROR_PREFIX, expected_schema_version, v,
+            ).into());
+        }
+        // Row-step errors propagate (no filter_map(ok)): a transient
+        // SQLITE_BUSY mid-pick must fail the scan, not end the loop early
+        // and report success with rows still flagged — the JS twin's
+        // `.all()` throws in the same situation.
+        let ids: Vec<i64> = conn.prepare_cached(&pick_sql)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
+        if ids.is_empty() { break; }
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut failed: Option<Box<dyn std::error::Error>> = None;
+        for id in &ids {
+            if let Err(e) = refresh_one_album(conn, *id) { failed = Some(e); break; }
+        }
+        if let Some(e) = failed {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        conn.execute_batch("COMMIT")?;
+        refreshed += ids.len();
+        if ids.len() < ALBUM_AGG_CHUNK { break; }
+        chunk_yield();
+    }
+    Ok(refreshed)
+}
+
+// ── V72: artist aggregate refresh ────────────────────────────────────────────
+//
+// Since V72 an artist row's display `name`, `order_name`, `track_count` and
+// `album_count` are DERIVED from its credits (track_artists / album_artists,
+// whose tag_name carries the raw tagged spelling). The *_agg triggers on
+// those tables flag rows `agg_dirty = 1`; this recomputes every flagged row
+// at scan end — after the album refresh, so album_count sees surviving
+// albums. Mirrors refreshDirtyArtists in src/db/artist-aggregate.js — keep
+// the SQL and tie-breaks byte-identical (parity snapshot):
+//   name         most common tag_name across PERFORMER track credits
+//                (main / featured) + album credits (tie → smallest,
+//                BINARY); an artist with none of those (V73 composer /
+//                conductor / remixer / lyricist only) takes the mode over
+//                every credit row; NULL credits do not vote; the seeded
+//                Various Artists row (by MusicBrainz id) is never renamed
+//   order_name   order_name(name, sort_name)
+//   track_count  COUNT(DISTINCT track_id) over track_artists
+//   album_count  COUNT(DISTINCT album_id) over album_artists
+const ARTIST_CONSENSUS_SQL: &str = "
+  SELECT a.name, a.sort_name, a.mbz_artist_id,
+         (SELECT COUNT(DISTINCT track_id) FROM track_artists WHERE artist_id = a.id) AS n_tracks,
+         (SELECT COUNT(DISTINCT album_id) FROM album_artists WHERE artist_id = a.id) AS n_albums,
+         (SELECT tag_name FROM (
+            SELECT tag_name FROM track_artists WHERE artist_id = a.id AND tag_name IS NOT NULL
+               AND role IN ('main', 'featured')
+            UNION ALL
+            SELECT tag_name FROM album_artists WHERE artist_id = a.id AND tag_name IS NOT NULL)
+           GROUP BY tag_name ORDER BY COUNT(*) DESC, tag_name ASC LIMIT 1) AS mode_name,
+         (SELECT tag_name FROM track_artists WHERE artist_id = a.id AND tag_name IS NOT NULL
+           GROUP BY tag_name ORDER BY COUNT(*) DESC, tag_name ASC LIMIT 1) AS mode_name_any
+    FROM artists a WHERE a.id = ?";
+
+fn refresh_one_artist(conn: &Connection, id: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let row: Option<(String, Option<String>, Option<String>, i64, i64, Option<String>, Option<String>)> = conn
+        .prepare_cached(ARTIST_CONSENSUS_SQL)?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        .optional()?;
+    let Some((cur_name, sort_name, mbz, n_tracks, n_albums, mode_name, mode_name_any)) = row else { return Ok(()); };
+    let pinned = mbz.as_deref() == Some(VARIOUS_ARTISTS_MBZ_ID);
+    let name = if pinned { cur_name.clone() } else { mode_name.or(mode_name_any).unwrap_or_else(|| cur_name.clone()) };
+    conn.prepare_cached(
+        "UPDATE artists SET order_name = ?, track_count = ?, album_count = ?, agg_dirty = 0 WHERE id = ?")?
+        .execute(rusqlite::params![order_name(&name, sort_name.as_deref()), n_tracks, n_albums, id])?;
+    // name has its own statement: an UPDATE listing `name` fires the
+    // artists_au_fts fan-out into every fts_tracks row of the artist.
+    if name != cur_name {
+        conn.prepare_cached("UPDATE artists SET name = ? WHERE id = ?")?
+            .execute(rusqlite::params![name, id])?;
+    }
+    Ok(())
+}
+
+/// Refresh every dirty artist. Returns the number of artists refreshed.
+fn refresh_dirty_artists(
+    conn: &Connection, expected_schema_version: i64,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let pick_sql = format!("SELECT id FROM artists WHERE agg_dirty = 1 ORDER BY id LIMIT {}", ALBUM_AGG_CHUNK);
+    let mut refreshed = 0usize;
+    loop {
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if v != expected_schema_version {
+            return Err(format!(
+                "{}DB schema changed mid-refresh (V{} -> V{}) — aborting artist aggregate refresh",
+                SCHEMA_GUARD_ERROR_PREFIX, expected_schema_version, v,
+            ).into());
+        }
+        let ids: Vec<i64> = conn.prepare_cached(&pick_sql)?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
+        if ids.is_empty() { break; }
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let mut failed: Option<Box<dyn std::error::Error>> = None;
+        for id in &ids {
+            if let Err(e) = refresh_one_artist(conn, *id) { failed = Some(e); break; }
+        }
+        if let Some(e) = failed {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        conn.execute_batch("COMMIT")?;
+        refreshed += ids.len();
+        if ids.len() < ALBUM_AGG_CHUNK { break; }
+        chunk_yield();
+    }
+    Ok(refreshed)
+}
+
 fn chunk_yield() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1267,14 +1526,12 @@ fn pick_ledger_target(
                   mapped.clone())))
 }
 
-// Rewrite the path-keyed user references of doomed candidates that
-// paired with a live twin, BEFORE the chunk's DELETE. That ordering is
-// the crash safety: dying between rewrite and delete leaves references
-// pointing at the live file and the old row still sweepable next scan
-// (the rewrites then no-op). Batched CASE per table so each is scanned
-// once per chunk, not once per pair (play_events has no filepath index
-// and can be large). Every SET expression sees the PRE-update row, so
-// both CASEs key off the original filepath value. Returns rows
+// Rewrite the path-keyed user references (playlist_tracks) of doomed
+// candidates that paired with a live twin, BEFORE the chunk's DELETE.
+// That ordering is the crash safety: dying between rewrite and delete
+// leaves references pointing at the live file and the old row still
+// sweepable next scan (the rewrites then no-op). Batched CASE so the
+// table is scanned once per chunk, not once per pair. Returns rows
 // rewritten. Mirrors rewriteMovedRefs in src/db/orphan-cleanup.js.
 fn rewrite_moved_refs(
     conn: &Connection, state: &RehomeState, scanned_library_id: i64,
@@ -1320,23 +1577,6 @@ fn rewrite_moved_refs(
             Vec::with_capacity(pl_pairs.len() * 3);
         for (old, new) in &pl_pairs { params.push(old); params.push(new); }
         for (old, _) in &pl_pairs { params.push(old); }
-        refs += conn.prepare(&sql)?.execute(params.as_slice())?;
-    }
-    for table in ["cue_points", "play_events"] {
-        let arms = vec!["WHEN ? THEN ?"; pairs.len()].join(" ");
-        let in_ph = vec!["?"; pairs.len()].join(",");
-        let sql = format!(
-            "UPDATE {t} SET filepath = CASE filepath {a} ELSE filepath END, \
-             library_id = CASE filepath {a} ELSE library_id END \
-             WHERE library_id = ? AND filepath IN ({i})",
-            t = table, a = arms, i = in_ph,
-        );
-        let mut params: Vec<&dyn rusqlite::ToSql> =
-            Vec::with_capacity(pairs.len() * 5 + 1);
-        for (c, t) in pairs { params.push(&c.rel); params.push(&t.rel); }
-        for (c, t) in pairs { params.push(&c.rel); params.push(&t.library_id); }
-        params.push(&scanned_library_id);
-        for (c, _) in pairs { params.push(&c.rel); }
         refs += conn.prepare(&sql)?.execute(params.as_slice())?;
     }
     Ok(refs)
@@ -1556,14 +1796,26 @@ fn chunked_delete_stale_tracks(
                 Some(_) if is_ignored_rel_path(rel, ignore_dot_files, ignore_dot_folders) =>
                     doomed.push(cand),
                 Some(names) => match names.get(name) {
-                    Some(Kind::RegularFile) => survivors += 1,
+                    // Walk-faithful presence also applies the walk's SIZE
+                    // rule: a zero-byte file is never indexed, so a row
+                    // whose file is empty now — indexed before the rule,
+                    // or truncated since — converges out like an
+                    // unsupported extension. An unreadable stat is
+                    // unverifiable: kept, like an unreadable listing.
+                    Some(Kind::RegularFile) => match fs::metadata(root.join(rel)) {
+                        Ok(m) if m.len() == 0 => doomed.push(cand),
+                        Ok(_) => survivors += 1,
+                        Err(_) => { skipped += 1; }
+                    },
                     Some(Kind::Unknown) => { skipped += 1; } // DT_UNKNOWN — unverifiable
                     Some(Kind::Symlink) if follow_symlinks => {
                         // Walk-faithful: a symlink the walk would have
                         // followed counts as present only if its target
-                        // resolves to a regular file right now.
+                        // resolves to a regular, non-empty file right now
+                        // (the walk stats through the link and applies the
+                        // same size rule).
                         match fs::metadata(root.join(rel)) {
-                            Ok(m) if m.is_file() => survivors += 1,
+                            Ok(m) if m.is_file() && m.len() > 0 => survivors += 1,
                             Ok(_) => doomed.push(cand),
                             Err(e) if matches!(
                                 e.kind(),
@@ -1672,6 +1924,8 @@ fn chunked_delete_stale_tracks(
                 params.push(&c.id);
                 params.push(&c.rel);
             }
+            // (V71: the albums these rows leave are flagged for the aggregate
+            // refresh by the tracks_ad_agg trigger — nothing to do here.)
             total += conn.prepare(&del_sql)?.execute(params.as_slice())?;
         }
         if full_chunk { chunk_yield(); }
@@ -1740,32 +1994,40 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let conn = Connection::open(&config.db_path)?;
-    // busy_timeout: wait up to 5s for the single WAL writer lock instead of
-    // failing immediately with "database is locked" under contention.
+    // busy_timeout: wait up to 5s for the single writer lock instead of
+    // failing immediately with "database is locked" under contention. First,
+    // so it also covers the journal_mode read below.
     // recursive_triggers: V31 FTS5 triggers — defence-in-depth to match
     // src/db/manager.js initDB() and src/db/scanner.mjs.
+    //
+    // No journal_mode here: the server sets it on the database header and
+    // this connection inherits it — WAL, or DELETE where file locks can't
+    // keep the processes apart (src/db/journal-mode.js). Forcing WAL would
+    // undo that.
     //
     // synchronous = NORMAL: in WAL mode this is crash-safe — the DB can never
     // corrupt; a power loss can only lose recently-committed transactions
     // (those in the WAL since the last checkpoint), which the next scan
     // re-derives via the mtime fast-path — and it drops the per-COMMIT
     // fsync, otherwise on the critical path of EVERY batch, a large win on
-    // the HDD/NAS storage mStream often runs on.
+    // the HDD/NAS storage mStream often runs on. Under the DELETE fallback
+    // NORMAL is not corruption-proof on a power cut, so FULL there.
     // We scope it to the scanner connection only; the main server (manager.js)
     // keeps the FULL default so user data stays maximally durable.
     //
     // cache_size = -65536 (64 MB) + temp_store = MEMORY: keep the FTS5 index
     // pages and the end-of-scan cleanup working set in RAM instead of
     // spilling to disk. Cheap next to the per-worker file buffers.
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let synchronous = if journal_mode.eq_ignore_ascii_case("wal") { "NORMAL" } else { "FULL" };
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = ON;
          PRAGMA recursive_triggers = ON;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = {synchronous};
          PRAGMA cache_size = -65536;
-         PRAGMA temp_store = MEMORY;",
-    )?;
+         PRAGMA temp_store = MEMORY;"
+    ))?;
     // Keep every prepared SELECT/INSERT/UPDATE/DELETE used by commit_track
     // in the statement cache. Hot loop does ~15 distinct statements per
     // changed file; the default (16) just barely fits, so bump headroom
@@ -1833,11 +2095,12 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
     // particular runs 2-4× per changed file (primary + featured +
     // album-artist + M2M) and almost always resolves to a small set of
     // repeat values, so caching collapses thousands of SELECTs into
-    // a handful. Albums key on (name, artist_id, year) because the
-    // same album name under a different artist is a different row.
+    // a handful. Albums key on album_key (MBID, else exact name +
+    // album-artist id — see album_key()); year is an aggregate since V71.
     // Genres are keyed by name alone.
     let artist_cache: Mutex<HashMap<String, i64>> = Mutex::new(HashMap::new());
-    let album_cache: Mutex<HashMap<(String, Option<i64>, Option<i64>), i64>> = Mutex::new(HashMap::new());
+    // V71: keyed by album_key (see album_key()) — year is no longer identity.
+    let album_cache: Mutex<HashMap<String, i64>> = Mutex::new(HashMap::new());
     let genre_cache: Mutex<HashMap<String, i64>> = Mutex::new(HashMap::new());
     // Cached id for the seeded "Various Artists" row, resolved on
     // first compilation track. -1 stored after a negative lookup so we
@@ -1897,6 +2160,8 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut failed_walk_prefixes: Vec<String> = Vec::new();
     let mut walk_errors = 0usize;
     let mut walk_error_logs = 0usize;
+    // Zero-byte entries the walk refused — one summary line per scan.
+    let empty_skipped = std::cell::Cell::new(0u64);
     let entries: Vec<(walkdir::DirEntry, String)> = WalkDir::new(&scan_root)
         .follow_links(config.follow_symlinks)
         .into_iter()
@@ -1943,22 +2208,37 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
             let ext = file_ext(e.path()).to_ascii_lowercase();
-            if config.supported_files.get(&ext).copied().unwrap_or(false) {
-                Some((e, ext))
-            } else {
-                None
+            if !config.supported_files.get(&ext).copied().unwrap_or(false) {
+                return None;
             }
+            // A zero-byte file is not audio and can never play — it is not
+            // a track. Refused here (never parsed, never a fast-path hit)
+            // and treated as ineligible by the stale sweep, so a row
+            // indexed before this rule, or a file truncated to nothing
+            // since, converges out of the index the way an unsupported
+            // extension does. Mirrors collectFiles in src/db/scanner.mjs.
+            // (walkdir serves the metadata from the directory listing on
+            // Windows; one stat per file elsewhere.) An unreadable stat is
+            // left to the per-file step, which reports it.
+            if e.metadata().map(|m| m.len() == 0).unwrap_or(false) {
+                empty_skipped.set(empty_skipped.get() + 1);
+                return None;
+            }
+            Some((e, ext))
         })
         .collect();
 
-    // Every entry is a supported audio file now, so the expected count
-    // (the progress denominator) is just the list length.
+    // Every entry is a supported, non-empty audio file now, so the expected
+    // count (the progress denominator) is just the list length.
     let expected_files: u64 = entries.len() as u64;
+    if empty_skipped.get() > 0 {
+        eprintln!("Warning: skipped {} empty file(s) (0 bytes) — not indexed", empty_skipped.get());
+    }
 
     // Insert initial progress row
     let _ = conn.execute(
         "INSERT OR REPLACE INTO scan_progress (scan_id, library_id, vpath, scanned, expected) VALUES (?1, ?2, ?3, 0, ?4)",
-        rusqlite::params![config.scan_id, config.library_id, config.vpath, expected_files],
+        rusqlite::params![config.scan_id, config.library_id, config.vpath, expected_files as i64],
     );
 
     let mut file_count = 0u64;      // new/modified files parsed
@@ -2114,7 +2394,7 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let _ = conn.execute(
                     "UPDATE scan_progress SET scanned = ?1, current_file = ?2 WHERE scan_id = ?3",
-                    rusqlite::params![total_processed, rel, config.scan_id],
+                    rusqlite::params![total_processed as i64, rel, config.scan_id],
                 );
             }
         }
@@ -2392,7 +2672,7 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
                 if total_processed - last_progress_at >= commit_interval {
                     if let Err(e) = conn.execute(
                         "UPDATE scan_progress SET scanned = ?1, current_file = ?2 WHERE scan_id = ?3",
-                        rusqlite::params![total_processed, last_rel, config.scan_id],
+                        rusqlite::params![total_processed as i64, last_rel, config.scan_id],
                     ) {
                         err = Some(Box::new(e));
                         stop.store(true, Ordering::Relaxed);
@@ -2464,7 +2744,7 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
             config.directory, existing_tracks.len(),
         );
         println!(
-            "{{\"event\":\"scanComplete\",\"filesProcessed\":0,\"filesUnchanged\":0,\"filesScanned\":0,\"staleEntriesRemoved\":0,\"movedTracksRehomed\":0,\"movedRefsRehomed\":0,\"folderArtLinked\":0}}"
+            "{{\"event\":\"scanComplete\",\"filesProcessed\":0,\"filesUnchanged\":0,\"filesScanned\":0,\"staleEntriesRemoved\":0,\"movedTracksRehomed\":0,\"movedRefsRehomed\":0,\"folderArtLinked\":0,\"albumsAggregated\":0,\"artistsAggregated\":0}}"
         );
         return Ok(());
     }
@@ -2650,6 +2930,17 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
             schema_version_at_open)?;
     }
 
+    // V71: recompute the consensus columns of every album the tracks_*_agg
+    // triggers flagged this scan (see refresh_dirty_albums) — AFTER the
+    // orphan sweep, so rows it just reaped are not recomputed first (a
+    // starred trackless ghost survives it and is refreshed to track_count
+    // 0). Runs in subtree mode too — a subtree scan dirties albums like any
+    // other. Mirrors scanner.mjs.
+    let albums_aggregated = refresh_dirty_albums(&conn, schema_version_at_open)?;
+    // V72: same for artists (display name = majority spelling, order_name,
+    // counts) — after albums, so album_count sees the surviving rows.
+    let artists_aggregated = refresh_dirty_artists(&conn, schema_version_at_open)?;
+
     // Art passes stay whole-library-only: both walk disk truth for the
     // entire library (or cache dir), a cost a targeted subtree scan
     // shouldn't pay — and a swept track's art junction rows already
@@ -2695,9 +2986,9 @@ fn run_scan(config: &ScanConfig) -> Result<(), Box<dyn std::error::Error>> {
         .saturating_sub(file_count)
         .saturating_sub(error_count);
     println!(
-        "{{\"event\":\"scanComplete\",\"filesProcessed\":{},\"filesUnchanged\":{},\"filesScanned\":{},\"staleEntriesRemoved\":{},\"movedTracksRehomed\":{},\"movedRefsRehomed\":{},\"folderArtLinked\":{},\"walkErrors\":{}}}",
+        "{{\"event\":\"scanComplete\",\"filesProcessed\":{},\"filesUnchanged\":{},\"filesScanned\":{},\"staleEntriesRemoved\":{},\"movedTracksRehomed\":{},\"movedRefsRehomed\":{},\"folderArtLinked\":{},\"albumsAggregated\":{},\"artistsAggregated\":{},\"walkErrors\":{}}}",
         file_count, unchanged, total_processed, sweep.deleted, sweep.moved_tracks,
-        sweep.moved_refs, folder_art_linked, walk_errors
+        sweep.moved_refs, folder_art_linked, albums_aggregated, artists_aggregated, walk_errors
     );
     Ok(())
 }
@@ -2842,12 +3133,20 @@ fn extract_track(
     // in src/db/artist-extraction.js — same tag aliases, same delimiter
     // list, same fallback rules.
     let mut album_artist_tag: Option<String> = None;
+    // V73: the other credit roles, (role, names in tag order), resolved as read.
+    let mut role_credits: Vec<(&'static str, Vec<String>)> = Vec::new();
     let mut album_artists_multi: Vec<String> = Vec::new();
     let mut track_artists_multi: Vec<String> = Vec::new();
     let mut is_compilation = false;
+    // V72: ARTISTSORT / ALBUMARTISTSORT (first value) and the multi-valued
+    // MusicBrainz artist ids, aligned to the credit lists after resolution.
+    let mut track_artist_sort: Option<String> = None;
+    let mut album_artist_sort: Option<String> = None;
+    let mut track_artist_mbids_raw: Vec<String> = Vec::new();
+    let mut album_artist_mbids_raw: Vec<String> = Vec::new();
 
-    // V19: lyrics. Populated by the lofty block below from ItemKey::Lyrics
-    // + ItemKey::LyricsLanguage (unsynced + language), then overlaid by
+    // V19: lyrics. Populated by the lofty block below from ItemKey::Lyrics /
+    // UnsyncLyrics + ItemKey::Language (unsynced + language), then overlaid by
     // the sibling `<basename>.lrc` / `.txt` sidecar probe. See
     // src/db/lyrics-extraction.js for the JS mirror — same precedence,
     // same language normalisation.
@@ -2862,7 +3161,7 @@ fn extract_track(
     let mut musical_key: Option<String> = None;
 
     // V36: provenance from embedded tags — populated from the lofty
-    // primary_tag block below via detect_source_from_tag().
+    // primary_tag block below via detect_source().
     let mut source: Option<String> = None;
 
     // V55: external-service IDs from embedded tags — populated from the lofty
@@ -2908,30 +3207,16 @@ fn extract_track(
         None
     };
 
-    // Use Relaxed parsing so malformed frames (e.g. odd-length UTF-16 strings,
-    // invalid year lengths) get dropped individually instead of failing the
-    // whole file. Bulk rips with a broken tagger can otherwise lose all
-    // metadata for hundreds of tracks from one bad frame each.
-    // Match `Probe::open`'s behaviour: set the file type from the
-    // extension (what lofty's source does via `FileType::from_path`).
-    // The earlier version of the buffered arm used `guess_file_type()`
-    // which is magic-bytes-only — for files whose magic signature is
-    // unusual or corrupted but whose extension is known, `Probe::open`
-    // succeeds while magic detection returns `UnknownFormat`. Keeping
-    // the two paths semantically identical preserves parity.
-    let parse_opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
-    let tagged_result = match buf.as_deref() {
-        Some(bytes) => {
-            let mut probe = Probe::new(Cursor::new(bytes));
-            if let Some(ft) = FileType::from_ext(ext) {
-                probe = probe.set_file_type(ft);
-            }
-            probe.options(parse_opts).read()
-        }
-        None => Probe::open(filepath).and_then(|p| p.options(parse_opts).read()),
-    };
+    // Both arms go through probe_audio: Relaxed parsing (a frame with a
+    // malformed HEADER is skipped instead of failing the file), the file
+    // type set from the extension on both arms — what `Probe::open` does
+    // via `FileType::from_path`; the buffered arm once used magic-bytes
+    // detection, which returns `UnknownFormat` for files whose signature
+    // is odd but whose extension is known — and the ID3v2 normaliser in
+    // front of lofty for the frame BODIES it would otherwise choke on.
+    let tagged_result = probe_audio(filepath, ext, buf.as_deref());
     match tagged_result {
-        Ok(tagged_file) => {
+        Ok(Probed { file: tagged_file, custom, id3v2_tpe2 }) => {
             // Get duration + extended audio properties.
             let props = tagged_file.properties();
             let dur = props.duration();
@@ -2955,14 +3240,37 @@ fn extract_track(
                 title = tag.title().map(|s| s.to_string());
                 artist = tag.artist().map(|s| s.to_string());
                 album = tag.album().map(|s| s.to_string());
-                year = tag.year().map(|y| y as i64);
+                year = lofty22_year(tag);
                 track_num = tag.track().map(|t| t as i64);
                 disc_num = tag.disk().map(|d| d as i64);
                 track_total = tag.track_total().map(|t| t as i64);
                 disc_total = tag.disk_total().map(|d| d as i64);
+                // The typed accessors above return None when a tag format
+                // lofty doesn't split for stores the combined "N/total" form
+                // — Vorbis `DISCNUMBER=1/2` (FLAC/OGG/Opus) and RIFF INFO's
+                // ITRK are the two that bite in the wild. Re-read the raw
+                // string and split it ourselves so those tracks keep their
+                // numbers instead of landing in the DB as NULL, which drops
+                // the album view back to alphabetical filepath order and
+                // interleaves the discs of a multi-disc set. See
+                // parse_num_of.
+                if track_num.is_none() || track_total.is_none() {
+                    if let Some(raw) = tag.get_string(ItemKey::TrackNumber) {
+                        let (num, total) = parse_num_of(raw);
+                        if track_num.is_none() { track_num = num; }
+                        if track_total.is_none() { track_total = total; }
+                    }
+                }
+                if disc_num.is_none() || disc_total.is_none() {
+                    if let Some(raw) = tag.get_string(ItemKey::DiscNumber) {
+                        let (num, total) = parse_num_of(raw);
+                        if disc_num.is_none() { disc_num = num; }
+                        if disc_total.is_none() { disc_total = total; }
+                    }
+                }
                 genre = tag.genre().map(|s| s.to_string());
 
-                rg_track_db = tag.get(&ItemKey::ReplayGainTrackGain).and_then(|item| {
+                rg_track_db = tag.get(ItemKey::ReplayGainTrackGain).and_then(|item| {
                     if let ItemValue::Text(s) = item.value() {
                         parse_replaygain_db(s)
                     } else { None }
@@ -2973,41 +3281,84 @@ fn extract_track(
                     // after this block). The art set + default are built in the
                     // resolution block below.
                     for pic in tag.pictures() {
+                        // An APIC with no bytes — a tagger that wrote the
+                        // frame and never the picture; iTunes-era rips have
+                        // them — is not a picture: music-metadata drops it,
+                        // and caching it would elect a 0-byte cover.
+                        if pic.data().is_empty() {
+                            continue;
+                        }
                         embedded_pics.push(pic.clone());
                     }
                 }
 
                 // Album artist (single-value scalar tag, may need splitting).
-                album_artist_tag = tag.get_string(&ItemKey::AlbumArtist).map(|s| s.to_string());
+                album_artist_tag = tag.get_string(ItemKey::AlbumArtist).map(|s| s.to_string());
 
-                // Multi-value ARTIST / ALBUMARTIST: get every item (each item
-                // may be Text or Locator). Honour multi-value natively.
-                for item in tag.get_items(&ItemKey::AlbumArtist) {
-                    if let ItemValue::Text(s) = item.value() {
-                        album_artists_multi.push(s.to_string());
-                    }
+                // Multi-value ARTIST / ALBUMARTIST: every Text item, in tag
+                // order (multi-value honoured natively). ARTISTS (the list tag
+                // Picard writes) is deliberately not read — the JS twin reads
+                // the same keys from the primary tag.
+                album_artists_multi = text_items(tag, ItemKey::AlbumArtist);
+                // ID3v2: TPE2 is the album artist; when the tag has none, the
+                // TXXX:ALBUMARTIST / "ALBUM ARTIST" form (foobar2000,
+                // MediaMonkey — 248 files in one 19k library) fills in. lofty
+                // 0.23+ maps that TXXX to AlbumArtist as well, so the generic
+                // view could hand it back ahead of TPE2; the JS scanner
+                // (music-metadata reads TPE2, the TXXX fallback is ours) applies
+                // the same two steps, and both take the TXXX form's first value.
+                if tag.tag_type() == TagType::Id3v2 {
+                    let values: Vec<String> = match &id3v2_tpe2 {
+                        Some(v) if !v.is_empty() => v.clone(),
+                        _ => custom.iter()
+                            .find(|(k, v)| (k == "ALBUMARTIST" || k == "ALBUM ARTIST") && !v.trim().is_empty())
+                            .map(|(_, v)| vec![v.clone()])
+                            .unwrap_or_default(),
+                    };
+                    album_artist_tag = values.first().cloned();
+                    album_artists_multi = values;
                 }
-                for item in tag.get_items(&ItemKey::TrackArtist) {
-                    if let ItemValue::Text(s) = item.value() {
-                        track_artists_multi.push(s.to_string());
-                    }
+                track_artists_multi = text_items(tag, ItemKey::TrackArtist);
+                // V73: composer / conductor / remixer / lyricist (TCOM / TPE3 /
+                // TPE4 / TEXT and the Vorbis / MP4 equivalents). Same value
+                // rules as the performers (resolve_credits).
+                for (role, key) in [
+                    ("composer", ItemKey::Composer), ("conductor", ItemKey::Conductor),
+                    ("remixer", ItemKey::Remixer), ("lyricist", ItemKey::Lyricist),
+                ] {
+                    let names = resolve_credits(&text_items(tag, key), &config.artist_split_exceptions);
+                    if !names.is_empty() { role_credits.push((role, names)); }
+                }
+                // V72: sort names (first value only — see alignSort in
+                // src/db/artist-extraction.js) and per-artist MusicBrainz ids.
+                track_artist_sort = tag.get_string(ItemKey::TrackArtistSortOrder).map(|s| s.to_string());
+                album_artist_sort = tag.get_string(ItemKey::AlbumArtistSortOrder).map(|s| s.to_string());
+                // A Picard ID3v2.3 TXXX joins several ids with "/" (a UUID never
+                // contains one) — split, like alignIds in artist-extraction.js.
+                for item in tag.get_items(ItemKey::MusicBrainzArtistId) {
+                    if let ItemValue::Text(s) = item.value() { track_artist_mbids_raw.extend(s.split('/').map(|p| p.to_string())); }
+                }
+                for item in tag.get_items(ItemKey::MusicBrainzReleaseArtistId) {
+                    if let ItemValue::Text(s) = item.value() { album_artist_mbids_raw.extend(s.split('/').map(|p| p.to_string())); }
                 }
 
                 // Compilation flag — ID3v2 TCMP, MP4 cpil, Vorbis COMPILATION,
                 // WMA WM/IsCompilation. lofty normalises all via FlagCompilation.
-                is_compilation = tag.get_string(&ItemKey::FlagCompilation)
+                is_compilation = tag.get_string(ItemKey::FlagCompilation)
                     .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
 
-                // V19: embedded lyrics. lofty exposes USLT / SYLT / Vorbis
-                // LYRICS / MP4 ©lyr / APE Lyrics under ItemKey::Lyrics. We
-                // have no easy way to pull ID3v2 SYLT structured timings
+                // V19: embedded lyrics. lofty exposes Vorbis LYRICS / MP4
+                // ©lyr / APE Lyrics under ItemKey::Lyrics; ID3v2's USLT answers
+                // only to ItemKey::UnsyncLyrics since lofty 0.23 (Lyrics may be
+                // LRC in the other formats, USLT never is). We have no easy
+                // way to pull ID3v2 SYLT structured timings
                 // through the unified API (lofty treats it as opaque
                 // non-text), so for synced we lean on sidecar .lrc files —
                 // which is by far the more common distribution channel
                 // anyway. Language comes from ItemKey::Language when
                 // present (ID3v2 USLT's 3-char field).
-                if let Some(t) = tag.get_string(&ItemKey::Lyrics) {
+                if let Some(t) = lyrics_text(tag) {
                     let s = t.trim();
                     if !s.is_empty() {
                         if looks_like_lrc(s) {
@@ -3017,7 +3368,7 @@ fn extract_track(
                         }
                     }
                 }
-                if let Some(lang) = tag.get_string(&ItemKey::Language) {
+                if let Some(lang) = tag.get_string(ItemKey::Language) {
                     lyrics_lang = normalise_lang(lang);
                 }
 
@@ -3034,24 +3385,24 @@ fn extract_track(
                 // stay in parity we must check both ItemKeys and accept
                 // whichever fires. (This is hardcoded in Lofty's frame
                 // mapping; there is no config option to merge them.)
-                let bpm_raw = tag.get_string(&ItemKey::Bpm)
-                    .or_else(|| tag.get_string(&ItemKey::IntegerBpm));
+                let bpm_raw = tag.get_string(ItemKey::Bpm)
+                    .or_else(|| tag.get_string(ItemKey::IntegerBpm));
                 if let Some(s) = bpm_raw {
                     if let Ok(f) = s.trim().parse::<f64>() {
                         let n = f.round() as i64;
                         if (20..=300).contains(&n) { bpm = Some(n); }
                     }
                 }
-                if let Some(s) = tag.get_string(&ItemKey::InitialKey) {
+                if let Some(s) = tag.get_string(ItemKey::InitialKey) {
                     let trimmed: String = s.trim().chars().take(12).collect();
                     if !trimmed.is_empty() { musical_key = Some(trimmed); }
                 }
 
                 // V36: provenance from custom tags. See
-                // detect_source_from_tag for the priority order; mirrors
+                // detect_source for the priority order; mirrors
                 // src/db/scanner.mjs::detectSource so both scanners
                 // produce the same value for the parity tests.
-                source = detect_source_from_tag(tag);
+                source = detect_source(&custom);
 
                 // V55: external-service IDs. lofty maps these ItemKeys to the
                 // format-specific frames (ID3 UFID/TXXX, Vorbis comments, MP4
@@ -3063,14 +3414,42 @@ fn extract_track(
                 //   MusicBrainzTrackId     — the per-release track MBID.
                 // Mirrors src/db/scanner.mjs (common.musicbrainz_* / isrc).
                 // clean_id trims + nulls empties. acoustid_id is intentionally
-                // NOT read here: lofty 0.22 has no AcoustID ItemKey, so the JS
-                // scanner doesn't read it either (parity) — the Phase 2
+                // NOT read here (lofty 0.23+ has ItemKey::AcoustId, but the
+                // JS scanner skips the tag too — parity): the Phase 2
                 // fingerprint pass owns that column.
-                mbz_recording_id     = clean_id(tag.get_string(&ItemKey::MusicBrainzRecordingId));
-                mbz_release_track_id = clean_id(tag.get_string(&ItemKey::MusicBrainzTrackId));
-                isrc                 = clean_id(tag.get_string(&ItemKey::Isrc));
-                mbz_album_id         = clean_id(tag.get_string(&ItemKey::MusicBrainzReleaseId));
-                mbz_release_group_id = clean_id(tag.get_string(&ItemKey::MusicBrainzReleaseGroupId));
+                mbz_recording_id     = clean_id(tag.get_string(ItemKey::MusicBrainzRecordingId));
+                mbz_release_track_id = clean_id(tag.get_string(ItemKey::MusicBrainzTrackId));
+                isrc                 = clean_id(tag.get_string(ItemKey::Isrc));
+                mbz_album_id         = clean_id(tag.get_string(ItemKey::MusicBrainzReleaseId));
+                mbz_release_group_id = clean_id(tag.get_string(ItemKey::MusicBrainzReleaseGroupId));
+            }
+            // music-metadata fills a field the primary tag lacks from the
+            // file's other tags, ID3v1 last, and trims ID3v1's space-padded
+            // 30-byte strings, which lofty hands over padded. Same here: the
+            // six fields an ID3v1 tag can hold fall back to it, and an ID3v1
+            // value is trimmed whether it is that fallback or, in an
+            // ID3v1-only file, the primary tag. (The other precedence
+            // music-metadata has — APEv2 ahead of ID3v2 — is deliberately
+            // not mirrored: lofty's primary tag stays the primary.)
+            match tag {
+                Some(t) if t.tag_type() == TagType::Id3v1 => {
+                    title = title.and_then(id3v1_text);
+                    artist = artist.and_then(id3v1_text);
+                    album = album.and_then(id3v1_text);
+                    genre = genre.and_then(id3v1_text);
+                    track_artists_multi = track_artists_multi.into_iter().filter_map(id3v1_text).collect();
+                }
+                _ => {
+                    if let Some(v1) = tagged_file.tag(TagType::Id3v1) {
+                        let blank = |s: &Option<String>| s.as_deref().map_or(true, |v| v.trim().is_empty());
+                        if blank(&title) { title = v1.title().and_then(|v| id3v1_text(v.to_string())); }
+                        if blank(&artist) { artist = v1.artist().and_then(|v| id3v1_text(v.to_string())); }
+                        if blank(&album) { album = v1.album().and_then(|v| id3v1_text(v.to_string())); }
+                        if blank(&genre) { genre = v1.genre().and_then(|v| id3v1_text(v.to_string())); }
+                        if year.is_none() { year = lofty22_year(v1); }
+                        if track_num.is_none() { track_num = v1.track().map(i64::from); }
+                    }
+                }
             }
         }
         Err(e) => {
@@ -3089,15 +3468,34 @@ fn extract_track(
         if mbz_recording_id.is_some() || mbz_release_track_id.is_some()
             || isrc.is_some() { Some("tag") } else { None };
 
-    // Resolve final artist lists using the shared fallback rules.
-    let album_artists = resolve_album_artists(
-        album_artist_tag.as_deref(),
-        &album_artists_multi,
-    );
-    let track_artists = resolve_track_artists(
-        artist.as_deref(),
-        &track_artists_multi,
-    );
+    // Resolve final artist lists using the shared rules (V73: a multi-valued
+    // tag is honoured verbatim, a single value is delimiter-split honouring
+    // the exceptions list). The value list is the tag's items when it has
+    // any, else the scalar. Mirrors extractArtists in artist-extraction.js.
+    let exceptions = &config.artist_split_exceptions;
+    let track_values: Vec<String> = if !track_artists_multi.is_empty() {
+        track_artists_multi
+    } else {
+        artist.iter().cloned().collect()
+    };
+    let album_values: Vec<String> = if !album_artists_multi.is_empty() {
+        album_artists_multi
+    } else {
+        album_artist_tag.iter().cloned().collect()
+    };
+    let track_artists = resolve_credits(&track_values, exceptions);
+    let album_artists = resolve_credits(&album_values, exceptions);
+    // The tag as written: single value verbatim, plural joined with ", ".
+    // album_artist_tag doubles as tracks.tag_album_artist (the album display
+    // consensus input) — same string the JS scanner stamps.
+    let artist_display = credit_display(&track_values);
+    album_artist_tag = credit_display(&album_values);
+    // V72: attribute sort names / MBIDs only when they align with the
+    // resolved credits (mirrors alignSort / alignIds in artist-extraction.js).
+    let track_artist_sorts = align_sort(track_artist_sort.as_deref(), &track_artists);
+    let album_artist_sorts = align_sort(album_artist_sort.as_deref(), &album_artists);
+    let track_artist_mbids = align_ids(&track_artist_mbids_raw, &track_artists);
+    let album_artist_mbids = align_ids(&album_artist_mbids_raw, &album_artists);
 
     // V19: sidecar lyrics — only consulted when we haven't already got a
     // synced variant from the tag. Mirrors the JS extractor's precedence
@@ -3262,6 +3660,12 @@ fn extract_track(
         album_artist_tag,
         album_artists,
         track_artists,
+        track_artist_sorts,
+        album_artist_sorts,
+        track_artist_mbids,
+        album_artist_mbids,
+        artist_display,
+        role_credits,
         is_compilation,
         lyrics_embedded,
         lyrics_synced_lrc,
@@ -3309,7 +3713,7 @@ fn commit_track(
     config: &ScanConfig,
     et: &ExtractedTrack,
     artist_cache: &Mutex<HashMap<String, i64>>,
-    album_cache: &Mutex<HashMap<(String, Option<i64>, Option<i64>), i64>>,
+    album_cache: &Mutex<HashMap<String, i64>>,
     genre_cache: &Mutex<HashMap<String, i64>>,
     various_artists_id: &Mutex<Option<i64>>,
     re_homes: &ReHomes,
@@ -3392,6 +3796,20 @@ fn commit_track(
     // this every force-rescan (e.g. a future rescanRequired migration)
     // would wipe its work and the next pass would re-download everything.
     // Local art appearing later still wins: excluded non-NULL replaces.
+    //
+    // Enrichment preserve (bpm / musical_key / bpm_source, and the AcoustID
+    // mbz_recording_id / mbz_id_source): a value a post-scan pass derived from
+    // the AUDIO survives a re-parse that reads none from the file, while the
+    // audio is the same: same canonical hash, or a hashing-scheme re-key
+    // (hash_v behind — the rule hash-migration.js applies to the ledgers). A
+    // value the file does supply always wins and turns provenance to 'tag';
+    // replaced audio drops the old estimate. Only a row whose provenance IS the
+    // enricher qualifies, and bpm_source covers both values, so a mixed row (a
+    // tag BPM, an analysed key) still loses its analysed half here: the
+    // essentia pass copies it back from audio_analysis_lookups (V78) before it
+    // selects work. "tracks." reads the pre-image, so the audio_hash / hash_v
+    // assignments above do not affect these conditions. Same text in both
+    // scanners (scanner-schema-guard.test.mjs compares the statements).
     let track_id: i64 = conn.prepare_cached(
         "INSERT INTO tracks (filepath, library_id, title, artist_id, album_id, track_number,
          disc_number, year, duration, format, file_hash, audio_hash, album_art_file, album_art_source,
@@ -3400,8 +3818,9 @@ fn commit_track(
          lyrics_embedded, lyrics_synced_lrc, lyrics_lang, lyrics_sidecar_mtime, lyrics_source, lyrics_search_text,
          bpm, musical_key, bpm_source,
          modified, scan_id, source,
-         mbz_recording_id, mbz_release_track_id, isrc, mbz_id_source, hash_v)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         mbz_recording_id, mbz_release_track_id, isrc, mbz_id_source, hash_v,
+         tag_album, tag_album_artist, tag_compilation, artist_display)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(filepath, library_id) DO UPDATE SET
            title=excluded.title, artist_id=excluded.artist_id, album_id=excluded.album_id,
            track_number=excluded.track_number, disc_number=excluded.disc_number, year=excluded.year,
@@ -3419,11 +3838,17 @@ fn commit_track(
            lyrics_source=CASE WHEN excluded.lyrics_embedded IS NULL AND excluded.lyrics_synced_lrc IS NULL AND tracks.lyrics_source NOT IN ('embedded', 'sidecar') THEN tracks.lyrics_source ELSE excluded.lyrics_source END,
            lyrics_search_text=CASE WHEN excluded.lyrics_embedded IS NULL AND excluded.lyrics_synced_lrc IS NULL AND tracks.lyrics_source NOT IN ('embedded', 'sidecar') THEN tracks.lyrics_search_text ELSE excluded.lyrics_search_text END,
            lyrics_sidecar_mtime=excluded.lyrics_sidecar_mtime,
-           bpm=excluded.bpm, musical_key=excluded.musical_key, bpm_source=excluded.bpm_source,
+           bpm=CASE WHEN excluded.bpm IS NULL AND tracks.bpm_source = 'essentia' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.bpm ELSE excluded.bpm END,
+           musical_key=CASE WHEN excluded.musical_key IS NULL AND tracks.bpm_source = 'essentia' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.musical_key ELSE excluded.musical_key END,
+           bpm_source=CASE WHEN excluded.bpm_source IS NULL AND tracks.bpm_source = 'essentia' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.bpm_source ELSE excluded.bpm_source END,
            modified=excluded.modified, scan_id=excluded.scan_id, source=excluded.source,
-           mbz_recording_id=excluded.mbz_recording_id, mbz_release_track_id=excluded.mbz_release_track_id,
-           isrc=excluded.isrc, mbz_id_source=excluded.mbz_id_source,
-           hash_v=excluded.hash_v
+           mbz_recording_id=CASE WHEN excluded.mbz_recording_id IS NULL AND tracks.mbz_id_source = 'acoustid' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.mbz_recording_id ELSE excluded.mbz_recording_id END,
+           mbz_release_track_id=excluded.mbz_release_track_id,
+           isrc=excluded.isrc,
+           mbz_id_source=CASE WHEN excluded.mbz_recording_id IS NULL AND tracks.mbz_id_source = 'acoustid' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.mbz_id_source ELSE excluded.mbz_id_source END,
+           hash_v=excluded.hash_v,
+           tag_album=excluded.tag_album, tag_album_artist=excluded.tag_album_artist, tag_compilation=excluded.tag_compilation,
+           artist_display=excluded.artist_display
          RETURNING id",
     )?.query_row(rusqlite::params![
         et.rel_path, config.library_id, et.title, primary_track_artist_id, album_id,
@@ -3442,7 +3867,14 @@ fn commit_track(
         et.bpm, et.musical_key, et.bpm_source,
         et.mod_time, config.scan_id, et.source,
         et.mbz_recording_id, et.mbz_release_track_id, et.isrc, et.mbz_id_source,
-        HASH_GENERATION
+        HASH_GENERATION,
+        // V71 consensus inputs for the album aggregate refresh: this track's
+        // own album name, raw ALBUMARTIST display string and compilation
+        // flag. The album row's values are the majority / OR over these at
+        // scan end. Mirrors scanner.mjs.
+        et.album, et.album_artist_tag, et.is_compilation as i64,
+        // V73: the ARTIST tag as written. Mirrors scanner.mjs.
+        et.artist_display
     ], |row| row.get(0))?;
 
     // Clear track_genres first. Under the old INSERT OR REPLACE the row's
@@ -3465,12 +3897,28 @@ fn commit_track(
             primary_album_artist_id.into_iter().collect()
         };
         if !m2m_ids.is_empty() {
+            // V72: tag_name = the raw spelling this credit came from. The
+            // fallback credit's spelling is the primary track artist's tag
+            // when that is what the chain picked, else the canonical
+            // 'Various Artists'. One row per (album, artist, role): the
+            // spelling converges on the BINARY-smallest seen, order-
+            // independent (parity). Mirrors insertAlbumArtist in scanner.mjs.
             let mut stmt = conn.prepare_cached(
-                "INSERT OR IGNORE INTO album_artists (album_id, artist_id, role, position)
-                 VALUES (?, ?, 'main', ?)",
+                "INSERT INTO album_artists (album_id, artist_id, role, position, tag_name)
+                 VALUES (?, ?, 'main', ?, ?)
+                 ON CONFLICT(album_id, artist_id, role) DO UPDATE SET tag_name = excluded.tag_name
+                   WHERE excluded.tag_name IS NOT NULL
+                     AND (album_artists.tag_name IS NULL OR excluded.tag_name < album_artists.tag_name)",
             )?;
             for (i, artist_fk) in m2m_ids.iter().enumerate() {
-                stmt.execute(rusqlite::params![aid, artist_fk, i as i64])?;
+                let tag: Option<&str> = if !album_artist_ids.is_empty() {
+                    et.album_artists.get(i).map(|s| s.as_str())
+                } else if primary_album_artist_id == primary_track_artist_id {
+                    primary_track_artist_name.as_deref()
+                } else {
+                    Some("Various Artists")
+                };
+                stmt.execute(rusqlite::params![aid, artist_fk, i as i64, tag])?;
             }
         }
     }
@@ -3487,17 +3935,60 @@ fn commit_track(
             track_artist_ids.push(find_or_create_artist(conn, artist_cache, name)?);
         }
     }
+    let mut track_artist_tags: Vec<Option<String>> = et.track_artists.iter().map(|s| Some(s.clone())).collect();
     if track_artist_ids.is_empty() {
-        if let Some(id) = primary_track_artist_id { track_artist_ids.push(id); }
+        if let Some(id) = primary_track_artist_id {
+            track_artist_ids.push(id);
+            track_artist_tags.push(primary_track_artist_name.clone());
+        }
     }
     if !track_artist_ids.is_empty() {
         let mut stmt = conn.prepare_cached(
-            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position)
-             VALUES (?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position, tag_name)
+             VALUES (?, ?, ?, ?, ?)",
         )?;
         for (i, artist_fk) in track_artist_ids.iter().enumerate() {
             let role = if i == 0 { "main" } else { "featured" };
-            stmt.execute(rusqlite::params![track_id, artist_fk, role, i as i64])?;
+            let tag: Option<&str> = track_artist_tags.get(i).and_then(|t| t.as_deref());
+            stmt.execute(rusqlite::params![track_id, artist_fk, role, i as i64, tag])?;
+        }
+    }
+
+    // V73: the other credit roles, one row per (artist, role) in tag order;
+    // the PK is (track, artist, role), so a performer can also be the
+    // composer. Mirrors scanner.mjs.
+    if !et.role_credits.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position, tag_name)
+             VALUES (?, ?, ?, ?, ?)",
+        )?;
+        for (role, names) in &et.role_credits {
+            for (i, name) in names.iter().enumerate() {
+                let id = find_or_create_artist(conn, artist_cache, name)?;
+                stmt.execute(rusqlite::params![track_id, id, role, i as i64, name])?;
+            }
+        }
+    }
+
+    // V72: ARTISTSORT / ALBUMARTISTSORT and MusicBrainz artist ids, index-
+    // aligned by align_sort / align_ids. Converge on the BINARY-smallest
+    // value seen (order-independent, so both engines land on the same
+    // sort_name / order_name when files disagree). The sort fill flags the
+    // row: order_name derives from sort_name. Mirrors scanner.mjs.
+    {
+        let mut fill_sort = conn.prepare_cached(
+            "UPDATE artists SET sort_name = ?1, agg_dirty = 1
+              WHERE id = ?2 AND (sort_name IS NULL OR ?1 < sort_name)")?;
+        let mut fill_mbz = conn.prepare_cached(
+            "UPDATE artists SET mbz_artist_id = ?1
+              WHERE id = ?2 AND (mbz_artist_id IS NULL OR ?1 < mbz_artist_id)")?;
+        for (i, id) in track_artist_ids.iter().enumerate() {
+            if let Some(s) = et.track_artist_sorts.get(i) { fill_sort.execute(rusqlite::params![s, id])?; }
+            if let Some(m) = et.track_artist_mbids.get(i) { fill_mbz.execute(rusqlite::params![m, id])?; }
+        }
+        for (i, id) in album_artist_ids.iter().enumerate() {
+            if let Some(s) = et.album_artist_sorts.get(i) { fill_sort.execute(rusqlite::params![s, id])?; }
+            if let Some(m) = et.album_artist_mbids.get(i) { fill_mbz.execute(rusqlite::params![m, id])?; }
         }
     }
 
@@ -3660,25 +4151,41 @@ fn commit_track(
 /// UNIQUE(user_id, track_hash) constraint and aborts the per-file txn —
 /// and re-aborts on every rescan. Same merge policy as V52: play_count
 /// sums, starred_at keeps the earliest, last_played the latest, rating
-/// prefers the target row's. Bookmarks: most recently changed wins.
+/// prefers the target row's. The V70 listening counters follow the same
+/// shape: skip_count and listened_ms sum (every play happened),
+/// first_played keeps the earliest. Column-for-column mirror of
+/// hash-migration.js — hash_migration_tests below pins it against the
+/// same fixture as test/db/hash-migration.test.mjs. Bookmarks: most
+/// recently changed wins.
 fn migrate_hash_references(
     conn: &Connection, old_hash: &str, new_hash: &str, scheme_rekey: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    type UmRow = (i64, Option<i64>, Option<String>, Option<String>, Option<i64>);
+    // (user_id, play_count, starred_at, last_played, rating,
+    //  skip_count, listened_ms, first_played) — the V70 counters are
+    // NOT NULL DEFAULT 0 / nullable TEXT in the live schema, but read as
+    // Option like the rest so a NULL never aborts the per-file txn (the
+    // JS side's `|| 0` fallthrough).
+    type UmRow = (i64, Option<i64>, Option<String>, Option<String>, Option<i64>,
+                  Option<i64>, Option<i64>, Option<String>);
+    fn um_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UmRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
+            r.get(5)?, r.get(6)?, r.get(7)?))
+    }
     let olds: Vec<UmRow> = conn
         .prepare_cached(
-            "SELECT user_id, play_count, starred_at, last_played, rating
+            "SELECT user_id, play_count, starred_at, last_played, rating,
+                    skip_count, listened_ms, first_played
                FROM user_metadata WHERE track_hash = ?")?
-        .query_map([old_hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .query_map([old_hash], um_row)?
         .filter_map(|r| r.ok())
         .collect();
-    for (user_id, o_play, o_star, o_last, o_rating) in olds {
+    for (user_id, o_play, o_star, o_last, o_rating, o_skips, o_listened, o_first) in olds {
         let target: Option<UmRow> = conn
             .prepare_cached(
-                "SELECT user_id, play_count, starred_at, last_played, rating
+                "SELECT user_id, play_count, starred_at, last_played, rating,
+                        skip_count, listened_ms, first_played
                    FROM user_metadata WHERE user_id = ? AND track_hash = ?")?
-            .query_row(rusqlite::params![user_id, new_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .query_row(rusqlite::params![user_id, new_hash], um_row)
             .optional()?;
         match target {
             None => {
@@ -3686,7 +4193,7 @@ fn migrate_hash_references(
                     "UPDATE user_metadata SET track_hash = ? WHERE user_id = ? AND track_hash = ?",
                     rusqlite::params![new_hash, user_id, old_hash])?;
             }
-            Some((_, n_play, n_star, n_last, n_rating)) => {
+            Some((_, n_play, n_star, n_last, n_rating, n_skips, n_listened, n_first)) => {
                 let min_nn = |a: Option<String>, b: Option<String>| match (a, b) {
                     (Some(x), Some(y)) => Some(if x < y { x } else { y }),
                     (x, y) => x.or(y),
@@ -3697,13 +4204,17 @@ fn migrate_hash_references(
                 };
                 conn.execute(
                     "UPDATE user_metadata SET play_count = ?, starred_at = ?,
-                            last_played = ?, rating = ?
+                            last_played = ?, rating = ?, skip_count = ?,
+                            listened_ms = ?, first_played = ?
                       WHERE user_id = ? AND track_hash = ?",
                     rusqlite::params![
                         n_play.unwrap_or(0) + o_play.unwrap_or(0),
                         min_nn(n_star, o_star),
                         max_nn(n_last, o_last),
                         n_rating.or(o_rating),
+                        n_skips.unwrap_or(0) + o_skips.unwrap_or(0),
+                        n_listened.unwrap_or(0) + o_listened.unwrap_or(0),
+                        min_nn(n_first, o_first),
                         user_id, new_hash])?;
                 conn.execute(
                     "DELETE FROM user_metadata WHERE user_id = ? AND track_hash = ?",
@@ -3755,6 +4266,14 @@ fn migrate_hash_references(
         }
     }
 
+    // The listening log (V70): every play of the old key becomes a play of
+    // the new one. No merge — an event is not unique per track — and the
+    // counters merged above stay in step with the history that produced
+    // them. Mirrors hash-migration.js.
+    conn.execute(
+        "UPDATE play_events SET track_hash = ? WHERE track_hash = ?",
+        rusqlite::params![new_hash, old_hash])?;
+
     // Canonical-hash-keyed sibling tables, one shared policy: the row
     // already AT the new identity wins; the old-keyed row re-keys only
     // when no canonical row exists. lyrics_cache follows on EVERY canon
@@ -3762,7 +4281,11 @@ fn migrate_hash_references(
     // audio_analysis_lookups (V54) failure-cooldown ledgers are derived
     // from the BYTES and follow only a scheme re-key — carried across a
     // content change they would suppress fingerprinting/analysis of
-    // audio never attempted. Mirrors hash-migration.js.
+    // audio never attempted. Since V78 audio_analysis_lookups also holds
+    // the measured bpm / key: on a scheme re-key both rows measured the
+    // SAME bytes, so a value the canonical row lacks is taken from the old
+    // one before the old row goes (the canonical row's own values still
+    // win). Mirrors hash-migration.js.
     let canon_tables: &[&str] = if scheme_rekey {
         &["lyrics_cache", "acoustid_lookups", "audio_analysis_lookups"]
     } else {
@@ -3774,6 +4297,22 @@ fn migrate_hash_references(
             .query_row([new_hash], |r| r.get(0))
             .optional()?;
         if target.is_some() {
+            // The value columns exist from V78 on; an older server can drive
+            // this binary (see the hash_v check at open), so look first.
+            if *table == "audio_analysis_lookups" {
+                let has_values: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('audio_analysis_lookups')
+                      WHERE name IN ('bpm', 'musical_key')",
+                    [], |r| r.get(0))?;
+                if has_values == 2 {
+                    conn.execute(
+                        "UPDATE audio_analysis_lookups
+                            SET bpm = COALESCE(bpm, (SELECT o.bpm FROM audio_analysis_lookups o WHERE o.audio_hash = ?1)),
+                                musical_key = COALESCE(musical_key, (SELECT o.musical_key FROM audio_analysis_lookups o WHERE o.audio_hash = ?1))
+                          WHERE audio_hash = ?2",
+                        rusqlite::params![old_hash, new_hash])?;
+                }
+            }
             conn.execute(&format!("DELETE FROM {} WHERE audio_hash = ?", table), [old_hash])?;
         } else {
             conn.execute(
@@ -3835,67 +4374,135 @@ fn clean_id(v: Option<&str>) -> Option<String> {
     v.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string())
 }
 
+/// Artist identity key (V72). Mirrors src/db/name-key.js nameKey() — keep
+/// byte-identical: whitespace runs collapsed + trimmed, Unicode quote/dash
+/// variants folded onto ASCII, lowercased. NOT diacritic- or
+/// punctuation-folded (those separate real artists).
+fn name_key(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let folded: String = collapsed.chars().map(|c| match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}' => '-',
+        other => other,
+    }).collect();
+    folded.to_lowercase()
+}
+
+/// Leading articles order_name drops. Mirrors IGNORED_ARTICLES in name-key.js.
+const IGNORED_ARTICLES: &[&str] = &["the", "el", "la", "los", "las", "le", "les"];
+
+/// Sort key for the artists index (`sort=order`): the ARTISTSORT tag's key
+/// when the scanner saw one, else the name's key with one leading article
+/// dropped. Mirrors orderName() in src/db/name-key.js.
+fn order_name(name: &str, sort_name: Option<&str>) -> String {
+    let key = name_key(sort_name.filter(|s| !s.trim().is_empty()).unwrap_or(name));
+    for article in IGNORED_ARTICLES {
+        let prefix = format!("{} ", article);
+        if key.len() > prefix.len() && key.starts_with(&prefix) {
+            return key[prefix.len()..].to_string();
+        }
+    }
+    key
+}
+
 fn find_or_create_artist(
     conn: &Connection,
     cache: &Mutex<HashMap<String, i64>>,
     name: &str,
 ) -> Result<i64, rusqlite::Error> {
+    // V72: identity is the normalised key — "Beatles" / "beatles" / a curly
+    // apostrophe are one row. The name written on INSERT is provisional;
+    // the scan-end artist refresh picks the majority spelling of the
+    // credits. Mirrors findOrCreateArtist in scanner.mjs.
+    let key = name_key(name);
     // Check the per-scan memo first — most tracks reuse ~dozens of
     // artist names, so the SELECT rarely has to hit SQLite twice for
     // the same value across a scan.
-    if let Some(&id) = cache.lock().unwrap().get(name) {
+    if let Some(&id) = cache.lock().unwrap().get(&key) {
         return Ok(id);
     }
-    let existing: Option<i64> = conn
-        .prepare_cached("SELECT id FROM artists WHERE name = ?")?
-        .query_row([name], |row| row.get(0))
+    let mut existing: Option<i64> = conn
+        .prepare_cached("SELECT id FROM artists WHERE name_key = ?")?
+        .query_row([&key], |row| row.get(0))
         .optional()?;
+    if existing.is_none() {
+        // Second probe, by exact name: a row some other writer inserted
+        // without the real key (a raw-SQL / fixture insert keyed by the
+        // artists_ai_key trigger's ASCII approximation, or the JS engine's
+        // key over a code point the two fold differently). artists.name is
+        // UNIQUE — inserting would fail the batch where this finds the row.
+        existing = conn
+            .prepare_cached("SELECT id FROM artists WHERE name = ?")?
+            .query_row([name], |row| row.get(0))
+            .optional()?;
+    }
     let id = match existing {
         Some(id) => id,
         None => {
-            conn.prepare_cached("INSERT INTO artists (name) VALUES (?)")?
-                .execute([name])?;
+            // order_name is left to the scan-end refresh (row is born dirty).
+            conn.prepare_cached("INSERT INTO artists (name, name_key) VALUES (?, ?)")?
+                .execute(rusqlite::params![name, key])?;
             conn.last_insert_rowid()
         }
     };
-    cache.lock().unwrap().insert(name.to_string(), id);
+    cache.lock().unwrap().insert(key, id);
     Ok(id)
+}
+
+/// Album identity key (V71). Mirrors src/db/album-key.js albumKey() —
+/// keep byte-identical:
+///   mbid:<release id>                  when the track carries MUSICBRAINZ_ALBUMID
+///   name:<exact album name>|<artist>   otherwise (artist id, or empty)
+/// Year is deliberately not part of it (per-track years fragmented
+/// compilations); the album's year is a scan-end consensus value now.
+fn album_key(name: &str, artist_id: Option<i64>, mbz_album_id: Option<&str>) -> String {
+    match mbz_album_id {
+        Some(m) if !m.is_empty() => format!("mbid:{}", m),
+        _ => format!("name:{}|{}", name, artist_id.map(|i| i.to_string()).unwrap_or_default()),
+    }
 }
 
 fn find_or_create_album(
     conn: &Connection,
-    cache: &Mutex<HashMap<(String, Option<i64>, Option<i64>), i64>>,
+    cache: &Mutex<HashMap<String, i64>>,
     name: &str, artist_id: Option<i64>, year: Option<i64>,
     art: Option<&str>, art_source: Option<&str>, album_artist_display: Option<&str>, compilation: bool,
     mbz_album_id: Option<&str>, mbz_release_group_id: Option<&str>,
 ) -> Result<i64, rusqlite::Error> {
-    let key = (name.to_string(), artist_id, year);
+    // V71: identity is the album key — MBID when the track carries one, else
+    // the exact album name + the album-artist id the fallback chain picked.
+    // Year, the display credit and the compilation flag are provisional at
+    // INSERT and become consensus values in the end-of-scan aggregate
+    // refresh (refresh_dirty_albums) — the per-track guarded UPDATE that
+    // used to keep them "fresh" is gone with it. Mirrors scanner.mjs.
+    let key = album_key(name, artist_id, mbz_album_id);
 
     // Cache hit → we already resolved this album this scan. We still
-    // re-apply the album-art + display + compilation UPDATEs because
-    // per-track rescans can surface new art / change compilation
-    // flagging, and we need to keep those in sync with the DB.
+    // re-apply the fill-NULL art / MBID UPDATEs because per-track rescans
+    // can surface new art. (The tracks_*_agg triggers flag the row for the
+    // aggregate refresh as the track row is written; nothing to mark here.)
     let cached = cache.lock().unwrap().get(&key).copied();
     let id = match cached {
         Some(id) => id,
         None => {
             let existing: Option<i64> = conn
-                .prepare_cached("SELECT id FROM albums WHERE name = ? AND artist_id IS ? AND year IS ?")?
-                .query_row(rusqlite::params![name, artist_id, year], |row| row.get(0))
+                .prepare_cached("SELECT id FROM albums WHERE album_key = ?")?
+                .query_row(rusqlite::params![key], |row| row.get(0))
                 .optional()?;
             let resolved = match existing {
                 Some(id) => id,
                 None => {
                     conn.prepare_cached(
-                        "INSERT INTO albums (name, artist_id, year, album_art_file, album_art_source, album_artist, compilation, mbz_album_id, mbz_release_group_id)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO albums (album_key, name, artist_id, year, album_art_file, album_art_source, album_artist, compilation, mbz_album_id, mbz_release_group_id)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )?.execute(rusqlite::params![
-                        name, artist_id, year, art, art_source, album_artist_display, compilation as i64,
+                        key, name, artist_id, year, art, art_source, album_artist_display, compilation as i64,
                         mbz_album_id, mbz_release_group_id,
                     ])?;
                     let new_id = conn.last_insert_rowid();
-                    // Newly-inserted row already has the art/display/
-                    // compilation columns we want; skip the UPDATE path.
+                    // Newly-inserted row already has the art/display
+                    // columns we want; skip the UPDATE path.
                     cache.lock().unwrap().insert(key, new_id);
                     return Ok(new_id);
                 }
@@ -3913,17 +4520,6 @@ fn find_or_create_album(
             "UPDATE albums SET album_art_file = ?, album_art_source = ? WHERE id = ? AND album_art_file IS NULL",
         )?.execute(rusqlite::params![art_file, art_source, id])?;
     }
-    // Re-applied on the first track of each album in this scan so a rescan
-    // picks up album-artist / compilation changes on a pre-existing row.
-    // The WHERE guard makes it a no-op (0 rows matched → no row rewrite, no
-    // WAL frame) when nothing actually changed — the case for every
-    // subsequent track of the same album, whose tags carry the same
-    // album-level values. Numbered params so ?1 / ?2 can be reused.
-    conn.prepare_cached(
-        "UPDATE albums SET album_artist = COALESCE(?1, album_artist), compilation = ?2
-          WHERE id = ?3
-            AND (compilation IS NOT ?2 OR (?1 IS NOT NULL AND album_artist IS NOT ?1))",
-    )?.execute(rusqlite::params![album_artist_display, compilation as i64, id])?;
     // V55: fill-NULL the MusicBrainz release / release-group MBIDs from tags
     // (first writer wins, like album art). The WHERE guard keeps it a no-op
     // once both are set. Mirrors updateAlbumMbz in src/db/scanner.mjs.
@@ -3968,19 +4564,21 @@ fn find_various_artists(
             if v > 0 { return Ok(Some(v)); }
         }
     }
+    // V72: by key, so a tag spelled "various artists" lands on the seed too.
     let looked_up: Option<i64> = conn
-        .prepare_cached("SELECT id FROM artists WHERE name = 'Various Artists' LIMIT 1")?
+        .prepare_cached("SELECT id FROM artists WHERE name_key = 'various artists' LIMIT 1")?
         .query_row([], |row| row.get::<_, i64>(0))
         .optional()?;
     let id: i64 = match looked_up {
         Some(id) => id,
         None => {
             conn.execute(
-                "INSERT OR IGNORE INTO artists (name, mbz_artist_id) VALUES ('Various Artists', ?)",
+                "INSERT OR IGNORE INTO artists (name, name_key, mbz_artist_id)
+                 VALUES ('Various Artists', 'various artists', ?)",
                 [VARIOUS_ARTISTS_MBZ_ID],
             )?;
             conn.query_row(
-                "SELECT id FROM artists WHERE name = 'Various Artists' LIMIT 1",
+                "SELECT id FROM artists WHERE name_key = 'various artists' LIMIT 1",
                 [], |row| row.get(0),
             )?
         }
@@ -4154,13 +4752,66 @@ const ARTIST_DELIMITERS: &[&str] = &[
     "; ",
 ];
 
-fn split_artist_string(s: &str) -> Vec<String> {
-    let mut parts: Vec<String> = vec![s.to_string()];
+/// Byte offset of `needle` in `hay`, ASCII case folded — " Feat. " is the
+/// same delimiter as " feat. " (the JS twin matches with an `i` regex). The
+/// delimiters are ASCII, and an ASCII byte is always a char boundary in
+/// UTF-8, so the offset is safe to slice at.
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+fn split_ci<'a>(s: &'a str, delim: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = find_ci(rest, delim) {
+        out.push(&rest[..i]);
+        rest = &rest[i + delim.len()..];
+    }
+    out.push(rest);
+    out
+}
+
+/// Every Text item of one key, in tag order (Locators skipped).
+fn text_items(tag: &lofty::tag::Tag, key: ItemKey) -> Vec<String> {
+    tag.get_items(key)
+        .filter_map(|item| match item.value() { ItemValue::Text(s) => Some(s.to_string()), _ => None })
+        .collect()
+}
+
+// One private-use character (U+E000 + i) stands in for the i-th protected
+// (exception) name while the delimiters are applied, restored afterwards.
+// A single non-digit character: an exception spelled "112" can never match
+// inside another name's placeholder (the list is capped at 500). Same
+// scheme in artist-extraction.js.
+fn split_placeholder(i: usize) -> String {
+    char::from_u32(0xE000 + i as u32).unwrap_or('\u{E000}').to_string()
+}
+
+/// Split a single artist string on the Navidrome-default list, keeping every
+/// name in `exceptions` (exact spelling, in the configured order) whole.
+/// Trimmed, empties dropped. Mirrors splitArtistString in artist-extraction.js.
+fn split_artist_string(s: &str, exceptions: &[String]) -> Vec<String> {
+    let mut text = s.to_string();
+    let mut used: Vec<&str> = Vec::new();
+    // A value with no delimiter cannot be mis-split — skip the exceptions
+    // pass (up to 500 `contains` per credit otherwise).
+    if !exceptions.is_empty() && ARTIST_DELIMITERS.iter().any(|d| find_ci(&text, d).is_some()) {
+        for ex in exceptions {
+            if ex.is_empty() || !text.contains(ex.as_str()) { continue; }
+            used.push(ex.as_str());
+            text = text.replace(ex.as_str(), &split_placeholder(used.len() - 1));
+        }
+    }
+    let mut parts: Vec<String> = vec![text];
     for delim in ARTIST_DELIMITERS {
         let mut next = Vec::new();
         for p in &parts {
-            if p.contains(delim) {
-                for piece in p.split(delim) { next.push(piece.to_string()); }
+            if find_ci(p, delim).is_some() {
+                for piece in split_ci(p, delim) { next.push(piece.to_string()); }
             } else {
                 next.push(p.clone());
             }
@@ -4168,41 +4819,73 @@ fn split_artist_string(s: &str) -> Vec<String> {
         parts = next;
     }
     parts.into_iter()
-        .map(|s| s.trim().to_string())
+        .map(|p| {
+            let mut out = p;
+            for (i, ex) in used.iter().enumerate() { out = out.replace(&split_placeholder(i), ex); }
+            out.trim().to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect()
 }
 
-/// Returns the canonical ordered list of track-artist names. Each
-/// value (whether from a multi-value tag or a single scalar) is split
-/// on the delimiter list so `"A feat. B"` always becomes `["A", "B"]`
-/// regardless of how the user tagged it. Duplicates dedup'd, order
-/// preserved (first-seen wins).
-fn resolve_artists_list(scalar: Option<&str>, multi: &[String]) -> Vec<String> {
-    let values: Vec<String> = if !multi.is_empty() {
-        multi.to_vec()
-    } else {
-        scalar.map(|s| vec![s.to_string()]).unwrap_or_default()
-    };
+/// Dedup by identity key, first-seen spelling wins (V72): "Guns N' Roses /
+/// Guns N’ Roses" is one credit, not a main + featured pair for one artist
+/// id. Mirrors dedupByKey in artist-extraction.js.
+fn dedup_by_key(names: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for v in &values {
-        for piece in split_artist_string(v) {
-            if !seen.contains(&piece) {
-                seen.insert(piece.clone());
-                out.push(piece);
-            }
-        }
+    for n in names {
+        if seen.insert(name_key(&n)) { out.push(n); }
     }
     out
 }
 
-fn resolve_track_artists(scalar: Option<&str>, multi: &[String]) -> Vec<String> {
-    resolve_artists_list(scalar, multi)
+fn trimmed_values(values: &[String]) -> Vec<String> {
+    values.iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
 }
 
-fn resolve_album_artists(scalar: Option<&str>, multi: &[String]) -> Vec<String> {
-    resolve_artists_list(scalar, multi)
+/// The V73 split rule: a tag with two or more values is honoured verbatim; a
+/// single value is delimiter-split (honouring the exceptions). Mirrors
+/// resolveCredits in artist-extraction.js.
+fn resolve_credits(values: &[String], exceptions: &[String]) -> Vec<String> {
+    let vals = trimmed_values(values);
+    let names = if vals.len() >= 2 {
+        vals
+    } else if vals.len() == 1 {
+        split_artist_string(&vals[0], exceptions)
+    } else {
+        Vec::new()
+    };
+    dedup_by_key(names)
+}
+
+/// The tag as written: the single value verbatim, plural values joined with
+/// ", " after the same key-dedup the credit list gets (two identical ARTIST
+/// comments read "Foo", not "Foo, Foo"). Mirrors creditDisplay in
+/// artist-extraction.js.
+fn credit_display(values: &[String]) -> Option<String> {
+    let vals = trimmed_values(values);
+    if vals.len() >= 2 { Some(dedup_by_key(vals).join(", ")) } else { vals.into_iter().next() }
+}
+
+/// A sort name can only be attributed with certainty when the tag names
+/// exactly ONE artist (music-metadata exposes the sort tag single-valued,
+/// so the JS twin can do no better). Mirrors alignSort in artist-extraction.js.
+fn align_sort(sort: Option<&str>, names: &[String]) -> Vec<String> {
+    if names.len() != 1 { return Vec::new(); }
+    match sort.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => vec![s.to_string()],
+        None => Vec::new(),
+    }
+}
+
+/// MusicBrainz artist ids are one-per-artist in artist order (Picard
+/// convention); applied only when the counts match so nothing is ever
+/// attributed to the wrong artist. Mirrors alignIds in artist-extraction.js.
+fn align_ids(ids: &[String], names: &[String]) -> Vec<String> {
+    if names.is_empty() { return Vec::new(); }
+    let cleaned: Vec<String> = ids.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if cleaned.len() == names.len() { cleaned } else { Vec::new() }
 }
 
 // ── Lyrics helpers (V19) ────────────────────────────────────────────────────
@@ -4230,62 +4913,82 @@ fn normalise_lang(raw: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
-// Quick "is this LRC?" heuristic — matches any line whose first
-// non-whitespace run is a `[mm:ss]` or `[mm:ss.xx]` timestamp.
-// V36: Detect the `tracks.source` provenance label from embedded tags.
-// Priority order (matches src/db/scanner.mjs::detectSource so the parity
-// test snapshot is byte-identical between scanners):
-//   1. Explicit `MSTREAM_SOURCE` tag — written by src/api/ytdl.js when
-//      this server downloaded the file. Returns whatever value the tag
-//      holds (today: 'ytdl'; future inserters may emit other labels).
-//   2. yt-dlp's `purl` field (embedded automatically by `--embed-metadata`)
-//      — when the URL points at youtube.com / youtu.be, return 'ytdl'.
-//      Catches files downloaded via plain `yt-dlp` outside mStream.
+// V36: the `tracks.source` provenance label from custom tags. Priority
+// order matches src/db/source-detect.js so both scanners store the same
+// value:
+//   1. an explicit MSTREAM_SOURCE item — written by src/api/ytdl.js when
+//      this server downloaded the file; whatever value it holds (today
+//      'ytdl'; future inserters may emit other labels);
+//   2. yt-dlp's `purl` item (embedded by `--embed-metadata`) — a
+//      youtube.com / youtu.be URL means 'ytdl'; catches files downloaded
+//      with plain yt-dlp outside mStream;
 //   3. None — no recognised marker.
 //
-// Lofty exposes per-container custom keys differently:
-//   - ID3v2 TXXX frames        → `ItemKey::Unknown(description)`
-//   - Vorbis comments          → `ItemKey::Unknown(field_name)`
-//   - MP4 freeform atoms       → `ItemKey::Unknown("MSTREAM_SOURCE")`
-// (Some lofty versions also normalise well-known descriptors like
-// "PURL" to a known ItemKey variant — we iterate items and string-match
-// the underlying key name to be tolerant of either path.)
-fn detect_source_from_tag(tag: &lofty::tag::Tag) -> Option<String> {
-    let mut purl: Option<String> = None;
-    for item in tag.items() {
-        let key_str: String = match item.key() {
-            ItemKey::Unknown(s) => s.clone(),
-            // Lofty may render some non-standard descriptors back through
-            // their canonical key name for the active tag type — try that
-            // path too. `map_key(false)` skips the Unknown fallback so we
-            // only see real mappings.
-            other => match other.map_key(tag.tag_type(), false) {
-                Some(s) => s.to_string(),
-                None => continue,
-            },
-        };
-        let key_upper = key_str.to_ascii_uppercase();
-        let text = match item.value() {
-            ItemValue::Text(t) => t.clone(),
-            ItemValue::Locator(t) => t.clone(),
-            _ => continue,
-        };
-        if key_upper == "MSTREAM_SOURCE" {
+// The items are Probed::custom — the format-specific keys read straight
+// from the concrete tags (ID3v2 TXXX / WXXX descriptions, Vorbis comment
+// keys, MP4 freeform `----:com.apple.iTunes:<name>` names, APE item keys),
+// because lofty's generic `Tag` no longer carries keys it doesn't know
+// (0.23 dropped `ItemKey::Unknown`). Keys are compared upper-cased, like
+// the JS side.
+fn detect_source(custom: &[(String, String)]) -> Option<String> {
+    let mut purl: Option<&str> = None;
+    for (key, text) in custom {
+        if key == "MSTREAM_SOURCE" {
             let t = text.trim();
             if !t.is_empty() { return Some(t.to_string()); }
-        } else if purl.is_none() && key_upper == "PURL" {
+        } else if purl.is_none() && key == "PURL" {
             purl = Some(text);
         }
     }
-    if let Some(p) = purl {
-        let p_lower = p.to_ascii_lowercase();
-        if p_lower.contains("youtube.com") || p_lower.contains("youtu.be") {
-            return Some("ytdl".to_string());
-        }
+    let p = purl?.to_ascii_lowercase();
+    if p.contains("youtube.com") || p.contains("youtu.be") {
+        return Some("ytdl".to_string());
     }
     None
 }
 
+// The lyrics text: ID3v2's USLT — which answers only to ItemKey::UnsyncLyrics
+// since lofty 0.23 — and ItemKey::Lyrics everywhere else (Vorbis LYRICS,
+// MP4 ©lyr, APE Lyrics), with UnsyncLyrics as the fallback there (Vorbis
+// UNSYNCEDLYRICS, the key some taggers use for plain lyrics; the JS scanner
+// reads it the same way, after LYRICS).
+fn lyrics_text(tag: &lofty::tag::Tag) -> Option<&str> {
+    if tag.tag_type() == TagType::Id3v2 {
+        tag.get_string(ItemKey::UnsyncLyrics)
+    } else {
+        tag.get_string(ItemKey::Lyrics).or_else(|| tag.get_string(ItemKey::UnsyncLyrics))
+    }
+}
+
+/// An ID3v1 string the way music-metadata reads it: trimmed (the fields are
+/// space-padded to 30 bytes and lofty keeps the padding), empty → None.
+fn id3v1_text(s: String) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+// lofty 0.22's `Accessor::year()`, kept verbatim: the YEAR / DATE string's
+// (TYER is upgraded to TDRC on read) leading run of exactly four digits,
+// after whitespace. 0.25 replaced it with `date()`, which parses a full
+// Timestamp and gives up on strings like "1959." or "2010-00-00" that old
+// rips carry; the JS engine takes the leading digits the way this does.
+fn lofty22_year(tag: &lofty::tag::Tag) -> Option<i64> {
+    tag.get_string(ItemKey::Year)
+        .or_else(|| tag.get_string(ItemKey::RecordingDate))
+        .and_then(|s| {
+            let digits: Vec<i64> = s
+                .chars()
+                .skip_while(|c| c.is_whitespace())
+                .take_while(char::is_ascii_digit)
+                .take(4)
+                .filter_map(|c| c.to_digit(10).map(i64::from))
+                .collect();
+            (digits.len() == 4).then(|| digits.iter().fold(0, |year, d| year * 10 + d))
+        })
+}
+
+// Quick "is this LRC?" heuristic — matches any line whose first
+// non-whitespace run is a `[mm:ss]` or `[mm:ss.xx]` timestamp.
 fn looks_like_lrc(text: &str) -> bool {
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -4306,7 +5009,7 @@ fn looks_like_lrc(text: &str) -> bool {
 
 // ── V59: lyrics_search_text derivation ──────────────────────────────────────
 //
-// MIRROR of lrcToSearchText in src/api/subsonic/lrc-parser.js. The two
+// MIRROR of lrcToSearchText in src/util/lrc-parser.js. The two
 // scanners must emit byte-identical values for the same input (the parity
 // suite deep-compares full DB snapshots), so any behavioural change must
 // land in both places simultaneously.
@@ -5001,20 +5704,20 @@ fn extract_lyrics_for_cli(audio_path: &Path)
     let mut lang:     Option<String> = None;
 
     // Pass 1: embedded tags (mirror of the in-scan block). Uses the
-    // same lofty ItemKey values so USLT / Vorbis LYRICS / MP4 ©lyr /
-    // APE Lyrics all normalise. Relaxed parse so partial-broken tags
-    // don't drop the whole file.
-    let parse_opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
-    if let Ok(tagged) = Probe::open(audio_path).and_then(|p| p.options(parse_opts).read()) {
+    // same lofty ItemKey values so USLT (UnsyncLyrics) / Vorbis LYRICS /
+    // MP4 ©lyr / APE Lyrics all normalise. Read through probe_audio, like the scan:
+    // Relaxed parse + the ID3v2 normaliser, so a tag the scan could read
+    // is one this pass can read too.
+    if let Ok(Probed { file: tagged, .. }) = probe_audio(audio_path, file_ext(audio_path), None) {
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-            if let Some(t) = tag.get_string(&ItemKey::Lyrics) {
+            if let Some(t) = lyrics_text(tag) {
                 let s = t.trim();
                 if !s.is_empty() {
                     if looks_like_lrc(s) { synced   = Some(s.to_string()); }
                     else                 { embedded = Some(s.to_string()); }
                 }
             }
-            if let Some(l) = tag.get_string(&ItemKey::Language) {
+            if let Some(l) = tag.get_string(ItemKey::Language) {
                 lang = normalise_lang(l);
             }
         }
@@ -5701,6 +6404,19 @@ const SAMPLE_THRESHOLD_DEFAULT: u64 = 25 * 1024 * 1024;
 // re-homing pairing guard enforces it, and task-queue's boot check
 // re-arms the force-rescan epoch while any row remains below this.
 const HASH_GENERATION: i64 = 2;
+
+// The schema version whose scanner WRITE CONTRACT this binary implements
+// (V71: albums.album_key identity + the tracks.tag_* consensus columns).
+// Answered by `--schema-contract`; task-queue refuses a binary whose value
+// is below the server's SCANNER_SCHEMA_CONTRACT (src/db/schema.js) — a
+// stale prebuilt would otherwise write key-less album rows through the
+// forced migration rescan. Bump in lock-step with schema.js.
+const SCANNER_SCHEMA_CONTRACT: i64 = 73;
+
+// Answered by `--journal-mode-contract`. 1: the scanner inherits the
+// database's journal mode (run_scan sets none). Bump in lock-step with
+// JOURNAL_MODE_CONTRACT in src/db/task-queue.js.
+const JOURNAL_MODE_CONTRACT: i64 = 1;
 const SAMPLE_W_START: u64 = 256 * 1024;
 const SAMPLE_W_MID: u64 = 512 * 1024;
 const SAMPLE_W_END: u64 = 256 * 1024;
@@ -6273,6 +6989,678 @@ fn save_resized(img: &image::DynamicImage, art_dir: &str, filename: &str) {
     let _ = write_atomic(&path, &buf);
 }
 
+// ── ID3v2 pre-read normaliser ───────────────────────────────────────────────
+//
+// lofty is this scanner's only tag interpreter, and it is strict in four
+// places where music-metadata (the JS scanner) is lenient. A file with one
+// of them used to index fully under the JS engine and as a bare row under
+// this one: a tag error fails the whole `Probe::read`, so not even the
+// duration survived. The 2026-09-05 real-library smoke counted 710 such
+// MP3s in a 36k-track library:
+//
+//   1. ID3v2.4 tags with the tag-level unsynchronisation flag (682 of
+//      them). In v2.4 that flag says every frame is unsynchronised
+//      INDIVIDUALLY and frame sizes count the stuffed bytes; lofty 0.22
+//      de-stuffed the whole tag first (the v2.2/v2.3 rule) and each frame
+//      again, so everything past the first stuffed byte was misaligned —
+//      "failed to fill whole buffer", "UTF-16 string has an odd length",
+//      or a silently truncated frame list. lofty 0.25 (Serial-ATA/lofty-rs#678)
+//      reads these correctly itself; the walk still de-stuffs them, because
+//      rules 2–4 need the real bytes and one path is easier to trust.
+//   2. a UTF-16 text frame with an odd byte count — one stray terminator
+//      byte from an old tagger. lofty errors; music-metadata decodes the
+//      stray byte as U+FFFD.
+//   3. a UTF-8-flagged text frame holding bytes that aren't UTF-8 (a
+//      latin1 tagger that lied about the encoding). lofty errors;
+//      music-metadata decodes with U+FFFD replacements.
+//   4. a frame whose declared size runs past the end of the tag. lofty
+//      errors; music-metadata decodes the bytes that are there and stops.
+//      (Only for a frame with a real id: junk in the padding area — an id
+//      that isn't A–Z/0–9 — both readers step over by its declared size
+//      and stop at when that overruns, and so does this walk.)
+//   5. a URL frame (W***, not WXXX) written with an encoding byte in front
+//      of the URL, the way a text frame starts (an Anjunabeats-era tagger
+//      does this: "WORS" = NUL "Anjunabeats"). lofty 0.25 takes the empty
+//      string up to that NUL as the URL and leaves the rest of the frame
+//      unread, so every frame after it is lost — the disc number, the
+//      album artist; 0.22 drained the frame, music-metadata never looks.
+//   6. ID3v2.4 frame sizes written as plain big-endian numbers instead of
+//      syncsafe ones (LAME 3.97-era taggers; OutKast rips). lofty and
+//      music-metadata both read v2.4 sizes as syncsafe, so a frame over 127
+//      bytes — the picture, usually — is read short and every frame after
+//      it is lost. A size byte with its high bit set can only be a plain
+//      number; in the ambiguous range the reading that lands on a frame
+//      boundary (a frame id, padding, the end of the tag) wins, syncsafe
+//      preferred. The JS scanner rewrites these the same way before
+//      music-metadata sees them (src/db/id3v2-normalise.js).
+//
+// normalize_id3v2 walks the frame HEADERS of the tag at the head of the
+// file — no frame body is interpreted beyond its encoding byte — and
+// rewrites exactly the offending frames into what music-metadata reads:
+// de-stuffed with the unsync flag cleared, the stray byte re-encoded as
+// U+FFFD, the text re-encoded lossily, the size clamped. Clean tags
+// (nearly all of them) cost one header walk and allocate nothing. The
+// rewritten tag keeps the ORIGINAL byte length — frames grow only into the
+// trailing padding, and when they would not fit a second pass shrinks
+// instead (the stray byte dropped, '?' per bad byte) — so PatchedPrefix can
+// serve it in place of the file's first bytes and every audio offset lofty
+// derives still holds. Tags with an extended header and frames that are
+// compressed or encrypted are left to lofty as they are.
+
+// An ID3v2 tag past this is not something we rewrite (a real tag with
+// several embedded pictures is a few MB).
+const MAX_ID3_NORMALISE: usize = 64 * 1024 * 1024;
+
+/// What normalize_id3v2 changed. Rule 1 is lofty's bug, not the file's, so
+/// only rules 2–4 make the per-file warning.
+#[derive(Default, Debug, PartialEq)]
+struct Id3Fixes {
+    unsync: usize,
+    odd_utf16: usize,
+    bad_utf8: usize,
+    truncated: bool,
+    url_nul: usize,
+    plain_sizes: usize,
+}
+
+impl Id3Fixes {
+    fn defects(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.odd_utf16 > 0 {
+            parts.push(format!("{} UTF-16 text frame(s) with an odd byte count", self.odd_utf16));
+        }
+        if self.bad_utf8 > 0 {
+            parts.push(format!("{} text frame(s) flagged UTF-8 that are not", self.bad_utf8));
+        }
+        if self.truncated {
+            parts.push("a frame that overruns the tag".to_string());
+        }
+        if self.url_nul > 0 {
+            parts.push(format!("{} URL frame(s) with an encoding byte before the URL", self.url_nul));
+        }
+        if self.plain_sizes > 0 {
+            parts.push(format!("{} ID3v2.4 frame size(s) not syncsafe", self.plain_sizes));
+        }
+        if parts.is_empty() { None } else { Some(parts.join("; ")) }
+    }
+}
+
+fn id3v2_syncsafe(b: &[u8]) -> usize {
+    ((b[0] & 0x7f) as usize) << 21
+        | ((b[1] & 0x7f) as usize) << 14
+        | ((b[2] & 0x7f) as usize) << 7
+        | (b[3] & 0x7f) as usize
+}
+
+/// Reverse ID3v2 unsynchronisation: every 0xFF 0x00 pair is a stuffed 0xFF.
+fn id3v2_deunsync(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        if src[i] == 0xff && src.get(i + 1) == Some(&0x00) {
+            i += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Frames whose body is an encoding byte followed by text (after COMM /
+/// USLT's 3-byte language) — what a stray byte or a non-UTF-8 sequence can
+/// break. Binary frames (APIC, GEOB, SYLT, …) stay as they are.
+fn id3v2_is_text_frame(id: &[u8]) -> bool {
+    matches!(id, [b'T', ..] | b"COMM" | b"USLT" | b"IPLS" | b"COM" | b"ULT" | b"IPL")
+}
+
+/// A frame boundary both readers accept at `at`: the end of the tag,
+/// padding, or a frame id (A–Z / 0–9).
+fn id3v2_boundary_ok(data: &[u8], at: usize) -> bool {
+    at == data.len()
+        || (at < data.len()
+            && (data[at] == 0
+                || (at + 4 <= data.len() && data[at..at + 4].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))))
+}
+
+/// One rewrite pass. `grow` allows the two rewrites that add a byte (a
+/// stray UTF-16 byte → U+FFFD, a lossy UTF-8 re-encode); without it they
+/// shrink instead. Returns the rewritten tag — header + frames, unpadded
+/// and possibly longer than the original — or None when nothing needs
+/// fixing or the tag isn't one this walker handles.
+fn normalize_id3v2_pass(bytes: &[u8], grow: bool) -> Option<(Vec<u8>, Id3Fixes)> {
+    if bytes.len() < 10 || &bytes[..3] != b"ID3" {
+        return None;
+    }
+    let major = bytes[3];
+    if !(2..=4).contains(&major) {
+        return None;
+    }
+    let flags = bytes[5];
+    // 0x40 is whole-tag compression in v2.2 (lofty rejects it) and the
+    // extended header in v2.3/v2.4 — neither is worth mirroring here.
+    if flags & 0x40 != 0 {
+        return None;
+    }
+    let size = id3v2_syncsafe(&bytes[6..10]);
+    if size == 0 || size > MAX_ID3_NORMALISE {
+        return None;
+    }
+    let raw = &bytes[10..bytes.len().min(10 + size)];
+    let tag_unsync = flags & 0x80 != 0;
+    // v2.2/v2.3: the flag means the tag as a whole was stuffed. lofty reads
+    // that correctly, so the walk (and any rewrite) works on the de-stuffed
+    // bytes with the flag cleared — the same tag, one representation over.
+    let whole;
+    let data: &[u8] = if tag_unsync && major < 4 {
+        whole = id3v2_deunsync(raw);
+        &whole
+    } else {
+        raw
+    };
+    let (hl, id_len) = if major == 2 { (6, 3) } else { (10, 4) };
+    let mut fixes = Id3Fixes::default();
+    // Materialised at the first fix: the header (tag flag cleared) plus the
+    // untouched frames before it.
+    let mut out: Option<Vec<u8>> = None;
+    let mut pos = 0;
+    while pos + hl <= data.len() {
+        if data[pos] == 0 {
+            break; // padding
+        }
+        let id = &data[pos..pos + id_len];
+        let mut plain_size = false;
+        let declared = match major {
+            2 => (data[pos + 3] as usize) << 16 | (data[pos + 4] as usize) << 8 | data[pos + 5] as usize,
+            3 => u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize,
+            _ => {
+                // Rule 6: which reading of the size is the right one.
+                let raw = &data[pos + 4..pos + 8];
+                let ss = id3v2_syncsafe(raw);
+                let be = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+                if be == ss {
+                    ss
+                } else {
+                    let ok_ss = raw.iter().all(|b| b & 0x80 == 0) && id3v2_boundary_ok(data, pos + hl + ss);
+                    let ok_be = id3v2_boundary_ok(data, pos + hl + be);
+                    if !ok_ss && ok_be {
+                        plain_size = true;
+                        be
+                    } else {
+                        ss
+                    }
+                }
+            }
+        };
+        let fflags = if major == 2 { 0 } else { u16::from_be_bytes([data[pos + 8], data[pos + 9]]) };
+        let body_start = pos + hl;
+        let truncated = declared > data.len() - body_start;
+        // lofty's rule for a frame id: A–Z / 0–9 (a v2.3 tag may carry a
+        // v2.2 id padded with a NUL). Anything else is junk in the padding
+        // area — skipped by its declared size, parsing stops when that runs
+        // past the tag — not a frame to repair.
+        let id_core = if major == 3 && id[3] == 0 { &id[..3] } else { id };
+        if !id_core.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            if truncated {
+                break;
+            }
+            if let Some(o) = out.as_mut() {
+                o.extend_from_slice(&data[pos..body_start + declared]);
+            }
+            pos = body_start + declared;
+            continue;
+        }
+        let raw_body = &data[body_start..(body_start + declared).min(data.len())];
+        // lofty's reading of the frame flags, per version.
+        let (compressed, encrypted, grouping, frame_unsync, dli) = match major {
+            3 => (fflags & 0x0080 != 0, fflags & 0x0040 != 0, fflags & 0x0020 != 0, false, false),
+            4 => (fflags & 0x0008 != 0, fflags & 0x0004 != 0, fflags & 0x0040 != 0, fflags & 0x0002 != 0, fflags & 0x0001 != 0),
+            _ => (false, false, false, false, false),
+        };
+        let mut new_flags = fflags;
+        let mut changed = truncated || plain_size;
+        fixes.truncated |= truncated;
+        if plain_size {
+            fixes.plain_sizes += 1;
+        }
+        let mut body: Vec<u8>;
+        // Rule 1: v2.4 per-frame unsynchronisation — the frame's own flag,
+        // or the tag flag standing in for every frame. The bytes lofty
+        // reads BEFORE de-stuffing (encryption method, group id, and the
+        // data length indicator whenever its flag or compression says so)
+        // are copied as they are.
+        if major == 4 && (frame_unsync || tag_unsync) {
+            let lead = encrypted as usize + grouping as usize + if dli || compressed { 4 } else { 0 };
+            if raw_body.len() < lead {
+                return None; // not a frame we understand: lofty judges the original
+            }
+            body = raw_body[..lead].to_vec();
+            body.extend(id3v2_deunsync(&raw_body[lead..]));
+            new_flags &= !0x0002;
+            fixes.unsync += 1;
+            changed = true;
+        } else {
+            body = raw_body.to_vec();
+        }
+        // Rule 5: a URL frame that starts with an encoding byte it must not
+        // have — drop the byte, the URL follows. (WXXX has an encoding byte
+        // by design; a body that is just the NUL is an empty URL lofty
+        // handles.)
+        if !compressed && !encrypted && id[0] == b'W' && id != b"WXXX" && id != b"WXX" {
+            let lead = grouping as usize + if major == 4 && dli { 4 } else { 0 };
+            if body.len() > lead + 1 && body[lead] == 0 {
+                body.remove(lead);
+                fixes.url_nul += 1;
+                changed = true;
+            }
+        }
+        // Rules 2 and 3: the text of a plain text frame.
+        if !compressed && !encrypted && id3v2_is_text_frame(id) {
+            let lead = grouping as usize + if major == 4 && dli { 4 } else { 0 };
+            let lang = if matches!(id, b"COMM" | b"USLT" | b"COM" | b"ULT") { 3 } else { 0 };
+            let text_start = lead + 1 + lang;
+            if body.len() > text_start {
+                match body[lead] {
+                    // UTF-16 (1 = with BOM, 2 = big-endian) with an odd byte
+                    // count: music-metadata decodes the stray byte as U+FFFD.
+                    enc @ (1 | 2) if (body.len() - text_start) % 2 == 1 => {
+                        body.pop();
+                        if grow {
+                            let big_endian = enc == 2 || body[text_start..].starts_with(&[0xfe, 0xff]);
+                            body.extend(if big_endian { [0xff, 0xfd] } else { [0xfd, 0xff] });
+                        }
+                        fixes.odd_utf16 += 1;
+                        changed = true;
+                    }
+                    3 if std::str::from_utf8(&body[text_start..]).is_err() => {
+                        let fixed: Vec<u8> = if grow {
+                            String::from_utf8_lossy(&body[text_start..]).into_owned().into_bytes()
+                        } else {
+                            body[text_start..]
+                                .utf8_chunks()
+                                .flat_map(|c| {
+                                    c.valid()
+                                        .bytes()
+                                        .chain(std::iter::repeat(b'?').take(c.invalid().len()))
+                                        .collect::<Vec<u8>>()
+                                })
+                                .collect()
+                        };
+                        body.truncate(text_start);
+                        body.extend(fixed);
+                        fixes.bad_utf8 += 1;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed && out.is_none() {
+            let mut o = Vec::with_capacity(10 + size);
+            o.extend_from_slice(&bytes[..10]);
+            o[5] = flags & !0x80;
+            o.extend_from_slice(&data[..pos]);
+            out = Some(o);
+        }
+        if let Some(o) = out.as_mut() {
+            o.extend_from_slice(id);
+            let n = body.len();
+            match major {
+                2 => o.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]),
+                3 => o.extend_from_slice(&(n as u32).to_be_bytes()),
+                _ => o.extend_from_slice(&[
+                    ((n >> 21) & 0x7f) as u8,
+                    ((n >> 14) & 0x7f) as u8,
+                    ((n >> 7) & 0x7f) as u8,
+                    (n & 0x7f) as u8,
+                ]),
+            }
+            if major != 2 {
+                o.extend_from_slice(&new_flags.to_be_bytes());
+            }
+            o.extend_from_slice(&body);
+        }
+        if truncated {
+            break; // nothing sound follows; music-metadata stops here too
+        }
+        pos = body_start + declared;
+    }
+    out.map(|o| (o, fixes))
+}
+
+/// See the section comment. The rewritten tag has the original byte length.
+fn normalize_id3v2(bytes: &[u8]) -> Option<(Vec<u8>, Id3Fixes)> {
+    let (mut out, mut fixes) = normalize_id3v2_pass(bytes, true)?;
+    let full = bytes.len().min(10 + id3v2_syncsafe(&bytes[6..10]));
+    if out.len() > full {
+        // The growing rewrites outran the padding: the shrinking ones then.
+        let (o, f) = normalize_id3v2_pass(bytes, false)?;
+        out = o;
+        fixes = f;
+        if out.len() > full {
+            return None;
+        }
+    }
+    out.resize(full, 0);
+    Some((out, fixes))
+}
+
+/// A `Read + Seek` view of `inner` whose first `patch.len()` bytes come from
+/// `patch` instead. The normaliser keeps the tag's exact byte length, so
+/// offsets on both sides of the boundary line up 1:1 with the real file.
+struct PatchedPrefix<R: Read + Seek> {
+    patch: Vec<u8>,
+    inner: R,
+    pos: u64,
+    inner_pos: Option<u64>, // where `inner` actually is, when known
+}
+
+impl<R: Read + Seek> PatchedPrefix<R> {
+    fn new(patch: Vec<u8>, inner: R) -> Self {
+        PatchedPrefix { patch, inner, pos: 0, inner_pos: None }
+    }
+}
+
+impl<R: Read + Seek> Read for PatchedPrefix<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.patch.len() as u64 {
+            let start = self.pos as usize;
+            let n = out.len().min(self.patch.len() - start);
+            out[..n].copy_from_slice(&self.patch[start..start + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.inner_pos != Some(self.pos) {
+            self.inner.seek(SeekFrom::Start(self.pos))?;
+            self.inner_pos = Some(self.pos);
+        }
+        let n = self.inner.read(out)?;
+        self.pos += n as u64;
+        self.inner_pos = Some(self.pos);
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for PatchedPrefix<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let target: i128 = match to {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => {
+                let end = self.inner.seek(SeekFrom::End(0))?;
+                self.inner_pos = Some(end);
+                end as i128 + d as i128
+            }
+        };
+        if target < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start of the file"));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
+/// The ID3v2 tag at the head of `reader` (header + body, as far as the file
+/// goes), or None when there isn't one. Leaves the reader wherever it ends.
+fn read_id3v2_prefix<R: Read>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    let mut head = [0u8; 10];
+    let mut got = 0;
+    while got < 10 {
+        let n = reader.read(&mut head[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    if got < 10 || &head[..3] != b"ID3" {
+        return Ok(None);
+    }
+    let size = id3v2_syncsafe(&head[6..10]);
+    if size == 0 || size > MAX_ID3_NORMALISE {
+        return Ok(None);
+    }
+    let mut prefix = head.to_vec();
+    reader.by_ref().take(size as u64).read_to_end(&mut prefix)?;
+    Ok(Some(prefix))
+}
+
+/// What probe_audio hands back: lofty's generic view of the file, plus the
+/// format-specific text items the generic `Tag` stopped carrying in lofty
+/// 0.23 (`ItemKey::Unknown` is gone) — ID3v2 TXXX / WXXX descriptions,
+/// Vorbis comment keys, MP4 freeform names, APE item keys — as
+/// (UPPER-CASED key, value), which is what detect_source reads.
+struct Probed {
+    file: TaggedFile,
+    custom: Vec<(String, String)>,
+    /// The values of the ID3v2 tag's TPE2 frame (v2.4 NUL-separated values
+    /// split), None when the tag has no TPE2 or the file no ID3v2 tag. lofty
+    /// 0.23+ also maps TXXX:ALBUMARTIST / "ALBUM ARTIST" to AlbumArtist, so
+    /// the generic view can't say which frame an album artist came from; the
+    /// scan wants TPE2 first and the TXXX form only as the fallback — the
+    /// rule the JS scanner applies too.
+    id3v2_tpe2: Option<Vec<String>>,
+}
+
+fn id3v2_tpe2_values(tag: Option<&lofty::id3::v2::Id3v2Tag>) -> Option<Vec<String>> {
+    let mut found = None;
+    for frame in tag? {
+        if let lofty::id3::v2::Frame::Text(f) = frame {
+            if frame.id().as_str() == "TPE2" {
+                found = Some(f.value.split('\0').filter(|v| !v.is_empty()).map(str::to_string).collect());
+            }
+        }
+    }
+    found
+}
+
+/// APE cover-art items lofty skips because their key's case is off — "Cover
+/// Art (front)" for "Cover Art (Front)" (music-metadata matches APE keys
+/// case-insensitively and reads them). Parsed the way lofty parses the
+/// exact-case ones (a file name, a NUL, the picture), and pushed onto the
+/// APE tag's generic view so the scan sees them as embedded pictures.
+fn ape_pictures_lenient(tag: Option<&lofty::ape::ApeTag>) -> Vec<Picture> {
+    let mut out = Vec::new();
+    let Some(tag) = tag else { return out };
+    for item in tag {
+        let Some(canonical) = APE_PICTURE_TYPES.iter().find(|k| k.eq_ignore_ascii_case(item.key())) else { continue };
+        if *canonical == item.key() {
+            continue; // lofty already made a picture of it
+        }
+        if let ItemValue::Binary(data) = item.value() {
+            if let Ok(pic) = Picture::from_ape_bytes(canonical, data) {
+                out.push(pic);
+            }
+        }
+    }
+    out
+}
+
+fn custom_from_id3v2(tag: Option<&lofty::id3::v2::Id3v2Tag>, out: &mut Vec<(String, String)>) {
+    let Some(tag) = tag else { return };
+    for frame in tag {
+        match frame {
+            lofty::id3::v2::Frame::UserText(f) => out.push((f.description.to_ascii_uppercase(), f.content.to_string())),
+            lofty::id3::v2::Frame::UserUrl(f) => out.push((f.description.to_ascii_uppercase(), f.content.to_string())),
+            _ => {}
+        }
+    }
+}
+
+fn custom_from_vorbis(tag: Option<&lofty::ogg::tag::VorbisComments>, out: &mut Vec<(String, String)>) {
+    let Some(tag) = tag else { return };
+    for (key, value) in tag.items() {
+        out.push((key.to_ascii_uppercase(), value.to_string()));
+    }
+}
+
+fn custom_from_ilst(tag: Option<&lofty::mp4::Ilst>, out: &mut Vec<(String, String)>) {
+    let Some(tag) = tag else { return };
+    for atom in tag {
+        if let lofty::mp4::AtomIdent::Freeform { name, .. } = atom.ident() {
+            for data in atom.data() {
+                if let lofty::mp4::AtomData::UTF8(s) | lofty::mp4::AtomData::UTF16(s) = data {
+                    out.push((name.to_ascii_uppercase(), s.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn custom_from_ape(tag: Option<&lofty::ape::ApeTag>, out: &mut Vec<(String, String)>) {
+    let Some(tag) = tag else { return };
+    for item in tag {
+        if let ItemValue::Text(t) | ItemValue::Locator(t) = item.value() {
+            out.push((item.key().to_ascii_uppercase(), t.to_string()));
+        }
+    }
+}
+
+/// lofty's own dispatch (`Probe::read`), spelled out so the concrete file
+/// type is in hand long enough to collect Probed::custom before it turns
+/// into the generic TaggedFile. Relaxed parsing throughout: a frame with a
+/// malformed HEADER is skipped instead of failing the file.
+fn read_tagged<R: Read + Seek>(reader: R, file_type: Option<FileType>) -> Result<Probed, FileParseError> {
+    let opts = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
+    let mut probe = Probe::new(reader).options(opts);
+    if let Some(ft) = file_type {
+        probe = probe.set_file_type(ft);
+    }
+    if probe.file_type().is_none() {
+        probe = probe.guess_file_type()?;
+    }
+    let file_type = probe.file_type();
+    let mut reader = probe.into_inner();
+    reader.seek(SeekFrom::Start(0))?;
+    let mut custom = Vec::new();
+    let mut id3v2_tpe2 = None;
+    let mut ape_pics = Vec::new();
+    let mut file: TaggedFile = match file_type {
+        Some(FileType::Mpeg) => {
+            let f = lofty::mpeg::MpegFile::read_from(&mut reader, opts)?;
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            custom_from_ape(f.ape(), &mut custom);
+            ape_pics = ape_pictures_lenient(f.ape());
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::Flac) => {
+            let f = lofty::flac::FlacFile::read_from(&mut reader, opts)?;
+            custom_from_vorbis(f.vorbis_comments(), &mut custom);
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::Vorbis) => {
+            let f = lofty::ogg::VorbisFile::read_from(&mut reader, opts)?;
+            custom_from_vorbis(Some(f.vorbis_comments()), &mut custom);
+            f.into()
+        }
+        Some(FileType::Opus) => {
+            let f = lofty::ogg::OpusFile::read_from(&mut reader, opts)?;
+            custom_from_vorbis(Some(f.vorbis_comments()), &mut custom);
+            f.into()
+        }
+        Some(FileType::Speex) => {
+            let f = lofty::ogg::SpeexFile::read_from(&mut reader, opts)?;
+            custom_from_vorbis(Some(f.vorbis_comments()), &mut custom);
+            f.into()
+        }
+        Some(FileType::Mp4) => {
+            let f = lofty::mp4::Mp4File::read_from(&mut reader, opts)?;
+            custom_from_ilst(f.ilst(), &mut custom);
+            f.into()
+        }
+        Some(FileType::Ape) => {
+            let f = lofty::ape::ApeFile::read_from(&mut reader, opts)?;
+            custom_from_ape(f.ape(), &mut custom);
+            ape_pics = ape_pictures_lenient(f.ape());
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::Wav) => {
+            let f = lofty::iff::wav::WavFile::read_from(&mut reader, opts)?;
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::Aiff) => {
+            let f = lofty::iff::aiff::AiffFile::read_from(&mut reader, opts)?;
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::Aac) => {
+            let f = lofty::aac::AacFile::read_from(&mut reader, opts)?;
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::Mpc) => {
+            let f = lofty::musepack::MpcFile::read_from(&mut reader, opts)?;
+            custom_from_ape(f.ape(), &mut custom);
+            ape_pics = ape_pictures_lenient(f.ape());
+            custom_from_id3v2(f.id3v2(), &mut custom);
+            id3v2_tpe2 = id3v2_tpe2_values(f.id3v2());
+            f.into()
+        }
+        Some(FileType::WavPack) => {
+            let f = lofty::wavpack::WavPackFile::read_from(&mut reader, opts)?;
+            custom_from_ape(f.ape(), &mut custom);
+            ape_pics = ape_pictures_lenient(f.ape());
+            f.into()
+        }
+        other => {
+            let mut probe = Probe::new(reader).options(opts);
+            if let Some(ft) = other {
+                probe = probe.set_file_type(ft);
+            }
+            probe.read()?
+        }
+    };
+    if !ape_pics.is_empty() {
+        if let Some(ape) = file.tag_mut(TagType::Ape) {
+            for pic in ape_pics {
+                ape.push_picture(pic);
+            }
+        }
+    }
+    Ok(Probed { file, custom, id3v2_tpe2 })
+}
+
+/// Read a file's tags and properties through lofty with the ID3v2
+/// normaliser in front. `buf` is the whole file when the caller already
+/// holds it (the buffered fast path); otherwise the file is streamed, the
+/// way `Probe::open` would.
+fn probe_audio(filepath: &Path, ext: &str, buf: Option<&[u8]>) -> Result<Probed, FileParseError> {
+    let file_type = FileType::from_ext(ext);
+    let note = |fixes: &Id3Fixes| {
+        if let Some(what) = fixes.defects() {
+            eprintln!("Warning: repaired the ID3v2 tag of {} while reading it: {}", filepath.display(), what);
+        }
+    };
+    match buf {
+        Some(bytes) => match normalize_id3v2(bytes) {
+            Some((patch, fixes)) => {
+                note(&fixes);
+                read_tagged(PatchedPrefix::new(patch, Cursor::new(bytes)), file_type)
+            }
+            None => read_tagged(Cursor::new(bytes), file_type),
+        },
+        None => {
+            let mut reader = BufReader::new(fs::File::open(filepath)?);
+            let patched = read_id3v2_prefix(&mut reader)?.and_then(|prefix| normalize_id3v2(&prefix));
+            reader.seek(SeekFrom::Start(0))?;
+            match patched {
+                Some((patch, fixes)) => {
+                    note(&fixes);
+                    read_tagged(PatchedPrefix::new(patch, reader), file_type)
+                }
+                None => read_tagged(reader, file_type),
+            }
+        }
+    }
+}
+
 // ── Utilities ───────────────────────────────────────────────────────────────
 
 // Borrowed extension — the old version eagerly allocated a String on
@@ -6312,4 +7700,551 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
 fn parse_replaygain_db(s: &str) -> Option<f64> {
     let s = s.trim().trim_end_matches("dB").trim_end_matches("db").trim();
     s.parse::<f64>().ok()
+}
+
+// Split a raw track/disc tag value written in the combined "N/total" form
+// (e.g. "7/12") into its two numbers. Returns (number, total); either half is
+// None when it isn't a plain non-negative integer, so "A1" (vinyl side
+// numbering) and "" simply yield (None, None) rather than a bogus value.
+//
+// lofty's typed accessors already split this form for ID3v2 (TRCK/TPOS), MP4
+// (trkn/disk) and Vorbis TRACKNUMBER — but NOT for Vorbis DISCNUMBER or RIFF
+// INFO's ITRK, where a combined value makes `Accessor::disk()` /
+// `Accessor::track()` return None outright. music-metadata (the JS scanner)
+// parses every one of them, so without this the two scanners disagree and a
+// FLAC set tagged `DISCNUMBER=1/2` lands in the DB with no disc number at all.
+//
+// Parsed as u32 — the same domain lofty's accessors return — so this fallback
+// can't admit a value (a negative number) the primary path would have refused.
+// Widened to i64 only because that's what the DB columns take.
+fn parse_num_of(s: &str) -> (Option<i64>, Option<i64>) {
+    let (num, total) = match s.split_once('/') {
+        Some((num, total)) => (num, Some(total)),
+        None => (s, None),
+    };
+    (
+        num.trim().parse::<u32>().ok().map(i64::from),
+        total.and_then(|t| t.trim().parse::<u32>().ok()).map(i64::from),
+    )
+}
+
+#[cfg(test)]
+mod id3_normaliser_tests {
+    use super::*;
+
+    fn syncsafe_bytes(n: usize) -> [u8; 4] {
+        [((n >> 21) & 0x7f) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8]
+    }
+    fn frame(major: u8, id: &[u8], flags: u16, body: &[u8], declared: Option<usize>) -> Vec<u8> {
+        let n = declared.unwrap_or(body.len());
+        let mut v = id.to_vec();
+        match major {
+            2 => v.extend([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
+            3 => v.extend((n as u32).to_be_bytes()),
+            _ => v.extend(syncsafe_bytes(n)),
+        }
+        if major != 2 {
+            v.extend(flags.to_be_bytes());
+        }
+        v.extend_from_slice(body);
+        v
+    }
+    fn tag(major: u8, flags: u8, body: &[u8], pad: usize) -> Vec<u8> {
+        let mut v = b"ID3".to_vec();
+        v.extend([major, 0, flags]);
+        v.extend(syncsafe_bytes(body.len() + pad));
+        v.extend_from_slice(body);
+        v.resize(v.len() + pad, 0);
+        v
+    }
+    fn unsync(b: &[u8]) -> Vec<u8> {
+        let mut o = Vec::new();
+        for &x in b {
+            o.push(x);
+            if x == 0xff {
+                o.push(0);
+            }
+        }
+        o
+    }
+    fn utf16(s: &str) -> Vec<u8> {
+        let mut v = vec![1, 0xff, 0xfe];
+        for u in s.encode_utf16() {
+            v.extend(u.to_le_bytes());
+        }
+        v
+    }
+    fn latin1(s: &str) -> Vec<u8> {
+        let mut v = vec![0];
+        v.extend(s.bytes());
+        v
+    }
+    /// (id, flags, body) of every frame in a tag the normaliser produced.
+    fn frames_of(t: &[u8]) -> Vec<(Vec<u8>, u16, Vec<u8>)> {
+        let major = t[3];
+        let (hl, id_len) = if major == 2 { (6, 3) } else { (10, 4) };
+        let data = &t[10..];
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos + hl <= data.len() && data[pos] != 0 {
+            let n = match major {
+                2 => (data[pos + 3] as usize) << 16 | (data[pos + 4] as usize) << 8 | data[pos + 5] as usize,
+                3 => u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize,
+                _ => id3v2_syncsafe(&data[pos + 4..pos + 8]),
+            };
+            let flags = if major == 2 { 0 } else { u16::from_be_bytes([data[pos + 8], data[pos + 9]]) };
+            out.push((data[pos..pos + id_len].to_vec(), flags, data[pos + hl..pos + hl + n].to_vec()));
+            pos += hl + n;
+        }
+        out
+    }
+
+    #[test]
+    fn clean_tags_are_left_alone() {
+        let v23 = tag(3, 0, &[frame(3, b"TIT2", 0, &latin1("Title"), None), frame(3, b"TPE1", 0, &utf16("Art\u{ff}ist"), None)].concat(), 16);
+        assert!(normalize_id3v2(&v23).is_none());
+        let v24 = tag(4, 0, &frame(4, b"TIT2", 0, &utf16("Title"), None), 16);
+        assert!(normalize_id3v2(&v24).is_none());
+        // v2.3 whole-tag unsynchronisation is lofty's to read.
+        let v23u = tag(3, 0x80, &unsync(&frame(3, b"TPE1", 0, &utf16("Art\u{ff}ist"), None)), 0);
+        assert!(normalize_id3v2(&v23u).is_none());
+        assert!(normalize_id3v2(b"not a tag at all").is_none());
+        assert!(normalize_id3v2(b"ID3\x03\x00\x00\x00\x00\x00\x00").is_none());
+    }
+
+    #[test]
+    fn v24_tag_level_unsync_is_destuffed_per_frame() {
+        // What a TagLib-era writer produces: the tag flag set, stuffed frames
+        // carrying their own unsync (+ data length indicator) flags, and a
+        // latin1 frame nothing needed stuffing in.
+        let pe1 = utf16("Emancipat\u{ff}or"); // 'ÿ' = FF 00 in UTF-16LE → stuffed
+        let mut pe1_body = syncsafe_bytes(pe1.len()).to_vec();
+        pe1_body.extend(unsync(&pe1));
+        let alb = utf16("Safe \u{ff}");
+        let frames = [
+            frame(4, b"TPE1", 0x0003, &pe1_body, None),
+            frame(4, b"TIT2", 0, &latin1("Greenland"), None),
+            frame(4, b"TALB", 0x0002, &unsync(&alb), None),
+        ]
+        .concat();
+        let t = tag(4, 0x80, &frames, 32);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(out[5], 0, "tag-level unsync flag cleared");
+        assert_eq!(&out[6..10], &t[6..10], "declared tag size unchanged");
+        assert_eq!(fixes, Id3Fixes { unsync: 3, ..Id3Fixes::default() });
+        assert!(fixes.defects().is_none(), "lofty's bug is not the file's defect");
+        let mut expect_pe1 = syncsafe_bytes(pe1.len()).to_vec();
+        expect_pe1.extend(&pe1);
+        assert_eq!(
+            frames_of(&out),
+            vec![
+                (b"TPE1".to_vec(), 0x0001, expect_pe1),
+                (b"TIT2".to_vec(), 0, latin1("Greenland")),
+                (b"TALB".to_vec(), 0, alb),
+            ]
+        );
+    }
+
+    #[test]
+    fn odd_length_utf16_becomes_u_fffd_like_music_metadata() {
+        let mut odd = utf16("Odd");
+        odd.push(0); // one stray terminator byte
+        let t = tag(3, 0, &[frame(3, b"TIT2", 0, &odd, None), frame(3, b"TALB", 0, &latin1("Alb"), None)].concat(), 8);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(fixes.odd_utf16, 1);
+        let mut expect = utf16("Odd");
+        expect.extend([0xfd, 0xff]); // U+FFFD, little-endian
+        assert_eq!(frames_of(&out), vec![(b"TIT2".to_vec(), 0, expect), (b"TALB".to_vec(), 0, latin1("Alb"))]);
+        assert!(fixes.defects().unwrap().contains("odd byte count"));
+        // No padding to grow into: the stray byte is dropped instead.
+        let tight = tag(3, 0, &frame(3, b"TIT2", 0, &odd, None), 0);
+        let (out, _) = normalize_id3v2(&tight).expect("rewritten");
+        assert_eq!(out.len(), tight.len());
+        assert_eq!(frames_of(&out)[0].2, utf16("Odd"));
+    }
+
+    #[test]
+    fn non_utf8_text_is_re_encoded_lossily_when_it_fits() {
+        let mut lied = vec![3];
+        lied.extend(b"Bj\xf6rk"); // latin1 bytes flagged UTF-8
+        let t = tag(3, 0, &frame(3, b"TPE1", 0, &lied, None), 8);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(fixes.bad_utf8, 1);
+        let mut expect = vec![3];
+        expect.extend("Bj\u{fffd}rk".as_bytes());
+        assert_eq!(frames_of(&out)[0].2, expect);
+        // Too tight for the three-byte replacement: '?' keeps the length.
+        let tight = tag(3, 0, &frame(3, b"TPE1", 0, &lied, None), 1);
+        let (out, _) = normalize_id3v2(&tight).expect("rewritten");
+        assert_eq!(out.len(), tight.len());
+        let mut expect = vec![3];
+        expect.extend(b"Bj?rk");
+        assert_eq!(frames_of(&out)[0].2, expect);
+    }
+
+    #[test]
+    fn a_frame_overrunning_the_tag_is_clamped() {
+        let short = latin1("Truncated Al");
+        let t = tag(3, 0, &[frame(3, b"TIT2", 0, &latin1("T"), None), frame(3, b"TALB", 0, &short, Some(40))].concat(), 0);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert!(fixes.truncated);
+        assert_eq!(frames_of(&out), vec![(b"TIT2".to_vec(), 0, latin1("T")), (b"TALB".to_vec(), 0, short)]);
+    }
+
+    #[test]
+    fn v23_whole_tag_unsync_is_walked_destuffed() {
+        let mut odd = utf16("Odd\u{ff}");
+        odd.push(0);
+        let t = tag(3, 0x80, &unsync(&frame(3, b"TIT2", 0, &odd, None)), 8);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(out[5], 0);
+        assert_eq!(fixes.odd_utf16, 1);
+        let mut expect = utf16("Odd\u{ff}");
+        expect.extend([0xfd, 0xff]);
+        assert_eq!(frames_of(&out)[0].2, expect);
+    }
+
+    #[test]
+    fn v22_frames_are_handled() {
+        let mut odd = utf16("Odd");
+        odd.push(0);
+        let t = tag(2, 0, &[frame(2, b"TT2", 0, &odd, None), frame(2, b"TAL", 0, &latin1("Alb"), None)].concat(), 4);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(fixes.odd_utf16, 1);
+        let mut expect = utf16("Odd");
+        expect.extend([0xfd, 0xff]);
+        assert_eq!(frames_of(&out), vec![(b"TT2".to_vec(), 0, expect), (b"TAL".to_vec(), 0, latin1("Alb"))]);
+    }
+
+    #[test]
+    fn a_url_frame_with_an_encoding_byte_loses_it() {
+        let t = tag(3, 0, &[
+            frame(3, b"TIT2", 0, &latin1("T"), None),
+            frame(3, b"WORS", 0, b"\x00Anjunabeats", None),
+            frame(3, b"TPOS", 0, &latin1("044"), None),
+        ].concat(), 4);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(fixes.url_nul, 1);
+        assert!(fixes.defects().unwrap().contains("URL frame"));
+        assert_eq!(
+            frames_of(&out),
+            vec![(b"TIT2".to_vec(), 0, latin1("T")), (b"WORS".to_vec(), 0, b"Anjunabeats".to_vec()), (b"TPOS".to_vec(), 0, latin1("044"))]
+        );
+        // An empty URL (just the NUL) and a WXXX (which has an encoding byte
+        // by design) are left alone.
+        let t = tag(3, 0, &[frame(3, b"WORS", 0, b"\x00", None), frame(3, b"WXXX", 0, b"\x00\x00http://x", None)].concat(), 4);
+        assert!(normalize_id3v2(&t).is_none());
+    }
+
+    #[test]
+    fn v24_plain_frame_sizes_are_re_encoded() {
+        // A 300-byte text frame whose size is written as a plain number:
+        // read as syncsafe it is 172 bytes, which lands mid-frame.
+        let long = latin1(&"x".repeat(299));
+        let mut plain = b"TXXX".to_vec();
+        plain.extend((long.len() as u32).to_be_bytes());
+        plain.extend([0u8, 0]);
+        plain.extend_from_slice(&long);
+        let t = tag(4, 0, &[plain, frame(4, b"TIT2", 0, &latin1("Title"), None), frame(4, b"TPE1", 0, &latin1("A"), None)].concat(), 16);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(fixes.plain_sizes, 1);
+        assert!(fixes.defects().unwrap().contains("not syncsafe"));
+        assert_eq!(
+            frames_of(&out),
+            vec![(b"TXXX".to_vec(), 0, long), (b"TIT2".to_vec(), 0, latin1("Title")), (b"TPE1".to_vec(), 0, latin1("A"))]
+        );
+        // The same frame with a proper syncsafe size is left alone.
+        let t = tag(4, 0, &[frame(4, b"TXXX", 0, &latin1(&"x".repeat(299)), None), frame(4, b"TIT2", 0, &latin1("Title"), None)].concat(), 16);
+        assert!(normalize_id3v2(&t).is_none());
+    }
+
+    #[test]
+    fn junk_in_the_padding_area_is_not_a_repair() {
+        // A tag whose padding holds leftovers of an older, longer tag: an
+        // id that isn't A-Z/0-9 with a huge "size". lofty and music-metadata
+        // both stop there; nothing to fix.
+        let mut junk = b"t\x00\x01\x02".to_vec();
+        junk.extend([0x42, 0x00, 0x00, 0x6e, 0x00, 0x00]);
+        junk.extend(b"leftover bytes of an older tag");
+        let t = tag(3, 0, &[frame(3, b"TIT2", 0, &latin1("Title"), None), junk.clone()].concat(), 0);
+        assert!(normalize_id3v2(&t).is_none());
+        // Junk that FITS is stepped over, verbatim, and a real defect past it
+        // is still fixed.
+        let small_junk = frame(3, b"t  1", 0, b"\x01\x02\x03\x04", None);
+        let mut odd = utf16("Odd");
+        odd.push(0);
+        let t = tag(3, 0, &[frame(3, b"TIT2", 0, &latin1("Title"), None), small_junk.clone(), frame(3, b"TALB", 0, &odd, None)].concat(), 8);
+        let (out, fixes) = normalize_id3v2(&t).expect("rewritten");
+        assert_eq!(out.len(), t.len());
+        assert_eq!(fixes.odd_utf16, 1);
+        assert!(!fixes.truncated);
+        let mut expect = utf16("Odd");
+        expect.extend([0xfd, 0xff]);
+        assert_eq!(
+            frames_of(&out),
+            vec![(b"TIT2".to_vec(), 0, latin1("Title")), (b"t  1".to_vec(), 0, b"\x01\x02\x03\x04".to_vec()), (b"TALB".to_vec(), 0, expect)]
+        );
+    }
+
+    #[test]
+    fn extended_headers_and_v22_compression_are_left_to_lofty() {
+        let t = tag(3, 0x40, &frame(3, b"TIT2", 0, &latin1("T"), None), 0);
+        assert!(normalize_id3v2(&t).is_none());
+        let t = tag(2, 0x40, &frame(2, b"TT2", 0, &latin1("T"), None), 0);
+        assert!(normalize_id3v2(&t).is_none());
+    }
+
+    #[test]
+    fn patched_prefix_serves_the_patch_then_the_file() {
+        let mut r = PatchedPrefix::new(b"ABCDE".to_vec(), Cursor::new(b"0123456789".to_vec()));
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"ABCDE56789");
+        r.seek(SeekFrom::Start(3)).unwrap();
+        let mut four = [0u8; 4];
+        r.read_exact(&mut four).unwrap();
+        assert_eq!(&four, b"DE56");
+        assert_eq!(r.seek(SeekFrom::End(-2)).unwrap(), 8);
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"89");
+        assert_eq!(r.seek(SeekFrom::Current(-4)).unwrap(), 6);
+        let mut two = [0u8; 2];
+        r.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"67");
+        assert!(r.seek(SeekFrom::Current(-100)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hash_migration_tests {
+    //! migrate_hash_references' user_metadata merge, run against the same
+    //! fixture rows test/db/hash-migration.test.mjs feeds the JS helper —
+    //! the two are meant to be column-for-column mirrors, and a scan is
+    //! the only other way to reach the Rust merge.
+    use super::*;
+
+    fn mk_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        // Same shape as the JS test's mkDb(), minus the NOT NULL on the
+        // V70 counters so the NULL-tolerance case below can plant one.
+        conn.execute_batch(
+            "CREATE TABLE user_metadata (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               user_id INTEGER NOT NULL,
+               track_hash TEXT NOT NULL,
+               play_count INTEGER DEFAULT 0,
+               last_played TEXT,
+               rating INTEGER,
+               starred_at TEXT,
+               skip_count INTEGER DEFAULT 0,
+               listened_ms INTEGER DEFAULT 0,
+               first_played TEXT
+             );
+             CREATE UNIQUE INDEX um_unique ON user_metadata(user_id, track_hash);
+             CREATE TABLE user_bookmarks (
+               user_id INTEGER NOT NULL, track_hash TEXT NOT NULL,
+               position_ms INTEGER NOT NULL, comment TEXT,
+               created_at TEXT, changed_at TEXT,
+               PRIMARY KEY (user_id, track_hash)
+             );
+             CREATE TABLE user_play_queue (
+               user_id INTEGER PRIMARY KEY, current_track_hash TEXT,
+               position_ms INTEGER, changed_at TEXT, changed_by TEXT,
+               track_hashes_json TEXT NOT NULL
+             );
+             CREATE TABLE play_events (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
+               user_id INTEGER NOT NULL, track_hash TEXT, filepath TEXT NOT NULL,
+               outcome TEXT NOT NULL, counted INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL);
+             CREATE TABLE lyrics_cache (audio_hash TEXT PRIMARY KEY, status TEXT NOT NULL);
+             CREATE TABLE acoustid_lookups (
+               audio_hash TEXT PRIMARY KEY, last_attempt_at INTEGER NOT NULL, outcome TEXT NOT NULL);
+             CREATE TABLE audio_analysis_lookups (
+               audio_hash TEXT PRIMARY KEY, last_attempt_at INTEGER NOT NULL, outcome TEXT NOT NULL,
+               bpm INTEGER, musical_key TEXT);",
+        ).unwrap();
+        conn
+    }
+
+    // (bpm, musical_key) of the audio_analysis_lookups row at `hash`.
+    type Measured = (Option<i64>, Option<String>);
+    fn measured(conn: &Connection, hash: &str) -> Option<Measured> {
+        conn.query_row(
+            "SELECT bpm, musical_key FROM audio_analysis_lookups WHERE audio_hash = ?",
+            [hash], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().unwrap()
+    }
+
+    // Same rows as the V78 cases in test/db/hash-migration.test.mjs.
+    #[test]
+    fn the_analysis_ledger_values_follow_a_scheme_re_key() {
+        let conn = mk_db();
+        conn.execute_batch(
+            "INSERT INTO audio_analysis_lookups VALUES ('oldhash', 100, 'analyzed', 93, 'E major');
+             INSERT INTO audio_analysis_lookups VALUES ('h1', 100, 'analyzed', 126, 'C minor');
+             INSERT INTO audio_analysis_lookups VALUES ('h2', 200, 'lowconf', NULL, NULL);
+             INSERT INTO audio_analysis_lookups VALUES ('h3', 100, 'analyzed', 90, 'A minor');
+             INSERT INTO audio_analysis_lookups VALUES ('h4', 200, 'analyzed', 91, NULL);",
+        ).unwrap();
+
+        migrate_hash_references(&conn, "oldhash", "newhash", true).unwrap();
+        assert_eq!(measured(&conn, "newhash"), Some((Some(93), Some("E major".into()))), "a lone row re-keys with its values");
+        assert!(measured(&conn, "oldhash").is_none());
+
+        migrate_hash_references(&conn, "h1", "h2", true).unwrap();
+        assert_eq!(measured(&conn, "h2"), Some((Some(126), Some("C minor".into()))),
+                   "a value-less canonical row takes the old row's values");
+        assert!(measured(&conn, "h1").is_none(), "the old row is still dropped");
+
+        migrate_hash_references(&conn, "h3", "h4", true).unwrap();
+        assert_eq!(measured(&conn, "h4"), Some((Some(91), Some("A minor".into()))),
+                   "the canonical row's own value wins; only its gap is filled");
+    }
+
+    #[test]
+    fn the_analysis_ledger_values_stay_behind_on_a_content_change() {
+        let conn = mk_db();
+        conn.execute(
+            "INSERT INTO audio_analysis_lookups VALUES ('oldhash', 100, 'analyzed', 93, 'E major')", [],
+        ).unwrap();
+        migrate_hash_references(&conn, "oldhash", "newhash", false).unwrap();
+        assert_eq!(measured(&conn, "oldhash"), Some((Some(93), Some("E major".into()))));
+        assert!(measured(&conn, "newhash").is_none(), "new audio inherits no measurement");
+    }
+
+    #[test]
+    fn a_pre_v78_ledger_still_re_keys() {
+        // An older server can drive this binary against a ledger without the
+        // value columns: the collision path must not reference them.
+        let conn = mk_db();
+        conn.execute_batch(
+            "DROP TABLE audio_analysis_lookups;
+             CREATE TABLE audio_analysis_lookups (
+               audio_hash TEXT PRIMARY KEY, last_attempt_at INTEGER NOT NULL, outcome TEXT NOT NULL);
+             INSERT INTO audio_analysis_lookups VALUES ('h1', 100, 'error');
+             INSERT INTO audio_analysis_lookups VALUES ('h2', 200, 'analyzed');",
+        ).unwrap();
+        migrate_hash_references(&conn, "h1", "h2", true).unwrap();
+        let outcomes: Vec<String> = conn
+            .prepare("SELECT outcome FROM audio_analysis_lookups ORDER BY audio_hash").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(outcomes, vec!["analyzed".to_string()]);
+    }
+
+    fn insert(
+        conn: &Connection, hash: &str, play: i64, last: &str,
+        skips: Option<i64>, listened: Option<i64>, first: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO user_metadata
+               (user_id, track_hash, play_count, last_played, skip_count, listened_ms, first_played)
+             VALUES (1, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![hash, play, last, skips, listened, first],
+        ).unwrap();
+    }
+
+    // (play_count, last_played, skip_count, listened_ms, first_played)
+    type Counters = (i64, Option<String>, Option<i64>, Option<i64>, Option<String>);
+    fn row(conn: &Connection, hash: &str) -> Option<Counters> {
+        conn.query_row(
+            "SELECT play_count, last_played, skip_count, listened_ms, first_played
+               FROM user_metadata WHERE user_id = 1 AND track_hash = ?",
+            [hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).optional().unwrap()
+    }
+
+    #[test]
+    fn a_collision_merges_the_v70_counters() {
+        let conn = mk_db();
+        // The user already holds the NEW identity (stars keyed on the audio hash)…
+        insert(&conn, "newhash", 2, "2026-09-01 10:00:00",
+               Some(1), Some(100_000), Some("2026-08-01 10:00:00"));
+        // …and plays keyed on the OLD one.
+        insert(&conn, "oldhash", 5, "2026-09-05 10:00:00",
+               Some(3), Some(250_000), Some("2026-07-01 10:00:00"));
+
+        migrate_hash_references(&conn, "oldhash", "newhash", false).unwrap();
+
+        let (play, last, skips, listened, first) = row(&conn, "newhash").expect("merged row");
+        assert_eq!(play, 7, "play_count sums");
+        assert_eq!(last.as_deref(), Some("2026-09-05 10:00:00"), "last_played keeps the latest");
+        assert_eq!(skips, Some(4), "skip_count sums");
+        assert_eq!(listened, Some(350_000), "listened_ms sums");
+        assert_eq!(first.as_deref(), Some("2026-07-01 10:00:00"), "first_played keeps the earliest");
+        assert!(row(&conn, "oldhash").is_none(), "the old identity's row is gone");
+    }
+
+    #[test]
+    fn a_null_counter_reads_as_zero_and_never_aborts() {
+        // The live schema backfills 0 (V70 ADD COLUMN ... DEFAULT 0), so a
+        // NULL here is hypothetical — but the read must tolerate one the
+        // way the JS `|| 0` does rather than abort the per-file txn.
+        let conn = mk_db();
+        insert(&conn, "newhash", 1, "2026-09-01 10:00:00", None, None, None);
+        insert(&conn, "oldhash", 1, "2026-09-02 10:00:00",
+               Some(2), Some(30_000), Some("2026-07-01 10:00:00"));
+
+        migrate_hash_references(&conn, "oldhash", "newhash", false).unwrap();
+
+        let (play, _, skips, listened, first) = row(&conn, "newhash").expect("merged row");
+        assert_eq!(play, 2);
+        assert_eq!(skips, Some(2));
+        assert_eq!(listened, Some(30_000));
+        assert_eq!(first.as_deref(), Some("2026-07-01 10:00:00"), "the only first_played wins");
+    }
+
+    #[test]
+    fn the_listening_log_follows_the_key() {
+        for scheme_rekey in [false, true] {
+            let conn = mk_db();
+            let ins = |id: &str, user: i64, hash: Option<&str>| conn.execute(
+                "INSERT INTO play_events (event_id, user_id, track_hash, filepath, outcome, counted, started_at)
+                 VALUES (?, ?, ?, 'a.mp3', 'completed', 1, '2026-09-01 10:00:00.000')",
+                rusqlite::params![id, user, hash]).unwrap();
+            ins("e1", 1, Some("oldhash"));
+            ins("e2", 1, Some("oldhash"));
+            ins("e3", 2, Some("oldhash"));
+            ins("e4", 1, Some("other"));
+            ins("e5", 1, None);
+
+            migrate_hash_references(&conn, "oldhash", "newhash", scheme_rekey).unwrap();
+
+            let count = |hash: Option<&str>| -> i64 {
+                match hash {
+                    Some(h) => conn.query_row("SELECT COUNT(*) FROM play_events WHERE track_hash = ?", [h], |r| r.get(0)).unwrap(),
+                    None => conn.query_row("SELECT COUNT(*) FROM play_events WHERE track_hash IS NULL", [], |r| r.get(0)).unwrap(),
+                }
+            };
+            assert_eq!(count(Some("newhash")), 3, "scheme re-key {scheme_rekey}: every play of the old key moved");
+            assert_eq!(count(Some("oldhash")), 0);
+            assert_eq!(count(Some("other")), 1);
+            assert_eq!(count(None), 1, "a hashless play is left alone");
+        }
+    }
+
+    #[test]
+    fn a_plain_re_key_carries_the_counters_untouched() {
+        let conn = mk_db();
+        insert(&conn, "oldhash", 5, "2026-09-05 10:00:00",
+               Some(3), Some(250_000), Some("2026-07-01 10:00:00"));
+
+        migrate_hash_references(&conn, "oldhash", "newhash", false).unwrap();
+
+        assert!(row(&conn, "oldhash").is_none());
+        let (play, last, skips, listened, first) = row(&conn, "newhash").expect("re-keyed row");
+        assert_eq!(
+            (play, last.as_deref(), skips, listened, first.as_deref()),
+            (5, Some("2026-09-05 10:00:00"), Some(3), Some(250_000), Some("2026-07-01 10:00:00")),
+        );
+    }
 }

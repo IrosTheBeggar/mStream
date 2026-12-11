@@ -7,7 +7,7 @@ import * as config from '../state/config.js';
 import * as db from './manager.js';
 import { addToKillQueue, removeFromKillQueue } from '../state/kill-list.js';
 import { writeScannerPidfile, clearScannerPidfile } from './scan-pidfile.js';
-import { SCHEMA_VERSION } from './schema.js';
+import { SCHEMA_VERSION, SCANNER_SCHEMA_CONTRACT } from './schema.js';
 import { HASH_GENERATION } from './audio-hash.js';
 import { getDirname, appRoot } from '../util/esm-helpers.js';
 import { launchWorker, workerReaperMarker } from '../util/worker-process.js';
@@ -18,6 +18,9 @@ import * as libraryWatcher from '../util/library-watcher.js';
 import * as waveformLib from './waveform-lib.js';
 import * as waveformFallback from './waveform-fallback.js';
 import { invalidateCoverageCache } from './enrichment-status-lib.js';
+import { syncModelGenres } from './genre-sync.js';
+import { syncModelMoods } from './mood-sync.js';
+import { activeMoodVersion } from './discovery-features-lib.js';
 
 const __dirname = getDirname(import.meta.url);
 
@@ -83,6 +86,12 @@ let scanIntervalTimer = null;
 // in a batch — skipped on fully-unchanged rescans so control points aren't
 // poked for nothing.
 let anyScansChanged = false;
+// One-shot: run the model syncs on the first queue drain after boot, even
+// when nothing changed — a fully-embedded, unchanged library trips neither
+// the scan-changed nor the new-embeddings trigger, so a user flipping
+// modelGenres / analyzeMoods (or upgrading into V79 / V80) gets their first
+// sync here.
+let bootModelSyncPending = true;
 // Set in onScanClose after a clean scan; consumed in
 // checkQueueDrainedSideEffects to enqueue the album-art download pass once
 // the whole scan batch has drained. Module-level because the enqueue point
@@ -125,8 +134,9 @@ let bootRescanFailed = false;
 // ── Rust parser binary detection ────────────────────────────────────────────
 
 const ext = process.platform === 'win32' ? '.exe' : '';
-// Detect musl libc (Alpine, Void, distroless musl, etc.) — glibcVersionRuntime is undefined on musl
-const isMusl = process.platform === 'linux' && !process.report?.getReport()?.header?.glibcVersionRuntime;
+// This host's glibc version — null on musl (Alpine, Void, distroless) and off Linux.
+const hostGlibc = process.platform === 'linux' ? process.report?.getReport()?.header?.glibcVersionRuntime ?? null : null;
+const isMusl = process.platform === 'linux' && !hostGlibc;
 const libcSuffix = isMusl ? '-musl' : '';
 const rustParserDir = path.join(appRoot, 'rust-parser');
 const prebuiltBin = path.join(appRoot, `bin/rust-parser/rust-parser-${process.platform}-${process.arch}${libcSuffix}${ext}`);
@@ -140,12 +150,58 @@ let rustParserDisabled = false;
 // anything older falls into the main JSON-input path and exits non-zero
 // (→ null). Exported for the unit test in test/task-queue.test.mjs.
 export function probeHashGeneration(binPath) {
+  return probeIntFlag(binPath, '--hash-generation');
+}
+
+// V71: the schema version whose scanner WRITE CONTRACT the binary was built
+// for (album_key + the tags.tag_* consensus columns). Binaries answer via
+// `--schema-contract`; pre-probe builds exit non-zero → null → "too old".
+export function probeSchemaContract(binPath) {
+  return probeIntFlag(binPath, '--schema-contract');
+}
+
+// Binaries that inherit the database's journal mode instead of forcing WAL
+// on open (src/db/journal-mode.js) answer `--journal-mode-contract` with at
+// least this; pre-probe builds exit non-zero → null → "forces WAL". Bump in
+// lock-step with JOURNAL_MODE_CONTRACT in rust-parser/src/main.rs.
+export const JOURNAL_MODE_CONTRACT = 1;
+export function probeJournalModeContract(binPath) {
+  return probeIntFlag(binPath, '--journal-mode-contract');
+}
+
+// Why a candidate binary could not start at all, by path: the spawn error
+// or the dynamic loader's complaint, so the gate below reports that instead
+// of reading the silence as a pre-probe build. It is the LATEST probe's
+// answer: each probe clears the path's entry first, so a binary that has
+// since started (replaced on disk, or slow once and timed out) is not
+// reported by a failure it no longer has. Exported for the tests.
+const execFailures = new Map();
+export function execFailure(binPath) { return execFailures.get(binPath) ?? null; }
+
+// The dynamic loader's complaint in a probe's stderr as one line — the glibc
+// symbol versions the binary needs beside this host's, or the shared library
+// it could not find — or null when the binary itself ran. Pure.
+export function loaderFailure(stderr, host = hostGlibc) {
+  const text = String(stderr ?? '');
+  const needs = [...new Set(text.match(/GLIBC_\d+(?:\.\d+)+/g) ?? [])];
+  if (needs.length) { return `needs ${needs.join(', ')}${host ? `, this host's glibc is ${host}` : ''}`; }
+  const lib = text.match(/error while loading shared libraries: ([^:]+)/);
+  return lib ? `cannot load ${lib[1]}` : null;
+}
+
+function probeIntFlag(binPath, flag) {
+  execFailures.delete(binPath);
   try {
-    const probe = child.spawnSync(binPath, ['--hash-generation'],
+    const probe = child.spawnSync(binPath, [flag],
       { stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 });
-    if (probe.status !== 0) { return null; }
-    const gen = parseInt((probe.stdout || '').toString().trim(), 10);
-    return Number.isInteger(gen) ? gen : null;
+    if (probe.error) { execFailures.set(binPath, probe.error.message); return null; }
+    if (probe.status !== 0) {
+      const why = loaderFailure(probe.stderr);
+      if (why) { execFailures.set(binPath, why); }
+      return null;
+    }
+    const n = parseInt((probe.stdout || '').toString().trim(), 10);
+    return Number.isInteger(n) ? n : null;
   } catch (_) {
     return null;
   }
@@ -157,8 +213,36 @@ export function probeHashGeneration(binPath) {
 // on the next server start, same as rustBinaryReady's positive cache.
 let generationGateFailed = false;
 
-function findRustParser() {
+// The capability probes the gate below runs on a candidate binary, as an
+// object so _resetRustParserForTests() can stand in for a binary that
+// answers them a chosen way (a test cannot ship one).
+const defaultProbes = {
+  hashGeneration: probeHashGeneration,
+  schemaContract: probeSchemaContract,
+  journalModeContract: probeJournalModeContract,
+};
+const probes = { ...defaultProbes };
+
+// The journal mode (db.isWalMode()) the cached verdict was made under, or
+// null before the first one. The journal-mode gate below runs only while
+// deciding, and a soft reboot re-runs initDB(), which changes the mode when
+// db.journalMode was edited in between — so a verdict from the other mode
+// is stale: a WAL-forcing binary accepted under WAL would flip a database
+// initDB() has since put in DELETE straight back. findRustParser() drops
+// both caches when the mode it sees differs from this.
+let verdictWalMode = null;
+
+// Exported for test/integration/task-queue.test.mjs (the mode-change case
+// needs the verdict itself); the server reaches it through the enqueue paths.
+export function findRustParser() {
   if (rustParserDisabled) { return false; }
+  const walMode = db.isWalMode();
+  if (verdictWalMode !== null && verdictWalMode !== walMode) {
+    rustBinaryReady = false;
+    generationGateFailed = false;
+    rustParserBin = null;
+  }
+  verdictWalMode = walMode;
   if (rustBinaryReady) { return true; }
   if (generationGateFailed) { return false; }
 
@@ -172,6 +256,12 @@ function findRustParser() {
     return true;
   };
 
+  // Set when a candidate could not start at all; if no later candidate is
+  // accepted either, the fall to the JS scanner is said once, at the end
+  // (the gate's refusal lines say it themselves; a binary that cannot run
+  // does not know whether another candidate follows it).
+  let cannotRun = false;
+
   // Generation gate, applied to EVERY candidate binary (local build and
   // prebuilt): a scanner that stamps a different hashing generation than
   // this server must not scan at all. Behind the server it loops the V60
@@ -183,12 +273,46 @@ function findRustParser() {
   // rejecting here degrades to slower-but-correct scans until the binary
   // catches up (CI rebuilds bin/ on merge; `npm run build-rust` locally).
   const generationCurrent = (binPath, label) => {
-    const gen = probeHashGeneration(binPath);
-    if (gen === HASH_GENERATION) { return true; }
-    winston.warn(`${label} rust-parser at ${binPath} stamps hash generation `
-      + `${gen ?? 'unknown (pre-probe build)'} but this server is on generation ${HASH_GENERATION} — `
-      + `refusing it to protect track identities; scans use the JS scanner until the binary updates.`);
-    return false;
+    const gen = probes.hashGeneration(binPath);
+    if (gen !== HASH_GENERATION) {
+      const why = execFailure(binPath);
+      if (why) { cannotRun = true; }
+      winston.warn(why
+        ? `${label} rust-parser at ${binPath} cannot run on this host (${why})`
+        : `${label} rust-parser at ${binPath} stamps hash generation `
+          + `${gen ?? 'unknown (pre-probe build)'} but this server is on generation ${HASH_GENERATION} — `
+          + `refusing it to protect track identities; scans use the JS scanner until the binary updates.`);
+      return false;
+    }
+    // V71 schema-contract gate, same shape: a binary built before the
+    // albums re-key would run happily against a V71 DB (its at-open guard
+    // only compares user_version to what the SERVER passes) and write
+    // key-less album rows through the forced migration rescan — every album
+    // re-fragmenting into rows no later scanner can match. Older contract →
+    // JS scanner until the binary catches up (CI rebuilds bin/ on merge;
+    // `cargo build --release` locally).
+    const contract = probes.schemaContract(binPath);
+    if (contract === null || contract < SCANNER_SCHEMA_CONTRACT) {
+      winston.warn(`${label} rust-parser at ${binPath} was built for scanner schema contract `
+        + `${contract ?? 'unknown (pre-probe build)'} but this server needs ${SCANNER_SCHEMA_CONTRACT} — `
+        + `refusing it to protect album identities; scans use the JS scanner until the binary updates.`);
+      return false;
+    }
+    // Journal-mode gate, same shape: with the main database in a rollback
+    // journal (journal-mode.js chose it because WAL loses writes on this
+    // filesystem), a binary that still forces WAL on open would switch it
+    // back to WAL for every process mid-run. JS scanner until the binary
+    // catches up (CI rebuilds bin/ on merge).
+    if (!db.isWalMode()) {
+      const journal = probes.journalModeContract(binPath);
+      if (journal === null || journal < JOURNAL_MODE_CONTRACT) {
+        winston.warn(`${label} rust-parser at ${binPath} predates journal-mode inheritance and would `
+          + 'switch this database from its rollback journal back to WAL — refusing it; scans use the JS '
+          + 'scanner until the binary updates.');
+        return false;
+      }
+    }
+    return true;
   };
 
   // Check local build first (may be newer than prebuilt during
@@ -203,19 +327,24 @@ function findRustParser() {
     return markReady(prebuiltBin);
   }
   // Old-glibc salvage: on hosts where the shipped glibc binary can't
-  // even exec (needs a newer GLIBC, so the probe itself fails), the
-  // fully-static musl sibling runs anywhere — try it through the same
-  // gate. Mirrors tryMuslRetry's conditions; probing here catches the
-  // exec failure up front instead of at scan time.
+  // even exec (its floor is glibc 2.28 — build-rust-parser.yml — so the
+  // probe itself fails below that), the fully-static musl sibling runs
+  // anywhere — try it through the same gate. Mirrors tryMuslRetry's
+  // conditions; probing here catches the exec failure up front instead
+  // of at scan time.
   if (process.platform === 'linux' && libcSuffix !== '-musl') {
     const muslBin = path.join(appRoot, `bin/rust-parser/rust-parser-${process.platform}-${process.arch}-musl${ext}`);
     if (fs.existsSync(muslBin) && generationCurrent(muslBin, 'Static-musl')) {
+      winston.info(`Scanning with the static musl rust-parser at ${muslBin}`);
       return markReady(muslBin);
     }
   }
   if (fs.existsSync(prebuiltBin) || fs.existsSync(localBuildBin)) {
     // Binaries exist but none passed the gate — fall straight to the JS
     // scanner rather than attempting a from-source build on every scan.
+    if (cannotRun) {
+      winston.warn('No rust-parser binary can run on this host — scans use the JS scanner.');
+    }
     generationGateFailed = true;
     return false;
   }
@@ -235,13 +364,28 @@ function findRustParser() {
   return false;
 }
 
+// Test hook (lyrics-cache has _resetForTests): forget everything
+// findRustParser() learned — the verdict caches, the mode they were made
+// under, the scan-time disable — and stand in for the capability probes:
+// `probes` maps hashGeneration / schemaContract / journalModeContract to
+// functions of the binary path; the ones left out stay the real probes.
+export function _resetRustParserForTests({ probes: overrides = null } = {}) {
+  rustBinaryReady = false;
+  generationGateFailed = false;
+  rustParserDisabled = false;
+  rustParserBin = null;
+  verdictWalMode = null;
+  execFailures.clear();
+  Object.assign(probes, defaultProbes, overrides || {});
+}
+
 // One-shot per process: when the SHIPPED glibc rust-parser can't run on this
-// host (most often it's simply too new — it needs GLIBC_2.34 — but any exec
-// failure counts), retry the committed static-musl build instead of dropping
+// host (most often a glibc below its 2.28 floor, but any exec failure
+// counts), retry the committed static-musl build instead of dropping
 // straight to the ~16x-slower JS scanner. The -musl binary is fully static and
 // runs on ANY linux libc/version, so this salvages native-speed scanning AND
-// the post-scan waveform pass on older-glibc distros (RHEL/Rocky 8, Ubuntu
-// 20.04, Amazon Linux 2, Debian 11, ...). It swaps rustParserBin to the musl
+// the post-scan waveform pass on older-glibc distros (Ubuntu 18.04, Amazon
+// Linux 2, Debian 9, ...). It swaps rustParserBin to the musl
 // build (so every later Rust use — incl. waveforms — picks it up too) and
 // re-enters runScan. Returns true if a retry was launched (the caller must then
 // return), false to proceed with the JS fallback.
@@ -292,13 +436,18 @@ function tryMuslRetry(scanObj, reason) {
 // "(node:PID) ExperimentalWarning: …" banner and its "(Use `node
 // --trace-warnings …" follow-up) is not a worker failure — it was painting
 // red error lines over every fresh boot via the node:sqlite experimental
-// warning. Real errors stay error-level.
-function logWorkerStderr(prefix, line) {
+// warning. Nor are ONNX Runtime's own warnings, which the native discovery
+// runtime writes straight to stderr: "onnxruntime cpuid_info warning:
+// Unknown CPU vendor …" on every pass on Apple Silicon Linux VMs (Docker
+// Desktop for Mac), and its logger's "[W:onnxruntime:…]" lines. Real errors
+// stay error-level. Exported for tests.
+export function logWorkerStderr(prefix, line) {
   if (!line) { return; }
   if (/^\(node:\d+\)/.test(line) || line.startsWith('(Use `node ')
       || line.startsWith('[winston]')) {
     winston.debug(`${prefix}: ${line}`);
-  } else if (line.startsWith('Warning:')) {
+  } else if (line.startsWith('Warning:') || /^onnxruntime \S+ warning: /.test(line)
+      || line.includes('[W:onnxruntime:')) {
     winston.warn(`${prefix}: ${line}`);
   } else {
     winston.error(`${prefix} error: ${line}`);
@@ -602,6 +751,19 @@ async function applyHashTransitionsInner() {
   }
 }
 
+// The model syncs (src/db/genre-sync.js, src/db/mood-sync.js) — each
+// idempotent, each a no-op while its feature is off; one failing never
+// stops the other.
+function runModelSyncs(when) {
+  for (const [what, sync] of [['genre', syncModelGenres], ['mood', syncModelMoods]]) {
+    try {
+      sync();
+    } catch (err) {
+      winston.warn(`model-${what} sync ${when} failed: ${err.message}`);
+    }
+  }
+}
+
 function checkQueueDrainedSideEffectsInner() {
   // Enrichment passes (waveform decode, art download) don't count against
   // "drained": the side effects below are about the SCAN batch — the
@@ -617,6 +779,24 @@ function checkQueueDrainedSideEffectsInner() {
   // but only if some scan in the just-drained batch actually changed the
   // DB. Backups don't change library content, so they don't set the flag.
   // Safe to call whether or not DLNA is enabled.
+  // Model-sync triggers (genres + moods), cheapest-sufficient set (each
+  // sync is idempotent and no-ops when its feature is off):
+  //   • scan batch changed the DB — a re-parse wipes each changed track's
+  //     track_genres rows (including model-sourced ones) and may queue no
+  //     discovery work at all (tag edit → same audio hash → nothing to
+  //     embed), so heal from the existing discovery data here; a new or
+  //     moved file needs its genre links and mood row too.
+  //   • first drain after boot — a fully-embedded, unchanged library never
+  //     trips the other triggers, so a user enabling a feature (or
+  //     upgrading into it) would otherwise wait for the next library
+  //     change before their first sync.
+  // (The third trigger lives in the discovery pass's closeOnce: new
+  // embeddings mean new genre_tags and mood scores.)
+  if (anyScansChanged || bootModelSyncPending) {
+    bootModelSyncPending = false;
+    runModelSyncs('on queue drain');
+  }
+
   if (anyScansChanged) {
     anyScansChanged = false;
     dlnaApi.bumpSystemUpdateID();
@@ -840,6 +1020,13 @@ function handleScannerLine(scanObj, line) {
         if (evt.movedTracksRehomed > 0) {
           parts.push(`${evt.movedTracksRehomed} moved track(s) re-homed ` +
             `(${evt.movedRefsRehomed} reference(s) rewritten)`);
+        }
+        // V71 album aggregate refresh — same undefined-tolerance as above.
+        if (evt.albumsAggregated > 0) {
+          parts.push(`${evt.albumsAggregated} album(s) refreshed`);
+        }
+        if (evt.artistsAggregated > 0) {
+          parts.push(`${evt.artistsAggregated} artist(s) refreshed`);
         }
         const tail = evt.filesScanned != null ? ` (${evt.filesScanned} scanned)` : '';
         winston.info(`Scan complete: ${parts.join(', ')}${tail}`);
@@ -1785,10 +1972,14 @@ function runAudioAnalysisTask(taskObj) {
         if (evt.event === 'audioAnalysisComplete') {
           observers.hitCap = !!evt.hitCap;
           observers.completeEvt = evt;
-          if (evt.attempted > 0) {
+          // refilled: tracks whose recorded measurements were copied back
+          // (a re-parse or a move had cleared them) — no decode involved,
+          // so a pass can do only that and still be worth a line.
+          if (evt.attempted > 0 || evt.refilled > 0) {
             const pace = evt.avgMsPerTrack > 0 ? `, ~${evt.avgMsPerTrack} ms/track` : '';
             winston.info(`Audio-analysis pass complete: ${evt.analyzed} analysed, `
-              + `${evt.lowconf} low-confidence, ${evt.errors} error(s) (${evt.attempted} attempted${pace})`);
+              + `${evt.lowconf} low-confidence, ${evt.errors} error(s) (${evt.attempted} attempted${pace})`
+              + `, ${evt.refilled ?? 0} restored from earlier analysis`);
           }
           return;
         }
@@ -1862,11 +2053,12 @@ const DISCOVERY_MAX_DURATION_SEC = 30 * 60;
 // eligible track already has a current-model embedding. Exported so the
 // admin collect-discovery-data toggle routes through the same gates as the
 // scan-drain trigger.
-// Latched true when the embedding worker reports the environment can't
-// load onnxruntime-node at all (exit code 4 — e.g. musl/Alpine images,
-// where onnxruntime's glibc-only binaries can never load). A structural
-// failure, identical on every retry, so the pass stays off until restart
-// instead of failing (and error-logging) on every scan drain.
+// Latched true when the embedding worker reports that NO embedding runtime
+// could be loaded (exit code 4): neither the native onnxruntime-node addon
+// nor the WebAssembly build shipped with mStream — src/db/embedding-
+// runtime.js. A structural failure, identical on every retry, so the pass
+// stays off until restart instead of failing (and error-logging) on every
+// scan drain.
 let discoveryRuntimeUnavailable = false;
 
 export function maybeEnqueueDiscovery() {
@@ -1880,12 +2072,14 @@ export function maybeEnqueueDiscovery() {
 
   try {
     // The pre-check needs both DBs: a track is work iff its canonical hash
-    // has no current-model embedding row. The main process's discovery
+    // has no current-model embedding row — or, with moods on, none that
+    // also carries the current mood pin. The main process's discovery
     // handle ATTACHes the library DB briefly — same pattern as the export
     // builder's snapshot ATTACH, and single-threaded like it, so the two
     // can't interleave mid-statement.
     const ddb = discoveryDb.openDiscoveryDbIfExists();
     if (!ddb) { return; }   // toggle/boot creates it when the flag is on
+    const moodVersion = activeMoodVersion(config.program.scanOptions);
     const libPath = path.join(config.program.storage.dbDirectory, 'mstream.db').replace(/'/g, "''");
     ddb.exec(`ATTACH DATABASE '${libPath}' AS precheck_lib`);
     let row;
@@ -1899,10 +2093,17 @@ export function maybeEnqueueDiscovery() {
                   WHERE dt.audio_hash = COALESCE(t.audio_hash, t.file_hash)
                     AND dt.embedding IS NOT NULL
                     AND dt.model_id = ?
+                    AND (? IS NULL OR dt.mood_version IS ?)
                )
          LIMIT 1
       `).get(DISCOVERY_MIN_DURATION_SEC, DISCOVERY_MAX_DURATION_SEC,
-        config.program.scanOptions.discoveryModel);
+        config.program.scanOptions.discoveryModel, moodVersion, moodVersion);
+      // Second kind of work (discovery.db v3): rows embedded before the
+      // catalogue columns existed whose library track HAS an album. Rows
+      // whose file simply carries no album tag are not counted — they can
+      // never be filled, and counting them would fork the worker on every
+      // drain forever. Index-only through idx_discovery_tracks_album_null.
+      if (!row && discoveryDb.hasFillableCatalogueRows('precheck_lib')) { row = { fill: 1 }; }
     } finally {
       ddb.exec('DETACH DATABASE precheck_lib');
     }
@@ -1945,6 +2146,12 @@ function runDiscoveryTask(taskObj) {
     // Weights cache lives under an operator-configurable dir — NOT inside
     // node_modules (transformers.js's default), which updates would wipe.
     modelCacheDir: config.program.storage.modelCacheDirectory,
+    // Runtime selection + thread cap (src/db/embedding-runtime.js). An unset
+    // thread count is dropped by JSON.stringify → the worker's own policy.
+    runtime: config.program.scanOptions.embeddingRuntime,
+    threads: config.program.scanOptions.embeddingThreads,
+    // Mood heads ride the same inference (src/db/mood-sync.js mirrors them).
+    moods: config.program.scanOptions.analyzeMoods !== false,
     maxPerRun: config.program.scanOptions.discoveryPerRun || 50,
     expectedSchemaVersion: SCHEMA_VERSION,
     // Duration window / cooldowns / budget use the worker defaults.
@@ -1961,7 +2168,9 @@ function runDiscoveryTask(taskObj) {
 
   const killFn = () => { try { forked.kill(); } catch (_) { /* already gone */ } };
   addToKillQueue(killFn);
-  const observers = { hitCap: false, completeEvt: null };
+  // runtimeReported flips when the worker says which ONNX Runtime build it
+  // loaded — a death before that point is a runtime crash, not a bad track.
+  const observers = { hitCap: false, completeEvt: null, runtimeReported: false };
   activeTask = { kind: 'discovery', taskObj, child: forked, killFn, observers };
   reportEnrichment('discovery', { state: 'running' });
 
@@ -1974,14 +2183,30 @@ function runDiscoveryTask(taskObj) {
           observers.hitCap = !!evt.hitCap;
           observers.completeEvt = evt;
           if (evt.attempted > 0) {
-            winston.info(`Discovery-embedding pass complete: ${evt.embedded} embedded, `
+            const moodOnly = evt.moodOnly > 0 ? ` (${evt.moodOnly} for moods only)` : '';
+            winston.info(`Discovery-embedding pass complete: ${evt.embedded} embedded${moodOnly}, `
               + `${evt.errors} error(s) (${evt.attempted} attempted)`);
+          }
+          if (evt.filled > 0) {
+            winston.info(`Discovery catalogue fill: ${evt.filled} row(s) gained album/year/isrc/release-group`);
           }
           return;
         }
         if (evt.event === 'discoveryProgress') {
           reportEnrichment('discovery', { progress: { attempted: evt.attempted ?? 0, total: evt.total ?? null } });
           winston.info(`Discovery-embedding: ${evt.attempted}/${evt.total} tracks attempted`);
+          return;
+        }
+        if (evt.event === 'discoveryRuntime') {
+          observers.runtimeReported = true;
+          // Which ONNX Runtime build serves this run and why the others
+          // were passed over — the one line that answers "why is it slow"
+          // (wasm is a few times slower than native) from the log alone.
+          const skipped = Array.isArray(evt.skipped) && evt.skipped.length
+            ? `; skipped ${evt.skipped.map((s) => `${s.runtime} (${s.reason})`).join(', ')}`
+            : '';
+          const threads = evt.threads ? `, ${evt.threads} thread(s)` : '';
+          winston.info(`Discovery-embedding runtime: ${evt.runtime}${threads}${skipped}`);
           return;
         }
         if (evt.event === 'error') {
@@ -1998,27 +2223,39 @@ function runDiscoveryTask(taskObj) {
   const closeOnce = (code, signal) => {
     if (closed) { return; }
     closed = true;
+    // A death before the runtime reported in is the native ONNX addon
+    // crashing inside its own load (it can segfault instead of throwing —
+    // src/db/embedding-runtime.js). Auto mode now probes the addon out of
+    // process and sidesteps that, so this is what a forced 'native' setting
+    // looks like when the addon is broken. Windows has no signals: a crash
+    // there surfaces as an NTSTATUS exit code (0xC0000005 and friends).
+    const crashedLoading = !observers.runtimeReported
+      && (signal || (typeof code === 'number' && code >= 0xC0000000));
+    if (crashedLoading) {
+      winston.warn('Discovery-embedding pass died before its ONNX runtime reported in — the native '
+        + 'onnxruntime-node addon most likely crashed while loading. scanOptions.embeddingRuntime '
+        + "'auto' (the default) probes the addon out of process and falls back to the WebAssembly "
+        + "build; 'wasm' skips the addon entirely.");
+    }
     if (signal) {
       winston.info(`Discovery-embedding pass terminated by ${signal}`);
     } else if (code === 3) {
       winston.warn('Discovery-embedding pass aborted: library schema changed under it (another instance migrating?)');
     } else if (code === 4) {
-      // The environment can't load onnxruntime-node at all (worker exit
-      // contract: RUNTIME_UNAVAILABLE_EXIT). Retrying every batch would
-      // fail identically and spam the log — latch it off until restart.
-      // Typical causes: the optional dep never installed, or a musl system
-      // without a working glibc compat layer for onnxruntime's glibc-only
-      // binaries. Modern musl images are NOT categorically broken —
-      // verified 2026-07: Alpine 3.24 + gcompat (the linuxserver.io image)
-      // loads and runs it fine on x64 and arm64; older/leaner musl setups
-      // are what land here.
+      // No embedding runtime could be loaded (worker exit contract:
+      // RUNTIME_UNAVAILABLE_EXIT): neither the native onnxruntime-node addon
+      // nor the WebAssembly build — the worker's error event just above
+      // names each runtime's reason. Retrying every batch would fail
+      // identically and spam the log — latch it off until restart. With the
+      // wasm build a regular dependency this is rare: a bundle missing its
+      // bin/onnxruntime-web files, or a JavaScript engine without
+      // WebAssembly SIMD.
       discoveryRuntimeUnavailable = true;
       winston.error(
-        'Discovery-embedding pass halted: this environment cannot load onnxruntime-node, '
-        + 'so the embedding model cannot run (optional dependency missing, or a musl/Alpine '
-        + 'system without a working glibc compat layer — install/update gcompat, or use a '
-        + 'glibc-based image such as Debian/Ubuntu). Recommendations will not build here. '
-        + 'The pass is disabled until the server restarts.');
+        'Discovery-embedding pass halted: no ONNX runtime could be loaded on this install '
+        + '(the Discovery-embedding error above gives each runtime\'s reason), so the '
+        + 'embedding model cannot run. Recommendations will not build here. The pass is '
+        + 'disabled until the server restarts.');
     } else if (code !== 0 && code !== null) {
       winston.warn(`Discovery-embedding pass exited with code ${code}`);
     }
@@ -2040,6 +2277,10 @@ function runDiscoveryTask(taskObj) {
     // discovery network. No-ops unless p2p is enabled and the dataset
     // actually advanced past the last announced snapshot.
     if (code === 0 && !signal && !taskQueue.some((t) => t.task === 'discovery')) {
+      // New embeddings mean new genre_tags and mood scores — reconcile them
+      // into mstream.db before announcing the snapshot (the syncs are local
+      // mstream.db work; they don't change what gets published).
+      runModelSyncs('after embedding pass');
       import('../state/discovery-p2p.js')
         .then((p2p) => p2p.maybeAutoPublishSnapshot())
         .catch((err) => winston.warn(`discovery auto-publish after embedding pass failed: ${err.message}`));
@@ -2311,6 +2552,9 @@ function runScan(scanObj) {
     // both fields.
     ignoreDotFiles: config.program.scanOptions.ignoreDotFiles === true,
     ignoreDotFolders: config.program.scanOptions.ignoreDotFolders === true,
+    // V73: artist names the scanners never delimiter-split (exact spelling,
+    // list order). Both scanners read it; old builds ignore the field.
+    artistSplitExceptions: config.program.scanOptions.artistSplitExceptions || [],
     // TRANSITION-ONLY fields: current scanners ignore both — waveform
     // generation moved to the post-scan waveform task (runWaveformTask)
     // and BPM analysis left the scanner entirely (it returns as the
@@ -2763,7 +3007,7 @@ export function scanSubtree(vPath, subtree) {
 export { scanAll, rescanAll };
 
 // "Is the system currently doing heavy disk work?" Used by API endpoints
-// (api/db.js, api/subsonic/handlers.js) to mark themselves "locked" so
+// (api/db.js) to mark themselves "locked" so
 // long-running write paths don't conflict with an in-flight scan or
 // backup. Post-mutex this returns true for EITHER kind of task — the
 // callers care about the broader "busy" semantic, not strictly scans,

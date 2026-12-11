@@ -6,9 +6,14 @@ import * as config from '../state/config.js';
 import { SCHEMA_VERSION, MIGRATIONS } from './schema.js';
 import { shouldMigrate, migrate } from './migrate-from-loki.js';
 import { normalizeArtistName } from '../util/artist-normalize.js';
+import { albumKey } from './album-key.js';
+import { nameKey } from './name-key.js';
+import { resolveJournalMode, ensureDbFile, setJournalMode } from './journal-mode.js';
 
 let db = null;
 let clearSharedTimer = null;
+// The main connection's journal mode as initDB left it (see isWalMode()).
+let walMode = true;
 
 // FTS5 capability flag. Set at initDB() time from
 // `SELECT sqlite_compileoption_used('ENABLE_FTS5')`. Read by the search
@@ -20,7 +25,7 @@ export let FTS5_AVAILABLE = false;
 // ── Anonymous (no-users) sentinel ────────────────────────────────────────────
 //
 // users.user_id is a NOT NULL FK on every per-user table (user_metadata,
-// playlists, cue_points, user_settings, …). When the admin hasn't created
+// playlists, shared_playlists, …). When the admin hasn't created
 // any real users — i.e. mStream is running in public read-only mode — every
 // HTTP request still needs *some* valid user_id to attribute writes to,
 // otherwise scrobbles, ratings, "save queue as playlist", etc. all crash
@@ -62,12 +67,20 @@ export function initDB() {
     try { db.close(); } catch (err) { winston.warn(`Could not close the previous database handle: ${err.message}`); }
     db = null;
   }
+  // WAL for concurrent readers and writers, unless this directory's file
+  // locks can't keep the server, scanner and workers apart — then a rollback
+  // journal (journal-mode.js). This connection owns the choice: the mode is
+  // stored in the database header, and the other processes inherit it.
+  const journalMode = resolveJournalMode(config.program.storage.dbDirectory,
+    { override: config.program.db?.journalMode });
+  ensureDbFile(dbPath);
   db = new DatabaseSync(dbPath);
 
-  // Enable WAL mode for better concurrent read/write performance
-  db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA foreign_keys = ON');
+  // busy_timeout first: the journal_mode switch reads the schema, which
+  // waits on a writer's lock like any read.
   db.exec('PRAGMA busy_timeout = 5000');
+  walMode = String(setJournalMode(db, journalMode, dbPath)).toLowerCase() === 'wal';
+  db.exec('PRAGMA foreign_keys = ON');
   // V31 adds AFTER triggers on tracks/artists/albums to maintain the
   // FTS5 index. The triggers themselves don't recursively fire other
   // user triggers (they write to FTS5 virtual tables, which have no
@@ -145,12 +158,24 @@ export function getDB() {
 // next transaction with no reboot — so the admin toggle
 // (util/admin.editDbSynchronous) can apply a change immediately. PRAGMA values
 // can't be bound parameters, so the mode is allowlisted before interpolation.
+// NORMAL is crash-safe only under WAL; on the rollback-journal fallback
+// (journal-mode.js) a power cut mid-commit can corrupt, so FULL there
+// whatever the setting says.
 export function setSynchronous(mode) {
   const m = String(mode).toUpperCase();
   if (m !== 'FULL' && m !== 'NORMAL') {
     throw new Error(`Invalid synchronous mode: ${mode}`);
   }
-  db.exec(`PRAGMA synchronous = ${m}`);
+  db.exec(`PRAGMA synchronous = ${walMode ? m : 'FULL'}`);
+}
+
+// Whether the main database is in WAL. Otherwise it is in a rollback journal:
+// the fallback journal-mode.js chose because WAL would lose writes on this
+// filesystem, or the mode one that can't map WAL's shared memory left it in.
+// No other process may switch it back to WAL — task-queue.js gates the
+// rust-parser binary on this.
+export function isWalMode() {
+  return walMode;
 }
 
 // Set the main connection's SQLite page-cache size, in MEBIBYTES. PRAGMA
@@ -171,15 +196,15 @@ export function setCacheSize(mb) {
 
 // Run fn inside a single transaction (BEGIN/COMMIT, ROLLBACK on throw).
 // Collapses a loop of writes into one fsync and makes the batch atomic, so
-// callers doing bulk inserts/updates (playlist save, Subsonic star / scrobble /
+// callers doing bulk inserts/updates (playlist save, scrobble / rating /
 // playlist mutations) don't pay a per-statement commit, and a concurrent reader
 // never sees a half-applied batch. SQLite has no nested transactions — don't
 // call this inside another transaction.
 //
 // BEGIN IMMEDIATE, not a deferred BEGIN: the scanner runs as a separate
 // process that commits write batches continuously during a scan. With a
-// deferred BEGIN, a body whose FIRST statement is a read (e.g. Subsonic
-// updatePlaylist SELECTs playlist positions before writing) pins a read
+// deferred BEGIN, a body whose FIRST statement is a read (e.g. a playlist
+// update that SELECTs positions before writing) pins a read
 // snapshot; when the scanner commits before the body's first write, the
 // lock upgrade fails with SQLITE_BUSY_SNAPSHOT — which does NOT invoke the
 // busy handler, so the 5s busy_timeout above never applies and the caller
@@ -220,7 +245,23 @@ function setSchemaVersion(version) {
 function runMigrations() {
   const currentVersion = getSchemaVersion();
 
-  if (currentVersion >= SCHEMA_VERSION) {
+  // A database from this build's FUTURE: an older release opened a db a
+  // newer one already migrated — a rolled-back docker tag, a manual
+  // downgrade, a branch switch in a dev checkout. Nothing in this build
+  // knows the newer tables, columns, triggers or invariants: reads would
+  // mostly work, both scanners would refuse (their user_version check),
+  // and every write this build made is one the newer schema can't trust
+  // once the user upgrades again. Refuse to boot with the one message that
+  // says what to do instead of running half-blind. (The managed installers
+  // catch the same case BEFORE flipping a release: util/boot-probe.js.)
+  if (currentVersion > SCHEMA_VERSION) {
+    throw new Error(
+      `This database was created by a newer mStream: its schema is v${currentVersion}, ` +
+      `this build supports up to v${SCHEMA_VERSION}. Upgrade mStream to the version that ` +
+      'created it (or newer), or restore the database backup taken before that upgrade.');
+  }
+
+  if (currentVersion === SCHEMA_VERSION) {
     winston.info(`Database schema is up to date (v${currentVersion})`);
     return;
   }
@@ -337,6 +378,10 @@ export function optimizeFts() {
 // ── Shared playlist cleanup ─────────────────────────────────────────────────
 
 function startSharedCleanup() {
+  // initDB() re-runs on every soft reboot: replace the previous interval
+  // rather than stack another. Stacked, each reboot leaked one (still firing
+  // against the reopened connection) and close() cleared only the last.
+  stopSharedCleanup();
   const intervalHours = config.program.db?.clearSharedInterval;
   if (!intervalHours) { return; }
 
@@ -402,8 +447,8 @@ export function getUserByUsername(username) {
   const row = _usersCache.get(username);
   // The sentinel is never reachable by name. Login attempts already fail
   // at PBKDF2 (its stored hash is the literal '!' which no PBKDF2 output
-  // can produce), but every other call site — admin mint-key, password
-  // change, delete-user, edit-access, Subsonic getUser/updateUser — also
+  // can produce), but every other call site — password change,
+  // delete-user, edit-access — also
   // resolves users by name, and we don't want any of those to be able
   // to address the sentinel either. The auth no-users branch resolves
   // the sentinel by id (getAnonymousUserId), not name, so it's
@@ -429,9 +474,9 @@ export function getAnonymousUserId() {
 // initDB() finishes).
 //
 // Callers: auth.js's no-users branch uses this to spread the sentinel's
-// columns (lastfm_user, lastfm_password, listenbrainz_token, …) onto
-// req.user, so public-mode requests look like a real-user request and
-// the per-user-data endpoints (LB/Last.fm scrobbling, /lastfm/status,
+// columns (lastfm_user, lastfm_password, …) onto req.user, so
+// public-mode requests look like a real-user request and the
+// per-user-data endpoints (Last.fm scrobbling, /lastfm/status,
 // etc.) work without per-endpoint special-casing.
 //
 // getUserByUsername / getAllUsers intentionally hide the sentinel from
@@ -537,11 +582,28 @@ export function inPlaceholders(arr) {
   return '(' + arr.map(() => '?').join(',') + ')';
 }
 
+// Server-side twin of the scanners' find-or-create (insertDownloadedTrack —
+// ytdl, the discovery and federation-copy plug-ins — is the only caller).
+// V72: artists are keyed by name_key (src/db/name-key.js),
+// so "beatles" finds the row shown as "Beatles"; the display name of a
+// new row is provisional until the artist aggregate refresh (which ytdl
+// runs inline) picks the majority spelling of its credits.
+// Call it inside transaction() together with the INSERT that references
+// the id: outside the write lock, the scanner's orphan sweep (another
+// process) can delete the row it found before that INSERT lands.
 export function findOrCreateArtist(name) {
   if (!name) { return null; }
-  const existing = db.prepare('SELECT id FROM artists WHERE name = ?').get(name);
+  const key = nameKey(name);
+  // Key first; then the exact name, for a row some other writer inserted
+  // without the real key (a raw-SQL / fixture insert keyed by the
+  // artists_ai_key trigger's ASCII approximation) — artists.name is UNIQUE,
+  // so inserting would fail where the scanners' exact-name probe does not.
+  const existing = db.prepare('SELECT id FROM artists WHERE name_key = ?').get(key)
+    ?? db.prepare('SELECT id FROM artists WHERE name = ?').get(name);
   if (existing) { return existing.id; }
-  const result = db.prepare('INSERT INTO artists (name) VALUES (?)').run(name);
+  // order_name is left to the artist aggregate refresh (the row is born
+  // agg_dirty and ytdl refreshes inline).
+  const result = db.prepare('INSERT INTO artists (name, name_key) VALUES (?, ?)').run(name, key);
   return Number(result.lastInsertRowid);
 }
 
@@ -592,15 +654,20 @@ export function resolveArtistNamesForDJ(names) {
   return [...result];
 }
 
+// Server-side twin of the scanners' find-or-create (insertDownloadedTrack is
+// the only caller). V71: albums are keyed by album_key — name + album
+// artist, no year (see src/db/album-key.js). The row's year/count columns
+// are provisional until the caller's track insert fires the tracks_*_agg
+// trigger and refreshDirtyAlbums() recomputes them (ytdl does that inline).
+// Inside transaction(), like findOrCreateArtist above, and for the same reason.
 export function findOrCreateAlbum(name, artistId, year) {
   if (!name) { return null; }
-  const existing = db.prepare(
-    'SELECT id FROM albums WHERE name = ? AND artist_id IS ? AND year IS ?'
-  ).get(name, artistId, year);
+  const key = albumKey({ name, artistId });
+  const existing = db.prepare('SELECT id FROM albums WHERE album_key = ?').get(key);
   if (existing) { return existing.id; }
   const result = db.prepare(
-    'INSERT INTO albums (name, artist_id, year) VALUES (?, ?, ?)'
-  ).run(name, artistId, year);
+    'INSERT INTO albums (name, artist_id, year, album_key) VALUES (?, ?, ?, ?)'
+  ).run(name, artistId, year, key);
   return Number(result.lastInsertRowid);
 }
 

@@ -346,7 +346,7 @@ describe('Genres view', () => {
 
   test('V34: artist_count uses DISTINCT and does not inflate on multi-genre tracks', async () => {
     const dbPath = path.join(server.tmpDir, 'db', 'mstream.db');
-    const direct = new DatabaseSync(dbPath);
+    const direct = new DatabaseSync(dbPath, { timeout: 5000 });
     try {
       const ambientId = direct.prepare('SELECT id FROM genres WHERE name = ?').get('Ambient').id;
       const electronicId = direct.prepare('SELECT id FROM genres WHERE name = ?').get('Electronic').id;

@@ -1,6 +1,7 @@
 import path from 'path';
 import child from 'child_process';
 import os from 'os';
+import fs from 'fs/promises';
 import Joi from 'joi';
 import winston from 'winston';
 import { ZipArchive } from 'archiver';
@@ -10,24 +11,30 @@ import * as config from '../state/config.js';
 import * as dbQueue from '../db/task-queue.js';
 import * as imageCompress from '../db/image-compress-manager.js';
 import * as transcode from './transcode.js';
+import * as updateCheck from '../util/update-check.js';
 import * as db from '../db/manager.js';
 import * as discoveryDb from '../db/discovery-db.js';
 import * as discoveryExport from '../db/discovery-export.js';
 import { EMBEDDING_MODELS } from '../db/discovery-features-lib.js';
 import * as discoveryP2p from '../state/discovery-p2p.js';
 import * as sidecarBootstrap from '../util/p2p-sidecar-bootstrap.js';
+import * as playerBootstrap from '../util/mstream-player-bootstrap.js';
 import * as discoveryCatalog from '../state/discovery-catalog.js';
+import * as discoverySeeds from '../state/discovery-seeds.js';
+import * as discoveryStack from '../state/discovery-p2p-stack.js';
 import * as discoveryPeerDbs from '../state/discovery-peer-dbs.js';
+import { peerAdder } from '../state/discovery-peer-add.js';
+import * as discoveryPlugins from '../discovery-plugins/index.js';
+import * as ytDlpBootstrap from '../util/yt-dlp-bootstrap.js';
+import * as userSettingsDb from '../db/user-settings.js';
 import * as logger from '../logger.js';
 import { joiValidate } from '../util/validation.js';
+import { expandHomeDir, windowsNameProblem } from '../util/esm-helpers.js';
 import { isAdminAllowed } from '../util/admin-network.js';
 import WebError from '../util/web-error.js';
-import { bootRustPlayer, killRustPlayer, proxyToRust, getActiveBackend, getDetectedCliPlayers, refreshDetectedCliPlayers } from './server-playback.js';
-import { listImplementedMethods, methodStatusTable } from './subsonic/index.js';
+import * as serverAudio from '../state/server-audio.js';
 import * as lyricsLrclib from './lyrics-cache.js';
 import { warmScrobbleUser } from './scrobbler.js';
-import { listTokenAuthAttempts, clearTokenAuthAttempts, generateApiKey } from './subsonic/auth.js';
-import * as nowPlaying from './subsonic/now-playing.js';
 // Torrent admin endpoints live in their own module — see
 // admin-torrent.js. We call adminTorrent.register(mstream) from
 // setup() below, after the admin guard is registered, so the torrent
@@ -37,6 +44,174 @@ import * as adminTorrent from './admin-torrent.js';
 import * as adminFederation from './admin-federation.js';
 
 import { getTransCodecs, getTransBitrates } from '../api/transcode.js';
+
+// ── Path answers for the two admin filesystem routes ─────────────────
+//
+// A readdir failure in the admin file explorer is the admin's path, not
+// the server's health, and is answered as the client error it is by
+// fileExplorer.pathReadError (util/file-explorer.js) — the mapping is
+// shared with the user-facing explorer and download routes. The admin
+// explorer shows the ABSOLUTE path in the message: admins browse the whole
+// filesystem, so there is nothing to hide (user routes show the virtual
+// path instead).
+
+// Resolve + validate a library root BEFORE anything touches the DB or the
+// router, and answer a bad one with a 400 that says why. `~` forms expand
+// exactly as the file explorer's do, so the stored root is the real
+// absolute path. The raw value used to go straight to admin.addDirectory,
+// whose fs.stat threw for `~`, `~/Music`, a relative `code/music` or an
+// absolute path that does not exist — an unhandled 500 "Server Error"
+// with the reason only in the server log.
+async function resolveLibraryDirectory(raw) {
+  const reject = why =>
+    new WebError(`"directory" must be an absolute path that exists (${why})`, 400);
+  const directory = expandHomeDir(raw);
+  if (!path.isAbsolute(directory)) { throw reject('not an absolute path'); }
+  let stat;
+  try {
+    stat = await fs.stat(directory);
+  } catch (err) {
+    throw reject(err.code || err.message);
+  }
+  if (!stat.isDirectory()) { throw reject('not a directory'); }
+  return directory;
+}
+
+// The same for a new transcode.ffmpegDirectory, with one difference: a
+// directory that is not there yet is created, as config.setup() creates the
+// configured one at boot, since mStream downloads its own build into an empty
+// one. One that cannot be created (a drive that is not there, a file in the
+// way, no permission) is refused before anything is saved, and so is a name
+// Windows cannot use, which Node would create regardless (windowsNameProblem).
+// Stored resolved, so `D:\ffmpeg\` and `D:\ffmpeg` are one directory.
+// Resolves { directory, created }: `created` is the topmost directory this
+// call made, if it made any, for removeCreatedDirectories.
+async function resolveFfmpegDirectory(raw) {
+  const reject = why =>
+    new WebError(`"ffmpegDirectory" must be an absolute path to a directory (${why})`, 400);
+  const expanded = expandHomeDir(raw);
+  if (!path.isAbsolute(expanded)) { throw reject('not an absolute path'); }
+  const directory = path.resolve(expanded);
+  const nameProblem = process.platform === 'win32' ? windowsNameProblem(directory) : null;
+  if (nameProblem) { throw reject(`Windows cannot use it: ${nameProblem}`); }
+  let created;
+  try {
+    created = await fs.mkdir(directory, { recursive: true });
+  } catch (err) {
+    throw reject(err.code === 'EEXIST' ? 'not a directory' : `cannot create it: ${err.code || err.message}`);
+  }
+  let stat;
+  try {
+    stat = await fs.stat(directory);
+  } catch (err) {
+    await removeCreatedDirectories(directory, created);
+    throw reject(err.code || err.message);
+  }
+  if (!stat.isDirectory()) {
+    await removeCreatedDirectories(directory, created);
+    throw reject('not a directory');
+  }
+  return { directory, created };
+}
+
+// Take back the directories resolveFfmpegDirectory() made for a change that
+// was then not saved, deepest first, up to and including `created` (what
+// mkdir -p reported as the first directory it made). Only empty ones go
+// (rmdir, never a recursive rm): something put there since is not this
+// request's to delete. And nothing goes unless `created` is `directory` or
+// one of its parents: walking up past an unrecognised answer removed an
+// empty folder the admin had made (on Windows, mkdir reports its path as
+// \\?\C:\..., which is why fromNamespacedPath exists).
+async function removeCreatedDirectories(directory, created) {
+  if (!created) { return; }
+  const top = path.resolve(fromNamespacedPath(created));
+  const start = path.resolve(directory);
+  const below = path.relative(top, start);
+  if (below.startsWith('..') || path.isAbsolute(below)) {
+    winston.warn(`[admin] not removing what was made for an ffmpeg directory that was not saved: mkdir reported ${created}, which is not ${start} or above it`);
+    return;
+  }
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    try {
+      await fs.rmdir(dir);
+    } catch (err) {
+      winston.warn(`[admin] could not remove ${dir}, made for an ffmpeg directory that was not saved: ${err.message}`);
+      return;
+    }
+    if (dir === top || path.dirname(dir) === dir) { return; }
+  }
+}
+
+// A path as Node's fs reports it on Windows, with the \\?\ (or \\?\UNC\)
+// namespace prefix it writes through, back in its ordinary form.
+function fromNamespacedPath(p) {
+  if (process.platform !== 'win32') { return p; }
+  if (p.startsWith('\\\\?\\UNC\\')) { return `\\\\${p.slice(8)}`; }
+  if (p.startsWith('\\\\?\\')) { return p.slice(4); }
+  return p;
+}
+
+// GET /api/v1/admin/transcode's answer, and the directory setter's: the
+// transcode settings, whether ffmpeg is ready (`downloaded`, any source),
+// whether it is still being resolved (`resolving`: a probe, or a download that
+// can take minutes), and which binary is in use. `ffmpegPath` can lie outside
+// `ffmpegDirectory`: mStream's default directory stands in for a configured
+// one it cannot use, and the system PATH comes last (ffmpeg-bootstrap.js).
+function transcodeState() {
+  return {
+    ...structuredClone(config.program.transcode),
+    downloaded: transcode.isDownloaded(),
+    resolving: transcode.isResolving(),
+    ...transcode.resolvedBinary(),
+  };
+}
+
+// ── Discovery plug-ins, as the admin panel sees them ─────────────────────
+// The registry's full listing (on or off, with why a plug-in cannot run)
+// plus, per plug-in, the config values an admin may edit
+// and — for one that keeps a per-user secret — how many accounts connected.
+function adminPluginRows() {
+  const all = config.program.discoveryPlugins || {};
+  return discoveryPlugins.listPlugins({ includeDisabled: true }).map((row) => {
+    const entry = all[row.name] || {};
+    const values = {};
+    for (const key of row.adminSettings) { values[key] = entry[key] === undefined ? null : entry[key]; }
+    const out = { ...row, config: values };
+    const def = discoveryPlugins.getPlugin(row.name);
+    const keepsSecret = def && def.userSettings && Object.values(def.userSettings).some((s) => s && s.secret === true);
+    if (keepsSecret) { out.connectedUsers = userSettingsDb.countUsersWithSecret(`discovery-plugin:${row.name}`); }
+    return out;
+  });
+}
+
+// `settings` from the panel → the values to write: only keys the plug-in
+// declares, checked with the schema the config file is held to. Throws a 400
+// that names the field.
+function checkedPluginSettings(name, settings) {
+  const def = discoveryPlugins.getPlugin(name);
+  const allowed = def ? def.adminSettings : [];
+  const unknown = Object.keys(settings).filter((k) => !allowed.includes(k));
+  if (unknown.length > 0) {
+    throw new WebError(allowed.length === 0
+      ? `plug-in ${name} has no settings`
+      : `plug-in ${name} has no setting "${unknown[0]}" (it has: ${allowed.join(', ')})`, 400);
+  }
+  const schema = config.discoveryPluginSchema(name);
+  if (!schema) { throw new WebError(`plug-in ${name} has no settings`, 400); }
+  const current = (config.program.discoveryPlugins || {})[name] || {};
+  const { error, value } = schema.validate({ ...current, ...settings }, { abortEarly: true });
+  if (error) {
+    // "<field>: <why>" — the error envelope carries one string, so the field
+    // leads it and the panel puts the message under that input.
+    const detail = error.details[0];
+    const field = detail.path && detail.path.length ? detail.path.join('.') : 'settings';
+    const why = detail.message.replace(/"/g, '').replace(new RegExp(`^${field}\\s+`), '');
+    throw new WebError(`${field}: ${why}`, 400);
+  }
+  const out = {};
+  for (const key of Object.keys(settings)) { out[key] = value[key]; }
+  return out;
+}
 
 export function setup(mstream) {
   mstream.all('/api/v1/admin/{*path}', (req, res, next) => {
@@ -53,19 +228,14 @@ export function setup(mstream) {
     next();
   });
 
-  mstream.post('/api/v1/admin/lock-api', async (req, res) => {
-    const schema = Joi.object({ lock: Joi.boolean().required() });
-    joiValidate(schema, req.body);
-
-    await admin.lockAdminApi(req.body.lock);
-    res.json({});
-  });
-
   // ── Iroh remote-access tunnel ────────────────────────────────────────
   // Admin-only (inherits the guard above). The status payload includes the
   // composite QR ticket, which carries the connect secret — hence admin-only.
   // The tunnel is independent of the HTTP server, so enable/disable and secret
   // rotation take effect LIVE (start/stop the endpoint) without a reboot.
+  // bridgeOk/bridgeError: whether the web server answered the tunnel's own
+  // probe of its bridge target (null until it has).
+  // bridgeVia: which way the bridge goes, loopback or local-socket (iroh-common).
 
   mstream.get('/api/v1/admin/iroh', async (req, res) => {
     const enabled = config.program.iroh.enabled === true;
@@ -73,6 +243,7 @@ export function setup(mstream) {
     let endpointId = null;
     let relayUrl = null;
     let qr = null;
+    let bridge = { bridgeOk: null, bridgeError: null, bridgeVia: null };
     try {
       const iroh = await import('../state/iroh.js');
       endpointId = iroh.getEndpointId();
@@ -80,11 +251,12 @@ export function setup(mstream) {
         qr = iroh.getTicket();
         const addr = iroh.getEndpointAddr();
         relayUrl = addr ? addr.relayUrl() : null;
+        bridge = iroh.getBridgeCheck();
       }
     } catch (_err) {
       available = false; // native binary not present on this platform
     }
-    res.json({ enabled, available, running: endpointId !== null, endpointId, online: relayUrl !== null, relayUrl, qr });
+    res.json({ enabled, available, running: endpointId !== null, endpointId, online: relayUrl !== null, relayUrl, qr, ...bridge });
   });
 
   mstream.post('/api/v1/admin/iroh', async (req, res) => {
@@ -102,7 +274,6 @@ export function setup(mstream) {
       const iroh = await import('../state/iroh.js');
       if (enabled) {
         await iroh.start({
-          targetPort: config.program.port,
           secretKey: config.program.iroh.secretKey,
           connectSecret: config.program.iroh.connectSecret,
         });
@@ -131,7 +302,6 @@ export function setup(mstream) {
       if (config.program.iroh.enabled) {
         await iroh.stop();
         await iroh.start({
-          targetPort: config.program.port,
           secretKey: config.program.iroh.secretKey,
           connectSecret: config.program.iroh.connectSecret,
         });
@@ -164,17 +334,22 @@ export function setup(mstream) {
     });
     joiValidate(schema, req.body);
 
-    // Handle home directory
-    let thisDirectory = req.body.directory;
-    if (req.body.directory === '~') {
-      thisDirectory = os.homedir();
-    }
+    // `~`, `~/x` and `~\x` expand to the server's home directory — the one
+    // rule PUT /admin/directory applies too (expandHomeDir). Only the bare
+    // `~` used to be handled, so `~/code` was read literally and the
+    // readdir's ENOENT surfaced as an unhandled 500.
+    let thisDirectory = expandHomeDir(req.body.directory);
 
     if (req.body.joinDirectory) {
       thisDirectory = path.join(thisDirectory, req.body.joinDirectory);
     }
 
-    const folderContents = await fileExplorer.getDirectoryContents(thisDirectory, {}, true);
+    let folderContents;
+    try {
+      folderContents = await fileExplorer.getDirectoryContents(thisDirectory, {}, true);
+    } catch (err) {
+      throw fileExplorer.pathReadError(thisDirectory, err);
+    }
 
     res.json({
       path: thisDirectory,
@@ -345,6 +520,21 @@ export function setup(mstream) {
     joiValidate(schema, req.body);
 
     await admin.editIgnoreDotFolders(req.body.ignoreDotFolders);
+    res.json({});
+  });
+
+  // V73: artist names the scanners never delimiter-split (exact spelling,
+  // list order). Live like the dot toggles — the next scan picks the list
+  // up; a rescan re-reads files already indexed.
+  mstream.post("/api/v1/admin/db/params/artist-split-exceptions", async (req, res) => {
+    const schema = Joi.object({
+      artistSplitExceptions: config.artistSplitExceptionsSchema.required()
+    });
+    // Joi's .trim() already applied on `value`; dedup keeping the admin's
+    // order (it is the match priority).
+    const { value } = joiValidate(schema, req.body);
+    const list = [...new Set(value.artistSplitExceptions)];
+    await admin.editArtistSplitExceptions(list);
     res.json({});
   });
 
@@ -547,11 +737,23 @@ export function setup(mstream) {
     // network?" as opposed to "the process is running".
     let joined = false;
     let neighbors = 0;
+    // Gossip liveness as the sidecar (≥ v1.4.0) reports it — null on older
+    // sidecars: seconds since the last received gossip message / any gossip
+    // event, whether its actor probe last passed, and how often it had to
+    // re-create its subscriber. "Connected, 4 neighbors, last heard 22h
+    // ago" is the honest reading of the 2026-10-22 wedge.
+    let gossip = { lastGossipAgeSecs: null, lastEventAgeSecs: null, actorAlive: null, subscriberRestarts: null };
     if (discoveryP2p.isRunning()) {
       try {
         const s = await discoveryP2p.status();
         joined = s.joined === true;
         neighbors = Number(s.neighbors) || 0;
+        gossip = {
+          lastGossipAgeSecs: Number.isFinite(s.lastGossipAgeSecs) ? s.lastGossipAgeSecs : null,
+          lastEventAgeSecs: Number.isFinite(s.lastEventAgeSecs) ? s.lastEventAgeSecs : null,
+          actorAlive: typeof s.actorAlive === 'boolean' ? s.actorAlive : null,
+          subscriberRestarts: Number.isFinite(s.subscriberRestarts) ? s.subscriberRestarts : null,
+        };
       } catch (err) {
         winston.warn(`discovery p2p sidecar status query failed: ${err.message}`);
       }
@@ -567,6 +769,26 @@ export function setup(mstream) {
       ticket: discoveryP2p.getEndpointTicket(),
       joined,
       neighbors,
+      gossip,
+      // Who those neighbors are (endpoint ids), tracked from the sidecar's
+      // neighbor events. Bounded by the gossip fan-out (hyparview active
+      // view), so never more than a handful. The panel's mesh map joins
+      // these against the catalog for names; `neighbors` above (the
+      // sidecar's own count) stays the authority for how many.
+      neighborIds: discoveryP2p.getNeighborIds(),
+      // Sidecar memory + watchdog posture (#885): lastRssMb is the
+      // mesh-health watch's most recent reading (null before the first
+      // tick or where RSS can't be read), restarts counts watchdog kills
+      // this process lifetime, maxRssMb echoes the ceiling (0 = off).
+      watchdog: {
+        ...discoverySeeds.getWatchdogState(),
+        maxRssMb: config.program.discoveryP2p.sidecarMaxRssMb,
+      },
+      // Crash-recovery posture: attempts > 0 = recovery owns the sidecar
+      // right now (it zeroes on success/stop); retryPending = a ladder
+      // timer is armed. Lets the panel say "reconnecting, attempt N"
+      // instead of rendering a dead sidecar as "searching for peers".
+      recovery: discoveryStack.getRecoveryState(),
       knownPeers: discoveryCatalog.size(),
       communitySeeds: config.program.discoveryP2p.useCommunitySeeds,
       serverName: config.program.discoveryP2p.serverName,
@@ -579,21 +801,33 @@ export function setup(mstream) {
     });
   });
 
+  // The Discovery panel's Activity feed: the discovery/p2p slice of the log
+  // stream from its own fixed-size ring (logger.js) — mesh joins, snapshot
+  // fetches, rotation and recovery lines, immune to wash-out from chatty
+  // non-discovery logging. Same delta-poll contract as /admin/logs/recent;
+  // the two endpoints' seq cursors are independent.
+  mstream.get("/api/v1/admin/discovery/p2p/activity", (req, res) => {
+    requireP2pEnabled();
+    res.json(logger.getP2pActivity(req.query.since));
+  });
+
   // The catalog: every peer we've heard a signed announcement from (newest
   // per peer), enriched with what the shelf knows (fetched? current?) and
   // sorted most-useful-first: online-now (heard within ~90s — announcers
-  // re-broadcast every ~15s), then by library size. True popularity
+  // re-broadcast every ~15s; the shelf's one online window, the same the
+  // peers route and rotation read), then by library size. True popularity
   // (seeder counts) arrives with the N3 provider tracking.
   mstream.get("/api/v1/admin/discovery/p2p/catalog", (req, res) => {
     requireP2pEnabled();
     const now = Date.now();
+    const onlineWindowMs = discoveryPeerDbs.onlineWindowMs();
     const localModel = discoveryDb.openDiscoveryDbIfExists()
       ? discoveryDb.getMeta('embedding_model_id') : null;
     const peers = discoveryCatalog.list().map((entry) => {
       const held = discoveryPeerDbs.get(entry.from);
       return {
         ...entry,
-        online: now - Date.parse(entry.updatedAt) < 90 * 1000,
+        online: now - Date.parse(entry.updatedAt) < onlineWindowMs,
         // Live holders of this peer's current snapshot (from signed holds
         // beacons) — the observable popularity signal. The author beacons
         // its own hash too, so a healthy snapshot shows at least 1.
@@ -612,8 +846,22 @@ export function setup(mstream) {
     }).sort((a, b) => (b.seeders - a.seeders)
       || (b.online - a.online)
       || ((b.payload.rowCount || 0) - (a.payload.rowCount || 0)));
+    // Hide-by-default: an UNHELD catalog peer whose announced model cannot
+    // power the local similar search is dead weight in the listing — and
+    // test networks' throwaway announcements (the "Stranger" ghosts,
+    // modelId test-model) land exactly in this class, so they stop
+    // cluttering real servers' panels. Held/pinned peers always show
+    // (they occupy the operator's shelf; hiding owned state would
+    // mislead), unknown compatibility (no local model yet) hides nothing,
+    // and ?includeIncompatible=1 shows everything — the blocklist and
+    // debugging still need eyes on the full catalog.
+    const includeIncompatible = req.query.includeIncompatible === '1';
+    const visible = includeIncompatible
+      ? peers
+      : peers.filter((peer) => peer.compatible !== false || peer.fetched !== null);
     res.json({
-      peers,
+      peers: visible,
+      hiddenIncompatible: peers.length - visible.length,
       localModelId: localModel,
       autoFetch: config.program.discoveryP2p.autoFetch,
       storage: {
@@ -626,17 +874,42 @@ export function setup(mstream) {
   // Manual shelf management: fetch a specific catalog peer's snapshot now
   // (still subject to the blocklist + storage cap), or drop one. A manual
   // download PINS the entry — an admin's explicit choice must not be
-  // silently rotated away later; the pin route below undoes it.
+  // silently rotated away later; the pin route below undoes it. It waits
+  // for the download and never swaps anything out to make room; a download
+  // already running for that peer (a page Add, the auto-fetch) is joined,
+  // not raced. While it runs the Peer Recommendations strip shows it as an
+  // Add (peerAdder.track): adding, then done or failed — never "No room",
+  // since this fetch does not make room.
   mstream.post("/api/v1/admin/discovery/p2p/peer-dbs/fetch", async (req, res) => {
     requireP2pEnabled();
     const schema = Joi.object({ endpointId: Joi.string().hex().length(64).required() });
     joiValidate(schema, req.body);
+    const { endpointId } = req.body;
     try {
-      res.json(await discoveryPeerDbs.fetchPeer(req.body.endpointId, { pinned: true }));
+      res.json(await peerAdder.track(endpointId, discoveryPeerDbs.fetchPeer(endpointId, { pinned: true }), {
+        by: req.user?.username,
+      }));
     } catch (err) {
-      winston.warn(`discovery peer-db fetch failed for admin '${req.user?.username}' (peer ${req.body.endpointId.slice(0, 12)}…): ${err.message}`);
+      winston.warn(`[discovery-peer-dbs] fetch failed for admin '${req.user?.username}' (peer ${endpointId.slice(0, 12)}…): ${err.message}`);
       throw new WebError(`fetch failed: ${err.message}`, 500);
     }
+  });
+
+  // The Peer Recommendations page's "+": shelve a catalog peer's snapshot
+  // in the background (src/state/discovery-peer-add.js). The answer comes
+  // at once — 202 adding (started, queued, or already running), 200 done
+  // (already held) or failed{code} (a pre-check said no-room or offline),
+  // 404 not-in-catalog, 409 blocked / incompatible — and the outcome waits
+  // in the peer's Add state on GET /api/v1/discovery/p2p/peers. Unlike the
+  // fetch above it does NOT pin, and on a full shelf it swaps unpinned
+  // snapshots out in rotation's eviction order. Any case is accepted and
+  // compared lower-case, like the taste route's networkPeers.
+  mstream.post("/api/v1/admin/discovery/p2p/peer-dbs/add", (req, res) => {
+    requireP2pEnabled();
+    const schema = Joi.object({ endpointId: Joi.string().hex().length(64).lowercase().required() });
+    const { value } = joiValidate(schema, req.body);
+    const added = peerAdder.add(value.endpointId, { by: req.user?.username });
+    res.status(added.status).json(added.body);
   });
 
   // Rotation immunity for one downloaded snapshot. 404 when there's nothing
@@ -734,7 +1007,14 @@ export function setup(mstream) {
   // deliberately leaves collection on — local Discover/similar features
   // don't depend on the network. NOT behind requireP2pEnabled, obviously.
   mstream.post("/api/v1/admin/discovery/p2p/enabled", async (req, res) => {
-    const schema = Joi.object({ enabled: Joi.boolean().required() });
+    const schema = Joi.object({
+      enabled: Joi.boolean().required(),
+      // The enable-flow checkbox: also open the federation-requests inbox,
+      // which requires the federation feature itself — this orchestrates
+      // both. Only meaningful with enabled=true; a partial federation
+      // failure leaves discovery ON and reports the cause in the response.
+      acceptFederationRequests: Joi.boolean().optional(),
+    });
     joiValidate(schema, req.body);
     const stack = await import('../state/discovery-p2p-stack.js');
 
@@ -775,7 +1055,58 @@ export function setup(mstream) {
       await stack.stopDiscoveryP2pStack().catch(() => {});
       throw new WebError(`failed to start the discovery network: ${err.message}`, 500);
     }
-    res.json({ enabled: true, collectForced });
+
+    // The "also accept federation requests" checkbox: turn federation on
+    // (endpoint included) and open the inbox, atomically from the UI's
+    // point of view. Discovery is already up and STAYS up on failure here
+    // — the checkbox is an add-on, not a condition; the operator gets the
+    // cause in `federationError` and can retry from the Federation tab.
+    let federationError = null;
+    if (req.body.acceptFederationRequests === true) {
+      const prior = {
+        enabled: config.program.federation.enabled === true,
+        acceptRequests: config.program.federation.acceptRequests === true,
+      };
+      try {
+        const raw = await admin.loadFile(config.configFile);
+        if (!raw.federation) { raw.federation = {}; }
+        raw.federation.enabled = true;
+        raw.federation.acceptRequests = true;
+        await admin.saveFile(raw, config.configFile);
+        config.program.federation.enabled = true;
+        config.program.federation.acceptRequests = true;
+
+        const federation = await import('../state/federation.js');
+        await federation.start({
+          secretKey: config.program.federation.secretKey,
+        });
+        const engine = await import('../state/federation-requests.js');
+        await engine.pushAcceptPolicy();
+        winston.info(`discovery P2P enabled with the federation-requests inbox by admin '${req.user?.username}'`);
+      } catch (err) {
+        winston.warn(`federation-inbox enable failed for admin '${req.user?.username}' — discovery stays on: ${err.message}`);
+        federationError = err.message;
+        // Roll the federation flags back to what they were — never
+        // disable a federation the operator had on before this call.
+        try {
+          const raw = await admin.loadFile(config.configFile);
+          if (!raw.federation) { raw.federation = {}; }
+          raw.federation.enabled = prior.enabled;
+          raw.federation.acceptRequests = prior.acceptRequests;
+          await admin.saveFile(raw, config.configFile);
+        } catch (rollbackErr) {
+          winston.warn(`federation flag rollback failed: ${rollbackErr.message}`);
+        }
+        config.program.federation.enabled = prior.enabled;
+        config.program.federation.acceptRequests = prior.acceptRequests;
+      }
+    }
+    res.json({
+      enabled: true, collectForced,
+      ...(req.body.acceptFederationRequests === true
+        ? { acceptRequests: federationError === null, ...(federationError ? { federationError } : {}) }
+        : {}),
+    });
   });
 
   // Disk cap for fetched peer snapshots. Live: the fetch paths read the
@@ -823,6 +1154,21 @@ export function setup(mstream) {
     });
     joiValidate(schema, req.body);
     await admin.editRotationDays(req.body.rotationDays);
+    res.json({});
+  });
+
+  // RSS ceiling (MB) for the sidecar memory watchdog (#885); 0 turns the
+  // watchdog off. Live: the mesh-health watch reads the config fresh every
+  // tick, so the next tick enforces the new ceiling — no restart and no
+  // stack bounce. Bounds mirror the config Joi
+  // (discoveryP2pOptions.sidecarMaxRssMb).
+  mstream.post("/api/v1/admin/discovery/p2p/sidecar-max-rss", async (req, res) => {
+    requireP2pEnabled();
+    const schema = Joi.object({
+      sidecarMaxRssMb: Joi.number().integer().min(0).max(100000).required(),
+    });
+    joiValidate(schema, req.body);
+    await admin.editSidecarMaxRssMb(req.body.sidecarMaxRssMb);
     res.json({});
   });
 
@@ -938,7 +1284,9 @@ export function setup(mstream) {
     }
   });
 
-  // Pull a peer's snapshot into {dbDirectory}/discovery-peers/. Returns
+  // Pull a peer's snapshot into {dbDirectory}/discovery-fetched/ (never the
+  // shelf's discovery-peers/, whose unnamed files the boot sweep deletes;
+  // this file is the route's deliverable and stays). Returns
   // { hash, size, path }; the transfer is BLAKE3-verified by the protocol,
   // so a completed fetch is an intact file. Addressing is EITHER a blob
   // ticket (manual hand-off, works with zero prior contact) OR the
@@ -956,7 +1304,10 @@ export function setup(mstream) {
 
     let addressing;
     let label;
+    let maxBytes;
     if (req.body.ticket) {
+      // Ticket = a manual hand-off from someone the admin already trusts;
+      // no announced size exists to bound it, so it stays uncapped.
       addressing = { ticket: req.body.ticket };
       label = `ticket ${req.body.ticket.slice(0, 32)}…`;
     } else {
@@ -966,11 +1317,19 @@ export function setup(mstream) {
       }
       addressing = { hash: entry.payload.hash, provider: entry.from };
       label = `peer ${req.body.endpointId.slice(0, 12)}…`;
+      // The catalog flow rides the peer's own announcement, so hold the
+      // transfer to the size it claimed — the same ceiling fetchPeer uses
+      // (sidecars ≥ v1.0.4 abort past it; older ones ignore the param).
+      maxBytes = entry.payload.size > 0 ? entry.payload.size : undefined;
     }
 
-    const outDir = path.join(config.program.storage.dbDirectory, 'discovery-peers');
+    const outDir = discoveryPeerDbs.rawFetchDir();
     try {
-      res.json(await discoveryP2p.fetch(addressing, outDir));
+      // No hold: this raw route delivers a file, not a shelf membership —
+      // nothing here would ever forget() the blob, so rooting it in the
+      // sidecar store would pin those bytes forever. Un-held store copies
+      // age out with GC; the exported file is the deliverable.
+      res.json(await discoveryP2p.fetch(addressing, outDir, { maxBytes }));
     } catch (err) {
       winston.warn(`discovery P2P fetch failed for admin '${req.user?.username}' (${label}): ${err.message}`);
       throw new WebError(`fetch failed: ${err.message}`, 500);
@@ -1047,6 +1406,10 @@ export function setup(mstream) {
       backfill:     !!cfg.backfill,
       providers:    Array.isArray(cfg.providers) ? cfg.providers : ['lrclib'],
       writeSidecar: !!cfg.writeSidecar,
+      // Read-only counters over the lyrics_cache ledger the backfill worker
+      // keeps (hit / miss / error / pending / other / total). Backs the
+      // "Lyrics Cache" card in the Lyrics admin view.
+      cache:        lyricsLrclib.cacheStats(),
     });
   });
 
@@ -1079,6 +1442,28 @@ export function setup(mstream) {
     res.json({});
   });
 
+  // Lyrics-cache ledger purge. Admin-only (guarded by the /admin/*
+  // middleware). Two modes:
+  //   - full  → drop every row (useful after a big tag-cleanup pass, so
+  //             the backfill re-attempts everything)
+  //   - retry → drop just 'error' + 'pending' rows (shakes loose a
+  //             network-outage window without losing hits)
+  const purgeLyricsCache = (req, res) => {
+    // Match the Joi validation style the rest of /admin uses — a
+    // malformed body (extra keys, wrong `mode` string) throws to the
+    // global Joi handler (400) rather than silently proceeding with
+    // defaults.
+    const schema = Joi.object({
+      mode: Joi.string().valid('full', 'retry').default('full'),
+    });
+    const { value } = joiValidate(schema, req.body || {});
+    const removed = value.mode === 'retry'
+      ? lyricsLrclib.purgeTransient()
+      : lyricsLrclib.purgeAll();
+    res.json({ removed, mode: value.mode });
+  };
+  mstream.post("/api/v1/admin/lyrics/cache/purge", purgeLyricsCache);
+
   mstream.get("/api/v1/admin/users", (req, res) => {
     const users = db.getAllUsers();
     const result = {};
@@ -1096,7 +1481,10 @@ export function setup(mstream) {
         // Only consulted by request handlers when
         // config.torrent.enabledFor === 'whitelist'; in 'all' mode this
         // is informational only.
-        allowTorrent: user.allow_torrent === 1
+        allowTorrent: user.allow_torrent === 1,
+        // V74: the same, for discovery plug-in jobs
+        // (config.discoveryJobs.enabledFor === 'whitelist').
+        allowDiscoveryJobs: user.allow_discovery_jobs === 1
       };
     }
     res.json(result);
@@ -1113,15 +1501,21 @@ export function setup(mstream) {
       // direct-API bypass. vpaths are URL path segments, so slug-only.
       vpath: Joi.string().pattern(/^[a-zA-Z0-9-]+$/).required(),
       autoAccess: Joi.boolean().default(false),
-      isAudioBooks: Joi.boolean().default(false)
+      isAudioBooks: Joi.boolean().default(false),
+      // Set at creation rather than via the follow-symlinks route so the
+      // FIRST scan (queued right below) already honors it — a post-add
+      // flag write races that scan and loses.
+      followSymlinks: Joi.boolean().default(false)
     });
     const input = joiValidate(schema, req.body);
+    const directory = await resolveLibraryDirectory(input.value.directory);
 
     await admin.addDirectory(
-      input.value.directory,
+      directory,
       input.value.vpath,
       input.value.autoAccess,
       input.value.isAudioBooks,
+      input.value.followSymlinks,
       mstream);
     res.json({});
 
@@ -1169,12 +1563,6 @@ export function setup(mstream) {
       // the gate in server-playback.js, everyone else must be granted
       // explicitly via the admin panel.
       allowServerAudio: Joi.boolean().optional().default(false),
-      // Optional opt-in Subsonic-specific password (V35). When provided,
-      // it's stored AES-encrypted alongside the PBKDF2 main password.
-      // Without it, the user can still log in via Subsonic apiKey or
-      // by setting a Subsonic password later via the mobile-clients
-      // panel; only token-auth Subsonic clients require it.
-      subsonicPassword: Joi.string().min(1).optional(),
     });
     const input = joiValidate(schema, req.body);
 
@@ -1187,26 +1575,6 @@ export function setup(mstream) {
       input.value.allowUpload,
       input.value.allowServerAudio
     );
-    if (input.value.subsonicPassword) {
-      await admin.setSubsonicPassword(input.value.username, input.value.subsonicPassword);
-    }
-    res.json({});
-  });
-
-  // Update an existing user's Subsonic password (admin-side; the
-  // user-side equivalent is PUT /api/v1/user/subsonic-password).
-  // Admin can already change the main PBKDF2 password via the sibling
-  // POST /api/v1/admin/users/password — exposing the same capability
-  // for the Subsonic-specific column is consistent and avoids forcing
-  // admins through an "ask the user to set their own" loop. Pass
-  // `password: null` to clear the column.
-  mstream.post("/api/v1/admin/users/subsonic-password", async (req, res) => {
-    const schema = Joi.object({
-      username: Joi.string().required(),
-      password: Joi.string().min(1).allow(null).required(),
-    });
-    joiValidate(schema, req.body);
-    await admin.setSubsonicPassword(req.body.username, req.body.password);
     res.json({});
   });
 
@@ -1286,21 +1654,26 @@ export function setup(mstream) {
       admin: Joi.boolean().required(),
       allowMkdir: Joi.boolean().required(),
       allowUpload: Joi.boolean().required(),
-      allowFileModify: Joi.boolean().optional().default(true),
+      // Left out, the user keeps what they have (editUserAccess). The web
+      // admin panel has no box for it and does not send it; a default of
+      // true here turned it back on at every save there.
+      allowFileModify: Joi.boolean().optional(),
       // Opt-in per user. A PATCH that doesn't name allowServerAudio
       // leaves the user without access — clients that want to update
       // only one field must read the current value first and echo it.
       allowServerAudio: Joi.boolean().optional().default(false)
     });
-    joiValidate(schema, req.body);
+    // The validated values, not req.body: Joi takes "false" as false, and
+    // the raw string would be read as true.
+    const { value } = joiValidate(schema, req.body);
 
     await admin.editUserAccess(
-      req.body.username,
-      req.body.admin,
-      req.body.allowMkdir,
-      req.body.allowUpload,
-      req.body.allowFileModify,
-      req.body.allowServerAudio
+      value.username,
+      value.admin,
+      value.allowMkdir,
+      value.allowUpload,
+      value.allowFileModify,
+      value.allowServerAudio
     );
     res.json({});
   });
@@ -1319,12 +1692,16 @@ export function setup(mstream) {
       storage: config.program.storage,
       maxRequestSize: config.program.maxRequestSize,
       downloadSizeLimit: config.program.downloadSizeLimit,
+      // Per-plug-in enablement (src/discovery-plugins/); the registry's
+      // full listing, including disabled ones, is what an admin panel edits.
+      discoveryPlugins: config.program.discoveryPlugins,
+      // The job runner's gate and caps (acquire / hand-off plug-ins).
+      discoveryJobs: config.program.discoveryJobs,
       autoBootServerAudio: config.program.autoBootServerAudio,
       rustPlayerPort: config.program.rustPlayerPort,
       dbSynchronous: config.program.db?.synchronous || 'FULL',
       dbCacheSizeMb: config.program.db?.cacheSizeMb || 64,
       compression: config.program.compression?.mode || 'none',
-      ui: config.program.ui || 'default',
       adminAccess: config.program.adminAccess,
       trustProxy: config.program.trustProxy
     });
@@ -1410,14 +1787,125 @@ export function setup(mstream) {
     res.json({});
   });
 
-  mstream.post("/api/v1/admin/config/ui", async (req, res) => {
+  // Switch one discovery plug-in on or off. Live — the registry reads
+  // config.program per call — so the next /api/v1/discovery/plugins and the
+  // ping flag reflect it at once. The name must be a registered plug-in:
+  // config.json never grows an entry the code doesn't know.
+  //
+  // `settings` edits the plug-in's own config (the download format, the
+  // iTunes storefront): only the keys the plug-in declares as
+  // `adminSettings`, checked with the schema the config file is held to,
+  // applied live. A refusal names the field, so the panel can show it under
+  // the right input. An executable path (yt-dlp's `binary`) is never one of
+  // those keys: it stays a config-file setting.
+  mstream.post("/api/v1/admin/config/discovery-plugins", async (req, res) => {
     const schema = Joi.object({
-      // Keep this list in sync with state/config.js `ui` validator.
-      ui: Joi.string().valid('default', 'velvet', 'subsonic').required()
+      name: Joi.string().pattern(/^[a-z0-9][a-z0-9-]{0,31}$/).required(),
+      enabled: Joi.boolean().strict().optional(),
+      settings: Joi.object().unknown(true).optional(),
+    }).or('enabled', 'settings');
+    joiValidate(schema, req.body);
+    const { name, enabled, settings } = req.body;
+    if (!discoveryPlugins.getPlugin(name)) {
+      throw new WebError(`unknown discovery plug-in: ${name}`, 400);
+    }
+
+    if (settings !== undefined) {
+      const checked = checkedPluginSettings(name, settings);
+      await admin.editDiscoveryPluginSettings(name, checked);
+      // What the last probe saw may no longer be true.
+      discoveryPlugins.forgetProbe(name);
+    }
+    if (enabled !== undefined) {
+      await admin.editDiscoveryPlugin(name, enabled);
+      // The daily yt-dlp check lives with the youtube plug-in: armed when
+      // it is switched on here (the boot path arms it only for a plug-in
+      // that is on at boot), disarmed when it is switched off.
+      if (name === 'youtube') {
+        if (enabled) { ytDlpBootstrap.startAutoUpdate(); } else { ytDlpBootstrap.stopAutoUpdate(); }
+      }
+    }
+    await discoveryPlugins.refreshProbes();
+    res.json({ plugins: adminPluginRows() });
+  });
+
+  // Everything the admin panel's Discovery Plugins view shows, in one answer:
+  // every registered plug-in (on or off, with why it cannot run and its
+  // editable settings), the job runner's gate and load, and what the
+  // plug-ins have brought into the libraries, counted by plug-in (the
+  // Downloads tab's tiles; its list is GET /api/v1/discovery/downloads?all=1).
+  mstream.get("/api/v1/admin/discovery-plugins/status", async (req, res) => {
+    await discoveryPlugins.refreshProbes();
+    const jobsDb = await import('../db/discovery-plugin-jobs.js');
+    const downloadsDb = await import('../db/plugin-downloads.js');
+    const jobsCfg = config.program.discoveryJobs || {};
+    res.json({
+      plugins: adminPluginRows(),
+      jobs: {
+        enabledFor: jobsCfg.enabledFor,
+        maxConcurrent: jobsCfg.maxConcurrent,
+        maxQueuedPerUser: jobsCfg.maxQueuedPerUser,
+        maxFolderSongs: jobsCfg.maxFolderSongs,
+        retentionDays: jobsCfg.retentionDays,
+        ...jobsDb.countLive(),
+      },
+      downloads: downloadsDb.summary(),
+    });
+  });
+
+  // Run one plug-in's availability probe NOW: the panel's "check again"
+  // (no `settings` — the answer replaces the cached one, so the user listing
+  // follows at once) and its settings modal's Test (`settings` = unsaved
+  // values to try; a dry run that leaves the cache and the config alone).
+  mstream.post("/api/v1/admin/discovery-plugins/probe", async (req, res) => {
+    const schema = Joi.object({
+      name: Joi.string().pattern(/^[a-z0-9][a-z0-9-]{0,31}$/).required(),
+      settings: Joi.object().unknown(true).optional(),
     });
     joiValidate(schema, req.body);
+    const { name, settings } = req.body;
+    if (!discoveryPlugins.getPlugin(name)) {
+      throw new WebError(`unknown discovery plug-in: ${name}`, 400);
+    }
+    const tried = settings === undefined ? undefined : checkedPluginSettings(name, settings);
+    const result = await discoveryPlugins.probePlugin(name, { settings: tried });
+    res.json({ name, available: result.ok, reason: result.ok ? null : result.reason, detail: result.detail, dryRun: tried !== undefined });
+  });
 
-    await admin.editUI(req.body.ui);
+  // The discovery plug-in JOB runner's knobs (acquire / hand-off plug-ins):
+  // the acquisition gate, the concurrency cap and how long finished job rows
+  // are kept. Live — the gate is read per request, the cap per tick, the
+  // clock by the next retention pass. Partial bodies patch what they name.
+  mstream.post("/api/v1/admin/config/discovery-jobs", async (req, res) => {
+    const schema = Joi.object({
+      enabledFor: Joi.string().valid('all', 'whitelist').optional(),
+      maxConcurrent: Joi.number().integer().min(1).max(16).optional(),
+      maxQueuedPerUser: Joi.number().integer().min(1).max(500).optional(),
+      maxFolderSongs: Joi.number().integer().min(1).max(100000).optional(),
+      retentionDays: Joi.number().integer().min(1).max(3650).optional(),
+    }).min(1);
+    const { value } = joiValidate(schema, req.body || {});
+    await admin.editDiscoveryJobs(value);
+    res.json({ discoveryJobs: config.program.discoveryJobs });
+  });
+
+  // Run the discovery retention pass now (src/discovery-plugins/retention.js):
+  // finished job rows past discoveryJobs.retentionDays, and staging folders
+  // a crash left behind. The same pass the server runs on its own schedule.
+  mstream.post("/api/v1/admin/discovery-jobs/sweep", async (req, res) => {
+    const retention = await import('../discovery-plugins/retention.js');
+    res.json(await retention.sweep());
+  });
+
+  // Per-user half of the acquisition gate (whitelist mode), the same shape
+  // as /api/v1/admin/users/torrent-access.
+  mstream.post("/api/v1/admin/users/discovery-jobs-access", async (req, res) => {
+    const schema = Joi.object({
+      username: Joi.string().required(),
+      allowDiscoveryJobs: Joi.boolean().required(),
+    });
+    const { value } = joiValidate(schema, req.body || {});
+    await admin.editUserAllowDiscoveryJobs(value.username, value.allowDiscoveryJobs);
     res.json({});
   });
 
@@ -1513,12 +2001,11 @@ export function setup(mstream) {
 
     await admin.editAutoBootServerAudio(req.body.autoBootServerAudio);
 
-    // Flag controls Rust preference now. Either way, re-boot server audio so
-    // the active backend matches the new setting:
-    //   true  → kill current backend, boot Rust (with CLI fallback)
-    //   false → kill current backend, boot CLI directly (MPD preferred)
-    killRustPlayer();
-    await bootRustPlayer();
+    // The flag is server audio's on/off switch, applied live: restart()
+    // stops the engine and boots it again only if the flag now says so. It
+    // waits for the old engine to exit first, so a re-enable spawns into a
+    // free port.
+    await serverAudio.restart();
 
     res.json({});
   });
@@ -1534,20 +2021,18 @@ export function setup(mstream) {
   });
 
   mstream.get("/api/v1/admin/server-audio/info", (req, res) => {
-    const active = getActiveBackend();
+    const active = serverAudio.getActiveBackend();
     res.json({
       backend: active.backend,
       player: active.player,
-      detectedCliPlayers: getDetectedCliPlayers(),
+      // Which face answers: 'headless' for the engine this server spawned,
+      // 'desktop' for the open desktop player it adopted, null when none.
+      engine: active.engine,
+      // Whether a missing player binary could be fetched for this platform
+      // (npm/source installs download it on first autoBoot; musl hosts
+      // have no build and report false).
+      binaryFetchable: playerBootstrap.canAutoFetch(),
     });
-  });
-
-  // Re-run the CLI player detection probe. Use this after installing or
-  // removing a player (mpv, vlc, mplayer, or an MPD daemon) without having
-  // to restart the server.
-  mstream.post("/api/v1/admin/server-audio/detect", async (req, res) => {
-    const detected = await refreshDetectedCliPlayers();
-    res.json({ detectedCliPlayers: detected });
   });
 
   mstream.post("/api/v1/admin/config/secret", async (req, res) => {
@@ -1562,9 +2047,36 @@ export function setup(mstream) {
   });
 
   mstream.get("/api/v1/admin/transcode", (req, res) => {
-    const memClone = JSON.parse(JSON.stringify(config.program.transcode));
-    memClone.downloaded = transcode.isDownloaded();
-    res.json(memClone);
+    res.json(transcodeState());
+  });
+
+  // Where ffmpeg lives. Applied live: ffmpeg is resolved again from the new
+  // directory without a soft reboot, and the answer comes back as soon as the
+  // change is saved, usually with `resolving: true`; poll GET above until it
+  // turns false. Any directory is accepted, including one holding a system or
+  // custom build (see the comment on `youtube` in state/config.js for why this
+  // executable location is admin-editable when yt-dlp's `binary` is not).
+  // mStream runs the pair it finds there if it is ffmpeg 6 or newer, and
+  // never deletes or updates binaries it did not install. With no pair it
+  // downloads its own build into the directory; when it cannot use the
+  // directory at all, or that download fails, its default directory stands in
+  // for it. Choosing the default directory stores no setting at all.
+  mstream.post("/api/v1/admin/transcode/ffmpeg-directory", async (req, res) => {
+    const schema = Joi.object({
+      ffmpegDirectory: Joi.string().required()
+    });
+    joiValidate(schema, req.body);
+
+    const { directory, created } = await resolveFfmpegDirectory(req.body.ffmpegDirectory);
+    let changed;
+    try {
+      ({ changed } = await admin.editFfmpegDirectory(directory));
+    } catch (err) {
+      // Nothing was saved: the directories made for it go again.
+      await removeCreatedDirectories(directory, created);
+      throw err;
+    }
+    res.json({ changed, ...transcodeState() });
   });
 
   mstream.post("/api/v1/admin/transcode/default-codec", async (req, res) => {
@@ -1604,6 +2116,50 @@ export function setup(mstream) {
     res.json({});
   });
 
+  // ── Release updates (util/update-check.js) ──────────────────────────────
+  // Status is in-memory state, instant; check hits the release feed and
+  // waits; download kicks staging off and returns - a bundle is minutes on
+  // a slow link, so the card polls GET status instead of hanging a POST.
+
+  mstream.get("/api/v1/admin/update", (req, res) => {
+    res.json(updateCheck.getStatus());
+  });
+
+  mstream.post("/api/v1/admin/update/check", async (req, res) => {
+    res.json(await updateCheck.checkNow(true));
+  });
+
+  mstream.post("/api/v1/admin/update/download", (req, res) => {
+    const r = updateCheck.stageNow();
+    if (r.error) { return res.status(409).json(r); }
+    res.json(r);
+  });
+
+  mstream.post("/api/v1/admin/update/apply", async (req, res) => {
+    const r = await updateCheck.requestApply();
+    if (r.error) { return res.status(409).json(r); }
+    res.json(r);
+  });
+
+  mstream.post("/api/v1/admin/update/settings", async (req, res) => {
+    const schema = Joi.object({
+      check: Joi.boolean(),
+      mode: Joi.string().valid('notify', 'stage', 'auto'),
+      skipVersion: Joi.string().pattern(/^\d+\.\d+\.\d+$/).allow(''),
+      // Operator override for boot-failure holds (the launcher's watchdog
+      // rolled an update back): drop them all and let the next check retry.
+      clearHold: Joi.boolean(),
+    }).or('check', 'mode', 'skipVersion', 'clearHold');
+    joiValidate(schema, req.body);
+
+    if (req.body.check !== undefined) { await admin.editUpdatesCheck(req.body.check); }
+    if (req.body.mode !== undefined) { await admin.editUpdatesMode(req.body.mode); }
+    if (req.body.skipVersion !== undefined) { await admin.editUpdatesSkipVersion(req.body.skipVersion); }
+    if (req.body.clearHold === true) { await updateCheck.clearHolds(); }
+    updateCheck.onSettingsChanged();
+    res.json({});
+  });
+
   // Live-log viewer feed. Returns recent entries from the in-memory ring
   // buffer (logger.js) so the admin panel can poll a tail without touching
   // disk — works even when writeLogs is off. `since` is the highest seq the
@@ -1630,8 +2186,8 @@ export function setup(mstream) {
 
   mstream.get("/api/v1/admin/db/shared", (req, res) => {
     const d = db.getDB();
-    // Reshape raw rows into the shape both admin UIs read: playlistId /
-    // user / expires (see webapp/admin/index.js + webapp/velvet/admin).
+    // Reshape raw rows into the shape the admin UI reads: playlistId /
+    // user / expires (see webapp/admin/index.js).
     // The LokiJS→SQLite migration renamed the columns (share_id,
     // user_id, playlist_json) but this list endpoint kept its
     // pre-migration `SELECT *`, so the UI bound to fields that no longer
@@ -1753,240 +2309,6 @@ export function setup(mstream) {
     setTimeout(() => { dlnaDebouncer = false; }, 2000);
 
     res.json({});
-  });
-
-  // ── Subsonic ────────────────────────────────────────────────────────────
-
-  mstream.get('/api/v1/admin/subsonic', (req, res) => {
-    res.json({
-      mode: config.program.subsonic.mode,
-      port: config.program.subsonic.port,
-    });
-  });
-
-  let subsonicDebouncer = false;
-  mstream.post('/api/v1/admin/subsonic/mode', async (req, res) => {
-    const schema = Joi.object({
-      mode: Joi.string().valid('disabled', 'same-port', 'separate-port').required(),
-      port: Joi.number().integer().min(1).max(65535).optional(),
-    });
-    const input = joiValidate(schema, req.body);
-
-    if (subsonicDebouncer === true) { throw new Error('Debouncer Enabled'); }
-
-    // Guard against breaking the bundled Subsonic UI: if the operator
-    // runs ui='subsonic' and tries to move Subsonic off same-port,
-    // the Refix SPA can no longer reach /rest/*. Return a clear 403
-    // instead of silently breaking the UI — the admin can either
-    // switch the UI first or pick same-port.
-    if (config.program.ui === 'subsonic' && input.value.mode !== 'same-port') {
-      return res.status(403).json({
-        error: "Cannot change Subsonic mode while ui='subsonic': the bundled Refix client " +
-               "requires Subsonic on the same origin. Switch `ui` to 'default' or 'velvet' first.",
-      });
-    }
-
-    await admin.enableSubsonic(input.value.mode, input.value.port);
-
-    subsonicDebouncer = true;
-    setTimeout(() => { subsonicDebouncer = false; }, 2000);
-
-    res.json({});
-  });
-
-  // ── Subsonic admin-panel data endpoints ─────────────────────────────────
-  // Backs the Subsonic admin UI widgets: method-count card, now-playing
-  // strip, jukebox status, token-auth warnings. All admin-only (guarded
-  // by the /api/v1/admin/* middleware at the top of this file).
-
-  // Methods + now-playing snapshot, for the main status card.
-  mstream.get('/api/v1/admin/subsonic/stats', (req, res) => {
-    const methods = listImplementedMethods();
-    const methodStatuses = methodStatusTable();
-    const fullCount = methodStatuses.filter(m => m.status === 'full').length;
-    const stubCount = methodStatuses.length - fullCount;
-    // Join now-playing entries to tracks so the admin UI can render
-    // readable "who's listening to what" rows without re-resolving.
-    const snap = nowPlaying.snapshot();
-    const byUserTrack = snap.map(s => {
-      const row = db.getDB().prepare(`
-        SELECT t.title, ar.name AS artist, al.name AS album
-        FROM tracks t
-        LEFT JOIN artists ar ON ar.id = t.artist_id
-        LEFT JOIN albums  al ON al.id = t.album_id
-        WHERE t.id = ?
-      `).get(s.trackId);
-      return {
-        username:   s.username,
-        trackId:    s.trackId,
-        title:      row?.title || null,
-        artist:     row?.artist || null,
-        album:      row?.album || null,
-        sinceMs:    Date.now() - s.since,
-      };
-    });
-    // V20: lyrics cache stats (LRCLib fallback). Always emitted so
-    // older admin UIs see it; shown only when config.lyrics.lrclib
-    // is true (UI gates the render).
-    const lyricsCfg   = config.program.lyrics || {};
-    const lyricsCache = lyricsLrclib.cacheStats();
-
-    res.json({
-      methodsImplemented: methods.length,
-      methods,
-      // [{name, status: 'full' | 'stub'}] — lets the admin card show
-      // Full vs Stub badges next to each name. Older admin UIs just
-      // look at `methods` and ignore this.
-      methodStatuses,
-      fullCount,
-      stubCount,
-      nowPlaying: byUserTrack,
-      lyrics: {
-        lrclibEnabled:       !!lyricsCfg.lrclib,
-        writeSidecarEnabled: !!lyricsCfg.writeSidecar,
-        cache:               lyricsCache,
-      },
-    });
-  });
-
-  // V20: lyrics-cache management. Admin-only (guarded by the /admin/*
-  // middleware). Two purge modes:
-  //   - full  → drop every row (useful after disabling LRCLib or
-  //             after a big tag-cleanup pass)
-  //   - retry → drop just 'error' + 'pending' rows (shakes loose a
-  //             network-outage window without losing hits)
-  mstream.post('/api/v1/admin/subsonic/lyrics-cache/purge', (req, res) => {
-    // Match the Joi validation style the rest of /admin uses — a
-    // malformed body (extra keys, wrong `mode` string) throws to the
-    // 403 handler rather than silently proceeding with defaults.
-    const schema = Joi.object({
-      mode: Joi.string().valid('full', 'retry').default('full'),
-    });
-    const { value } = joiValidate(schema, req.body || {});
-    const removed = value.mode === 'retry'
-      ? lyricsLrclib.purgeTransient()
-      : lyricsLrclib.purgeAll();
-    res.json({ removed, mode: value.mode });
-  });
-
-  // DEPRECATED: toggles the legacy `lyrics.lrclib` flag, which is now
-  // inert — the reactive LRCLib fetch was removed in favour of the
-  // proactive backfill (see POST /api/v1/admin/lyrics/backfill). Kept so
-  // the older subsonic admin UI's toggle doesn't 404; it just persists
-  // the flag. Does NOT purge the cache (use the purge endpoint for that).
-  mstream.post('/api/v1/admin/subsonic/lyrics-cache/enabled', async (req, res) => {
-    const schema = Joi.object({ enabled: Joi.boolean().required() });
-    const { value } = joiValidate(schema, req.body || {});
-    const loadConfig = await admin.loadFile(config.configFile);
-    loadConfig.lyrics = { ...(loadConfig.lyrics || {}), lrclib: value.enabled };
-    await admin.saveFile(loadConfig, config.configFile);
-    config.program.lyrics = { ...(config.program.lyrics || {}), lrclib: value.enabled };
-    res.json({ enabled: value.enabled });
-  });
-
-  // Toggle the writeSidecar option. Mirrors the lrclib toggle above —
-  // persisted to config.json, flipped in-memory immediately. Has no
-  // effect on already-cached rows (they live in SQLite either way);
-  // only gates future write-through to the filesystem.
-  mstream.post('/api/v1/admin/subsonic/lyrics-cache/write-sidecar', async (req, res) => {
-    const schema = Joi.object({ enabled: Joi.boolean().required() });
-    const { value } = joiValidate(schema, req.body || {});
-    const loadConfig = await admin.loadFile(config.configFile);
-    loadConfig.lyrics = { ...(loadConfig.lyrics || {}), writeSidecar: value.enabled };
-    await admin.saveFile(loadConfig, config.configFile);
-    config.program.lyrics = { ...(config.program.lyrics || {}), writeSidecar: value.enabled };
-    res.json({ writeSidecar: value.enabled });
-  });
-
-  // Ping-the-Subsonic-endpoint probe for the "test connection" button.
-  // Hits our own /rest/ping using an ephemeral internal call so we exercise
-  // the real auth + response path rather than short-circuiting.
-  mstream.get('/api/v1/admin/subsonic/test', async (req, res) => {
-    // Use the HTTP port the Subsonic handler is actually mounted on — same
-    // port when mode=same-port, separate when mode=separate-port.
-    const subMode = config.program.subsonic.mode;
-    if (subMode === 'disabled') {
-      return res.json({ ok: false, reason: 'Subsonic API is disabled' });
-    }
-    const port = subMode === 'separate-port' ? config.program.subsonic.port : config.program.port;
-    const host = config.program.address === '0.0.0.0' ? '127.0.0.1' : config.program.address;
-    try {
-      // Admin user already has a JWT; mint a throwaway API key for this
-      // probe so we don't need to thread the admin's plaintext password.
-      const key = generateApiKey(req.user.id, `admin-probe-${Date.now()}`);
-      const url = `http://${host}:${port}/rest/ping?f=json&apiKey=${encodeURIComponent(key)}`;
-      const start = Date.now();
-      const r = await fetch(url);
-      const body = await r.json();
-      const ms = Date.now() - start;
-      const envelope = body['subsonic-response'];
-      // Revoke the probe key immediately — single-use.
-      db.getDB().prepare('DELETE FROM user_api_keys WHERE key = ?').run(key);
-      res.json({
-        ok:      envelope?.status === 'ok',
-        status:  envelope?.status || 'unknown',
-        version: envelope?.version,
-        serverVersion: envelope?.serverVersion,
-        latencyMs: ms,
-        url,
-      });
-    } catch (err) {
-      res.json({ ok: false, reason: err.message || 'test failed' });
-    }
-  });
-
-  // Live jukebox status (via rust-server-audio). Returns a normalised
-  // envelope so the admin UI can render "not available", "idle",
-  // "playing X" without having to probe multiple endpoints.
-  mstream.get('/api/v1/admin/subsonic/jukebox', async (req, res) => {
-    if (!config.program.autoBootServerAudio) {
-      return res.json({ available: false, reason: 'autoBootServerAudio is disabled' });
-    }
-    try {
-      const { data: status } = await proxyToRust('GET', '/status');
-      const { data: queue } = await proxyToRust('GET', '/queue');
-      res.json({
-        available:   true,
-        playing:     !!status?.playing,
-        paused:      !!status?.paused,
-        position:    status?.position || 0,
-        duration:    status?.duration || 0,
-        volume:      status?.volume ?? 1.0,
-        currentFile: status?.file || '',
-        queueLength: Array.isArray(queue?.queue) ? queue.queue.length : 0,
-        queueIndex:  status?.queue_index ?? 0,
-        shuffle:     !!status?.shuffle,
-        loopMode:    status?.loop_mode || 'none',
-      });
-    } catch (err) {
-      res.json({ available: false, reason: err.message });
-    }
-  });
-
-  // Recent token-auth failures. Real-world Subsonic clients often default
-  // to token auth and get stuck in a "wrong credentials" loop; surfacing
-  // these lets admins see who's affected and act fast.
-  mstream.get('/api/v1/admin/subsonic/token-auth-attempts', (req, res) => {
-    res.json({ attempts: listTokenAuthAttempts() });
-  });
-
-  mstream.delete('/api/v1/admin/subsonic/token-auth-attempts', (req, res) => {
-    clearTokenAuthAttempts();
-    res.json({});
-  });
-
-  // Admin-mints-key-for-another-user. Return value includes the plaintext
-  // key exactly once so the admin can copy-paste it to the end user.
-  mstream.post('/api/v1/admin/subsonic/mint-key', (req, res) => {
-    const schema = Joi.object({
-      username: Joi.string().required(),
-      name:     Joi.string().trim().min(1).max(100).required(),
-    });
-    const { value } = joiValidate(schema, req.body);
-    const user = db.getUserByUsername(value.username);
-    if (!user) { return res.status(404).json({ error: `User '${value.username}' not found` }); }
-    const key = generateApiKey(user.id, value.name);
-    res.json({ key, name: value.name, username: value.username });
   });
 
   // All torrent admin endpoints live in admin-torrent.js — registered

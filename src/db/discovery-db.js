@@ -31,9 +31,10 @@ import crypto from 'crypto';
 import { DatabaseSync } from './sqlite-driver.js';
 import winston from 'winston';
 import * as config from '../state/config.js';
+import { resolveJournalMode, ensureDbFile, setJournalMode } from './journal-mode.js';
 
 // Independent version line — this is NOT mstream.db's SCHEMA_VERSION.
-export const DISCOVERY_SCHEMA_VERSION = 2;
+export const DISCOVERY_SCHEMA_VERSION = 4;
 
 // Contract constants for the embedding column. Declared here (and copied
 // into discovery_meta + every export snapshot) so a consumer never has to
@@ -129,9 +130,54 @@ const SCHEMA_V2 = `
     ON discovery_tracks(model_id, audio_hash) WHERE embedding IS NOT NULL;
 `;
 
+// V3: catalogue fields (2026-09 discovery plug-in groundwork). A network
+// recommendation used to travel as artist+title+duration only, which is not
+// enough to find the recording anywhere else (Soulseek, Deezer/iTunes,
+// Lidarr, MusicBrainz all disambiguate on album / year, and ISRC and the
+// release-group MBID are direct-hit keys). All four are catalogue facts
+// copied from the file's own tags — the same share-safe class as artist and
+// title; no path, hash or listening data. Nullable and ADDITIVE on purpose:
+// the export snapshot keeps its format version so older peers still read
+// newer snapshots (discovery-export.js), and older discovery.db rows are
+// filled in place by fillCatalogueFieldsFromLibrary() below.
+//
+// The partial index is what keeps the fill cheap to *detect*: task-queue's
+// enqueue pre-check and the worker's fill gate both probe "is any row still
+// unfilled?" through it instead of walking the table's blob-laden pages,
+// and it shrinks to nothing once the fill has run.
+const SCHEMA_V3 = `
+  ALTER TABLE discovery_tracks ADD COLUMN album TEXT;
+  ALTER TABLE discovery_tracks ADD COLUMN year INTEGER;
+  ALTER TABLE discovery_tracks ADD COLUMN isrc TEXT;
+  ALTER TABLE discovery_tracks ADD COLUMN release_group_mbid TEXT;
+  CREATE INDEX IF NOT EXISTS idx_discovery_tracks_album_null
+    ON discovery_tracks(audio_hash) WHERE album IS NULL;
+`;
+
+// V4: mood heads (2026-10). The embedder's mood/character heads score each
+// track on a fixed set of traits (discovery-features-lib.js, spec.moods).
+// INTERNAL columns — the export allowlist carries only the coarse
+// `danceability` + `mood_tags` that were in the format from the start:
+//   mood_scores   JSON object, every head's 0–1 score
+//   mood_version  the head set that produced them (spec.moods.version), so
+//                 the worker re-analyses embedded rows whose pin is missing
+//                 or old — once — the way model_id drives a model swap
+// The V2 covering index gains mood_version so the enqueue pre-check and the
+// status counts stay index-only when they ask "current model AND current
+// moods?"; the old index is its prefix, so it goes.
+const SCHEMA_V4 = `
+  ALTER TABLE discovery_tracks ADD COLUMN mood_scores TEXT;
+  ALTER TABLE discovery_tracks ADD COLUMN mood_version TEXT;
+  DROP INDEX IF EXISTS idx_discovery_tracks_embedded_model;
+  CREATE INDEX IF NOT EXISTS idx_discovery_tracks_embedded_model_mood
+    ON discovery_tracks(model_id, audio_hash, mood_version) WHERE embedding IS NOT NULL;
+`;
+
 const MIGRATIONS = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
+  { version: 3, sql: SCHEMA_V3 },
+  { version: 4, sql: SCHEMA_V4 },
 ];
 
 export function discoveryDbPath() {
@@ -148,21 +194,28 @@ export function getDiscoveryDb() {
 }
 
 // Idempotent open + migrate. Mirrors manager.js initDB(): WAL for
-// concurrent reader/writer friendliness, busy_timeout so a future forked
-// worker holding a write lock doesn't turn admin reads into instant
-// SQLITE_BUSY errors.
+// concurrent reader/writer friendliness (or the rollback journal
+// journal-mode.js picks where file locks can't keep processes apart),
+// busy_timeout so a forked worker holding a write lock doesn't turn admin
+// reads into instant SQLITE_BUSY errors.
 //
 // `dbPath` is optional — the server passes nothing (config-derived path);
-// an explicit path is for callers with no config state (the future forked
-// embedding worker, which receives paths via its JSON payload, and tests).
+// an explicit path is for callers with no config state (the forked workers,
+// which receive paths via their JSON payload, and tests). Only the server
+// sets the journal mode, like initDB(): the workers inherit it from the
+// database header.
 export function initDiscoveryDb(dbPath) {
   if (db) { return db; }
 
   openedPath = dbPath || discoveryDbPath();
+  ensureDbFile(openedPath);
   db = new DatabaseSync(openedPath);
   try {
-    db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA busy_timeout = 5000');
+    if (!dbPath) {
+      setJournalMode(db, resolveJournalMode(config.program.storage.dbDirectory,
+        { override: config.program.db?.journalMode }), openedPath);
+    }
     runMigrations();
     seedMeta();
   } catch (err) {
@@ -178,10 +231,55 @@ export function initDiscoveryDb(dbPath) {
 // collection is off: reuse the open handle, else open a DB that already
 // exists on disk, else null — deliberately does NOT create a fresh file,
 // so hitting an export endpoint never silently enables the feature.
+//
+// A file this build cannot open — created by a newer mStream (the downgrade
+// case), or any open/migration failure — reads as ABSENT here rather than
+// throwing. Every caller already treats null as "discovery is off" and
+// answers with its own clean 403/404; a throw instead escaped as a 500 from
+// every discovery route on a downgraded install (2026-09-14 compat smoke).
+// Boot logs the full reason once (server.js); this warns once per distinct
+// cause so a burst of requests can't turn it into log spam, and retries on
+// every call because the condition clears the moment the operator upgrades
+// or replaces the file.
+let lastOpenFailure = null;
 export function openDiscoveryDbIfExists() {
   if (db) { return db; }
-  if (fs.existsSync(discoveryDbPath())) { return initDiscoveryDb(); }
-  return null;
+  if (!fs.existsSync(discoveryDbPath())) { return null; }
+  try {
+    return initDiscoveryDb();
+  } catch (err) {
+    if (lastOpenFailure !== err.message) {
+      lastOpenFailure = err.message;
+      winston.warn(`discovery DB unavailable — treating it as absent until it can be opened: ${err.message}`);
+    }
+    return null;
+  }
+}
+
+// Boot with collection off: the server leaves discovery.db closed, but a
+// worker can still open an existing file (acoustid does whenever it exists)
+// and inherit its mode. Where this directory needs the DELETE fallback, put
+// an existing file in it now, while the server is its only user — a worker
+// holding it open in WAL later would refuse the switch. WAL needs no such
+// step: the server sets it whenever it opens the file. Best-effort, no
+// migrations: discovery data is optional and must never stop the boot.
+export function settleDiscoveryJournalMode() {
+  if (db) { return; }
+  const p = discoveryDbPath();
+  if (!fs.existsSync(p)) { return; }
+  const mode = resolveJournalMode(config.program.storage.dbDirectory,
+    { override: config.program.db?.journalMode });
+  if (mode !== 'DELETE') { return; }
+  let conn = null;
+  try {
+    conn = new DatabaseSync(p);
+    conn.exec('PRAGMA busy_timeout = 5000');
+    setJournalMode(conn, mode, p);
+  } catch (err) {
+    winston.warn(`discovery DB journal mode not settled: ${err.message}`);
+  } finally {
+    try { conn?.close(); } catch (_err) { /* never opened */ }
+  }
 }
 
 export function closeDiscoveryDb() {
@@ -201,7 +299,18 @@ export function openedDiscoveryDbPath() {
 function runMigrations() {
   const currentVersion = db.prepare('PRAGMA user_version').get().user_version;
 
-  if (currentVersion >= DISCOVERY_SCHEMA_VERSION) {
+  // A discovery db from a newer mStream — the same case manager.js refuses
+  // for mstream.db. Throwing here is the right size of failure for a side
+  // dataset: initDiscoveryDb's caller logs it and leaves discovery off for
+  // this boot, and the music server still comes up.
+  if (currentVersion > DISCOVERY_SCHEMA_VERSION) {
+    throw new Error(
+      `The discovery database was created by a newer mStream: its schema is v${currentVersion}, ` +
+      `this build supports up to v${DISCOVERY_SCHEMA_VERSION}. Upgrade mStream to the version that ` +
+      'created it (or newer); discovery stays off until then.');
+  }
+
+  if (currentVersion === DISCOVERY_SCHEMA_VERSION) {
     winston.info(`Discovery database schema is up to date (v${currentVersion})`);
     return;
   }
@@ -268,6 +377,71 @@ export function bumpRowSeq() {
   return nextUpdateSeq();
 }
 
+// ── V3 catalogue-field fill ─────────────────────────────────────────────────
+//
+// Rows written before schema V3 have album / year / isrc /
+// release_group_mbid = NULL although the library knows them. Nothing else
+// would ever revisit those rows: the embedding worker only selects tracks
+// with no current-model embedding. These two helpers run against the open
+// discovery handle with the LIBRARY DB attached under `libSchema` (the
+// worker attaches it as `lib`, task-queue's pre-check as `precheck_lib`).
+//
+// "Fillable" means album IS NULL here AND the library track has an album
+// row — a file with no album tag can never be filled and must not count,
+// or the pre-check would fork the worker on every drain forever. The
+// canonical-hash join is the UNION ALL id-subquery form (not COALESCE or a
+// flat OR) so both hash indexes on tracks are used; see resolveVisible in
+// src/api/discovery.js for the measured difference.
+function fillableJoin(libSchema) {
+  return `
+    SELECT 1 FROM ${libSchema}.tracks t
+     WHERE t.album_id IS NOT NULL
+       AND t.id IN (
+             SELECT id FROM ${libSchema}.tracks WHERE audio_hash = discovery_tracks.audio_hash
+             UNION ALL
+             SELECT id FROM ${libSchema}.tracks WHERE file_hash = discovery_tracks.audio_hash AND audio_hash IS NULL
+           )`;
+}
+
+export function hasFillableCatalogueRows(libSchema = 'lib') {
+  const row = getDiscoveryDb().prepare(`
+    SELECT 1 FROM discovery_tracks
+     WHERE album IS NULL AND EXISTS (${fillableJoin(libSchema)})
+     LIMIT 1
+  `).get();
+  return !!row;
+}
+
+// Fill every fillable row in one statement. The representative library
+// track is the lowest id among the files sharing the canonical hash — the
+// same choice the embedding worker makes (MIN(t.id)). Bumps row_seq once
+// when anything changed so auto-publish sees a stale snapshot; per-row
+// updated_at is deliberately left alone (nothing about the row's identity
+// or vector moved). Returns the number of rows filled.
+export function fillCatalogueFieldsFromLibrary(libSchema = 'lib') {
+  const ddb = getDiscoveryDb();
+  // Cheap gate through the partial index: the common steady state is "no
+  // unfilled rows", and that must cost one index probe, not a scan.
+  if (!ddb.prepare('SELECT 1 FROM discovery_tracks WHERE album IS NULL LIMIT 1').get()) { return 0; }
+  const changes = ddb.prepare(`
+    UPDATE discovery_tracks
+       SET (album, year, isrc, release_group_mbid) = (
+             SELECT al.name, COALESCE(t.year, al.year), t.isrc, al.mbz_release_group_id
+               FROM ${libSchema}.tracks t
+               JOIN ${libSchema}.albums al ON al.id = t.album_id
+              WHERE t.id IN (
+                      SELECT id FROM ${libSchema}.tracks WHERE audio_hash = discovery_tracks.audio_hash
+                      UNION ALL
+                      SELECT id FROM ${libSchema}.tracks WHERE file_hash = discovery_tracks.audio_hash AND audio_hash IS NULL
+                    )
+              ORDER BY t.id
+              LIMIT 1)
+     WHERE album IS NULL AND EXISTS (${fillableJoin(libSchema)})
+  `).run().changes;
+  if (changes > 0) { bumpRowSeq(); }
+  return changes;
+}
+
 // ── Similarity-index epoch ──────────────────────────────────────────────────
 //
 // row_seq bumps on EVERY row write, which made it a catastrophic cache key
@@ -331,6 +505,14 @@ export function upsertDiscoveryTrack(fields) {
     fields.genreTags ? JSON.stringify(fields.genreTags) : null,
     fields.moodTags ? JSON.stringify(fields.moodTags) : null,
     Date.now(),
+    // V3 catalogue fields.
+    fields.album ?? null,
+    fields.year ?? null,
+    fields.isrc ?? null,
+    fields.releaseGroupMbid ?? null,
+    // V4 mood heads.
+    fields.moodScores ? JSON.stringify(fields.moodScores) : null,
+    fields.moodVersion ?? null,
   ];
 
   getDiscoveryDb().prepare(`
@@ -338,8 +520,9 @@ export function upsertDiscoveryTrack(fields) {
       audio_hash, source_mtime, updated_at, export_id, recording_mbid,
       acoustid_id, artist, title, duration, model_id, model_version,
       embedding, bpm, musical_key, danceability, genre_tags, mood_tags,
-      analyzed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      analyzed_at, album, year, isrc, release_group_mbid,
+      mood_scores, mood_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(audio_hash) DO UPDATE SET
       source_mtime   = excluded.source_mtime,
       updated_at     = excluded.updated_at,
@@ -357,7 +540,13 @@ export function upsertDiscoveryTrack(fields) {
       danceability   = excluded.danceability,
       genre_tags     = excluded.genre_tags,
       mood_tags      = excluded.mood_tags,
-      analyzed_at    = excluded.analyzed_at
+      analyzed_at    = excluded.analyzed_at,
+      album              = excluded.album,
+      year               = excluded.year,
+      isrc               = excluded.isrc,
+      release_group_mbid = excluded.release_group_mbid,
+      mood_scores    = excluded.mood_scores,
+      mood_version   = excluded.mood_version
   `).run(...params);
 }
 

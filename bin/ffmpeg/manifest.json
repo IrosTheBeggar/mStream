@@ -3,39 +3,39 @@
   "schema": 1,
   "btbn": {
     "repo": "BtbN/FFmpeg-Builds",
-    "tag": "autobuild-2026-08-19-19-21"
+    "tag": "autobuild-2026-11-30-12-45"
   },
   "assets": {
     "linux-x64": {
       "source": "btbn",
-      "file": "ffmpeg-N-126217-ge1e325235e-linux64-gpl.tar.xz",
-      "sha256": "c3df9379d32a16f6923681411c97880ee8d45b0bae03a55a6fc8262f2f653ba6",
-      "size": 128000068
+      "file": "ffmpeg-N-129410-g7deb6639f9-linux64-gpl.tar.xz",
+      "sha256": "d6f0959892078e58b7e1c7f90c00a8385c69bbcbfbce7a26f53892523ab972d7",
+      "size": 64746304
     },
     "linux-arm64": {
       "source": "btbn",
-      "file": "ffmpeg-N-126217-ge1e325235e-linuxarm64-gpl.tar.xz",
-      "sha256": "e184dbde7d57d8f1ffa616795d9c4f6f368b211bc9e6fd86b60fea511a21f430",
-      "size": 109603608
+      "file": "ffmpeg-N-129410-g7deb6639f9-linuxarm64-gpl.tar.xz",
+      "sha256": "6845ae01fb79bd25224c27d63a201eff24888c7c59e7e533c6e4ce07da3fa8ea",
+      "size": 54735084
     },
     "win32-x64": {
       "source": "btbn",
-      "file": "ffmpeg-N-126217-ge1e325235e-win64-gpl.zip",
-      "sha256": "fe5a8f090b9fbc77d5e64c7d8b404b8837e05a09663ed9768ba19284cf929b20",
-      "size": 170644098
+      "file": "ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip",
+      "sha256": "18fbb8bf7aea6afd9defd850778e71f5944131b7cab49f5e32931fe8826a3822",
+      "size": 205975192
     },
     "darwin-x64": {
       "source": "martinriedl",
       "files": {
         "ffmpeg": {
-          "path": "download/macos/amd64/1787081194_9.0.1/ffmpeg.zip",
-          "sha256": "5bdead62ff504ab9b447cc72b212c4fb481e3f7de5877d427a51bee8136dda40",
-          "size": 33847553
+          "path": "download/macos/amd64/1795212433_9.1/ffmpeg.zip",
+          "sha256": "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e",
+          "size": 34064287
         },
         "ffprobe": {
-          "path": "download/macos/amd64/1787081194_9.0.1/ffprobe.zip",
-          "sha256": "34511bbcf1988ad2886023bf5ace4f44cf62e6defeb3d194d6f7619e5b061f7f",
-          "size": 33750750
+          "path": "download/macos/amd64/1795212433_9.1/ffprobe.zip",
+          "sha256": "41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad",
+          "size": 33959464
         }
       }
     },
@@ -43,14 +43,14 @@
       "source": "martinriedl",
       "files": {
         "ffmpeg": {
-          "path": "download/macos/arm64/1787073674_9.0.1/ffmpeg.zip",
-          "sha256": "8287a1b2229e05eb41859f073e18e6c52c60a778f2f5e6881070fe51b79407fe",
-          "size": 28447413
+          "path": "download/macos/arm64/1795207104_9.1/ffmpeg.zip",
+          "sha256": "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
+          "size": 28623086
         },
         "ffprobe": {
-          "path": "download/macos/arm64/1787073674_9.0.1/ffprobe.zip",
-          "sha256": "102a26b8940a053298d9929bfaae71e4b6ef65ba5f19a99a88c433108560741a",
-          "size": 28370930
+          "path": "download/macos/arm64/1795207104_9.1/ffprobe.zip",
+          "sha256": "6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd",
+          "size": 28541295
         }
       }
     }

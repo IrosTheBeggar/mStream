@@ -5,9 +5,9 @@
  * and letting newly-found local lyrics win.
  *
  * The exact UPSERT SQL is extracted from src/db/scanner.mjs at runtime so this
- * test can't drift from the scanner. The Rust scanner carries a byte-identical
- * CASE (asserted in CI by the SQL-parity check + the shared schema), so
- * exercising the SQL here covers both scanners.
+ * test can't drift from the scanner. The Rust scanner runs the same statement
+ * text, whitespace aside — scanner-schema-guard.test.mjs compares the two
+ * statements — so exercising the SQL here covers both scanners.
  */
 
 import { test } from 'node:test';
@@ -37,10 +37,14 @@ const COLS = [
   'lyrics_source', 'lyrics_search_text', 'bpm', 'musical_key', 'bpm_source',
   'modified', 'scan_id', 'source',
   'mbz_recording_id', 'mbz_release_track_id', 'isrc', 'mbz_id_source', 'hash_v',
+  // V71 per-track consensus inputs for the album aggregate refresh.
+  'tag_album', 'tag_album_artist', 'tag_compilation',
+  // V73: the ARTIST tag as written.
+  'artist_display',
 ];
 // Columns with NOT NULL and no usable default — bound to a fixed value
 // unless the scenario overrides them.
-const REQUIRED = { library_id: 1, hash_v: 1 };
+const REQUIRED = { library_id: 1, hash_v: 1, tag_compilation: 0 };
 
 function freshDb() {
   const db = new DatabaseSync(':memory:');

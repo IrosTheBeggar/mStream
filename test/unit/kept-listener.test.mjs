@@ -1,5 +1,5 @@
 /**
- * util/kept-listener.js: the separate-port Subsonic/DLNA servers' listener.
+ * util/kept-listener.js: the separate-port DLNA server's listener.
  *
  * Contract: ensure() with an unchanged bind KEEPS the socket (no close, no
  * re-listen — the Windows/Bun inherited-handle reason lives in server.js);
@@ -15,13 +15,9 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import express from 'express';
 import { createKeptListener } from '../../src/util/kept-listener.js';
+import { findFreePort } from '../helpers/free-port.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const freePort = () => new Promise((resolve, reject) => {
-  const s = net.createServer();
-  s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
-  s.on('error', reject);
-});
 async function get(port, path) {
   const r = await fetch(`http://127.0.0.1:${port}${path}`);
   return { status: r.status, text: await r.text() };
@@ -40,7 +36,7 @@ describe('kept listener (real sockets)', () => {
   after(() => { for (const l of listeners) { l.stop(); } });
 
   test('same bind: the app and socket are kept, a changed port recycles', async () => {
-    const port = await freePort();
+    const port = await findFreePort();
     let builds = 0;
     const build = () => { builds++; const app = express(); const gen = builds; app.get('/who', (req, res) => res.send(`gen${gen}`)); return app; };
     const l = createKeptListener('test');
@@ -58,7 +54,7 @@ describe('kept listener (real sockets)', () => {
     assert.equal((await get(port, '/who')).text, 'gen1');
 
     // Port change: recycled onto the new port, old port closed.
-    const port2 = await freePort();
+    const port2 = await findFreePort();
     l.ensure({ port: port2, address: '127.0.0.1', build });
     await waitFor(async () => (await get(port2, '/who')).status === 200);
     assert.equal(builds, 2);

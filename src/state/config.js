@@ -4,9 +4,11 @@ import crypto from 'crypto';
 import Joi from 'joi';
 import winston from 'winston';
 import { appRoot, dataRoot } from '../util/esm-helpers.js';
+import { readJsonFile } from '../util/atomic-json.js';
 import { getTransCodecs, getTransBitrates } from '../api/transcode.js';
 import { CLIENT_TYPE, ENABLED_FOR } from '../torrent/constants.js';
-import { EMBEDDING_MODELS, DEFAULT_EMBEDDING_MODEL } from '../db/discovery-features-lib.js';
+import { EMBEDDING_MODELS, DEFAULT_EMBEDDING_MODEL, RETIRED_EMBEDDING_MODELS }
+  from '../db/discovery-features-lib.js';
 
 // Writable state hangs off dataRoot, not appRoot: they are the same directory
 // unless the app itself is read-only (a translocated/quarantined macOS .app —
@@ -40,13 +42,16 @@ const storageJoi = Joi.object({
   dbDirectory: Joi.string().default(DEFAULT_DB_DIRECTORY),
   logsDirectory: Joi.string().default(path.join(dataRoot, 'save/logs')),
   waveformCacheDirectory: Joi.string().default(path.join(dataRoot, 'waveform-cache')),
-  // Where ML model weights download/cache (currently: the discovery
-  // embedding model, ~18 MB EffNet; CLAP is far larger). Deliberately
-  // OUTSIDE node_modules — transformers.js's default cache lands in there
-  // and every update/reinstall would silently re-download. Defaults next to
-  // dbDirectory (see deriveModelCacheDirectory above).
+  // Where ML model weights download/cache (currently just the discovery
+  // embedding model, ~18 MB EffNet). Deliberately OUTSIDE node_modules: the
+  // ML runtimes default to a cache in there, and every update/reinstall
+  // would silently re-download. Defaults next to dbDirectory (see
+  // deriveModelCacheDirectory above).
   modelCacheDirectory: Joi.string().default((parent) => deriveModelCacheDirectory(parent && parent.dbDirectory)),
 });
+
+// Shared with the admin setter (src/api/admin.js) so the two never drift.
+export const artistSplitExceptionsSchema = Joi.array().items(Joi.string().trim().min(1).max(200)).max(500);
 
 const scanOptions = Joi.object({
   skipImg: Joi.boolean().default(false),
@@ -67,6 +72,14 @@ const scanOptions = Joi.object({
   // (/api/v1/admin/db/params/ignore-dot-*).
   ignoreDotFiles: Joi.boolean().default(false),
   ignoreDotFolders: Joi.boolean().default(false),
+  // Artist names the scanners must never split on the artist delimiters
+  // (" / ", " feat. ", " ft. ", "; " …) when they appear in a single-valued
+  // ARTIST / ALBUMARTIST / COMPOSER … tag. Exact spelling as tagged, applied
+  // in list order (put a longer name before one it contains). Multi-valued
+  // tags are never split anyway. Live: the next scan reads the list; run a
+  // rescan to re-read files already indexed. Both scanners honour it
+  // (src/db/artist-extraction.js, rust-parser split_artist_string).
+  artistSplitExceptions: artistSplitExceptionsSchema.default([]),
   // Filesystem watcher: near-instant targeted scans when library files
   // change (src/util/library-watcher.js). Default OFF (opt-in): change
   // events don't fire on most CIFS/NFS mounts, so the scanInterval loop
@@ -191,10 +204,11 @@ const scanOptions = Joi.object({
   // local recommendation features without ever exposing its library. The
   // pass is CPU-heavy but bounded (discoveryPerRun tracks per batch,
   // re-enqueued while a backlog remains) and downloads its model weights
-  // once (~18 MB EffNet). Where the ML runtime is unavailable (onnxruntime
-  // missing, or a musl system without a working glibc compat layer) the
-  // worker degrades once, loudly, and stops. Set false to skip discovery
-  // collection entirely.
+  // once (~18 MB EffNet). The model runs on ONNX Runtime — native where the
+  // optional onnxruntime-node addon loads, otherwise the WebAssembly build
+  // shipped with mStream (embeddingRuntime below) — so it works on every
+  // install method; only if no runtime loads at all does the worker degrade
+  // once, loudly, and stop. Set false to skip discovery collection entirely.
   collectDiscoveryData: Joi.boolean().default(true),
   // Which embedding engine the discovery pass runs — a key into the model
   // registry in src/db/discovery-features-lib.js. Deliberately swappable:
@@ -208,6 +222,41 @@ const scanOptions = Joi.object({
   // runBudget and re-enqueues while a backlog remains — this just bounds
   // one batch. Mirrors analyzeBpmPerRun.
   discoveryPerRun: Joi.number().integer().min(1).max(10000).default(50),
+  // Which ONNX Runtime build the embedding worker uses (src/db/embedding-
+  // runtime.js). 'auto': the native onnxruntime-node addon where it loads,
+  // else the WebAssembly build shipped with mStream; standalone bundles
+  // always use the WebAssembly build (nothing native ships there). 'native'
+  // / 'wasm' force one and fail instead of falling back — the switch to
+  // flip when diagnosing speed (wasm is a few times slower per track) or a
+  // broken native install. The worker logs the runtime it ended up on.
+  embeddingRuntime: Joi.string().valid('auto', 'native', 'wasm').default('auto'),
+  // Inference threads for the embedding worker, either runtime. Unset = two,
+  // or one on machines with 2 GB of memory or less — enough to keep a
+  // background backfill from monopolising a Pi (native ONNX Runtime would
+  // otherwise take every core). Raise it on a big box that should chew
+  // through its first backfill faster.
+  embeddingThreads: Joi.number().integer().min(1).max(64).optional(),
+  // Run the discovery model's mood heads in the same pass (src/db/discovery-
+  // features-lib.js): danceable, happy, sad, relaxed, aggressive, party,
+  // acoustic and instrumental scores per track, mirrored into track_moods
+  // (src/db/mood-sync.js). Nearly free per track — the heads read the
+  // inference the embedding already runs — but a library embedded before
+  // they existed is re-analysed once to catch up, at the cost of its first
+  // embedding pass. Turning it off stops that and empties track_moods.
+  analyzeMoods: Joi.boolean().default(true),
+  // Feed the discovery model's style predictions (discovery_tracks.
+  // genre_tags) into the real genre tables as track_genres rows with
+  // source='model' (src/db/genre-sync.js) — genre browse / filtering /
+  // Auto-DJ genre mode all start working on untagged libraries. Default
+  // ON; does nothing while collectDiscoveryData is off. The flag exists
+  // for users who want embeddings/network WITHOUT the model touching
+  // their genre vocabulary — turning it off removes the model's links.
+  modelGenres: Joi.boolean().default(true),
+  // Which tracks get model genres. 'all' (default): every analysed track,
+  // next to its tag genres (up to five styles plus their parent genres
+  // each). 'untagged': only tracks whose files carry no genre tag, so a
+  // tagged library's genres stay the user's.
+  modelGenresMode: Joi.string().valid('all', 'untagged').default('all'),
   autoAlbumArt: Joi.boolean().default(true),
   // What the post-scan album-art downloader targets. 'missing' (default):
   // only albums with no cover at all — the fill-in-the-blanks pass.
@@ -254,7 +303,16 @@ const dbOptions = Joi.object({
   // fsync for faster writes and is still crash-safe under WAL (the DB never
   // corrupts), but a hard power loss can lose transactions committed since the
   // most recent WAL checkpoint. Runtime-changeable via the admin API/UI.
+  // Applies under WAL only: on the DELETE journal (journalMode below) the
+  // server always uses FULL, since NORMAL could corrupt there.
   synchronous: Joi.string().valid('FULL', 'NORMAL').default('FULL'),
+  // SQLite journal mode for mstream.db and discovery.db. 'auto' (default)
+  // uses WAL unless, on Linux, the dbDirectory's filesystem can't keep the
+  // server, scanner and workers' locks apart — a Docker Desktop bind mount,
+  // say — and then DELETE (src/db/journal-mode.js; boot logs the reason).
+  // Local Linux filesystems and other platforms aren't checked. 'WAL' or
+  // 'DELETE' skips that check. Applied at boot; every other process follows.
+  journalMode: Joi.string().valid('auto', 'WAL', 'DELETE').default('auto'),
   // SQLite page-cache size for the main server connection, in MEBIBYTES.
   // Applied as `PRAGMA cache_size = -(cacheSizeMb*1024)` — a negative cache_size
   // means "this many KiB of memory" rather than a page count. A larger cache
@@ -322,7 +380,8 @@ const transcodeOptions = Joi.object({
   // directory mStream DOWNLOADS into and auto-updates, so it has to be
   // writable. Must stay in step with BUNDLED_FFMPEG_DIR in
   // util/ffmpeg-bootstrap.js, which compares against it to tell "the install we
-  // manage" from "a custom directory the user pointed us at".
+  // manage" from "a custom directory the user pointed us at". The admin panel
+  // changes it live (POST /api/v1/admin/transcode/ffmpeg-directory).
   ffmpegDirectory: Joi.string().default(path.join(dataRoot, 'bin/ffmpeg')),
   defaultCodec: Joi.string().valid(...getTransCodecs()).default('opus'),
   defaultBitrate: Joi.string().valid(...getTransBitrates()).default('96k'),
@@ -332,7 +391,47 @@ const transcodeOptions = Joi.object({
   // operator action. Set false to freeze the current binary even across pin
   // changes — useful when a build regresses, or for air-gapped / reproducible
   // installs. No effect when running off system ffmpeg (managed by the OS).
-  autoUpdate: Joi.boolean().default(true)
+  autoUpdate: Joi.boolean().default(true),
+  // How many transcodes flagged `?bulk=1` (one file of a long job — a
+  // library converted onto a portable player's card) may run at once,
+  // server-wide; more wait in a queue (api/transcode.js). Listeners' streams
+  // are never counted or capped.
+  bulkConcurrency: Joi.number().integer().min(1).max(64).default(2),
+});
+
+const updatesOptions = Joi.object({
+  // Daily poll of the release feed (manifest.json on the latest GitHub
+  // release; MSTREAM_RELEASE_BASE overrides it, exactly as for the install
+  // scripts). false = never phone home - the admin "Check now" button still
+  // works, it is only the schedule that stops.
+  check: Joi.boolean().default(true),
+  // notify: report only, download nothing until a human clicks.
+  // stage: background-download the new version - managed installs stage it
+  //   behind $ROOT/current, Windows setup.exe and macOS .pkg installs
+  //   download the verified installer - but applying still takes a restart
+  //   or a click.
+  // auto (default): additionally apply once the server is genuinely idle
+  //   (never a .pkg: Installer.app needs a human, so that one waits for the
+  //   click however idle the server is)
+  //   (no busy connections, no scan, and a quiet window since the last user
+  //   request): under the tray launcher by asking it to restart into the
+  //   staged version; headless by exiting 0 - but only when a supervisor
+  //   that restarts on a clean exit is detectable (pm2, systemd with
+  //   Restart=always/on-success, or MSTREAM_SUPERVISED=1) - otherwise auto
+  //   behaves like stage. Default flipped to auto only after the full
+  //   recovery ladder shipped: the installers' pre-flip --boot-probe
+  //   refusal, and the launcher/headless boot watchdogs that roll a
+  //   crash-at-boot release back and hold it until a fixed release ships -
+  //   a bad release self-heals to the next good one with no operator
+  //   action. A config that pins mode keeps its choice (Joi defaults never
+  //   override an explicit value); .pkg installs stay download-only under
+  //   auto by design (Installer.app needs a human).
+  mode: Joi.string().valid('notify', 'stage', 'auto').default('auto'),
+  // Hold one version back: report it, never stage or apply it. The
+  // companion of a manual rollback (docs/install.md) — without it the next
+  // daily check would silently re-stage the very release the operator just
+  // backed out of. Cleared (set '') to resume normal updates.
+  skipVersion: Joi.string().pattern(/^\d+\.\d+\.\d+$/).allow('').default(''),
 });
 
 const rpnOptions = Joi.object({
@@ -344,16 +443,21 @@ const rpnOptions = Joi.object({
   url: Joi.string().optional()
 });
 
+// Listening stats (Stats API v2). What counts as a play, and how far back a
+// client may report one. Clients send complete plays to POST
+// /api/v1/stats/plays; the server judges each against these, stores the
+// verdict on the row, and only counted plays move play_count. The sweep that
+// prunes raw events past retentionMonths is a separate job; ingest already
+// refuses anything older, so the log's age is bounded from the first row.
+const statsOptions = Joi.object({
+  playThresholdMs: Joi.number().integer().min(0).default(30000),
+  playThresholdFraction: Joi.number().min(0).max(1).default(0.5),
+  retentionMonths: Joi.number().integer().min(0).default(24)
+});
+
 const lastFMOptions = Joi.object({
   apiKey: Joi.string().default('25627de528b6603d6471cd331ac819e0'),
   apiSecret: Joi.string().default('a9df934fc504174d4cb68853d9feb143')
-});
-
-const discogsOptions = Joi.object({
-  enabled: Joi.boolean().default(false),
-  allowArtUpdate: Joi.boolean().default(false),
-  apiKey: Joi.string().allow('').default(''),
-  apiSecret: Joi.string().allow('').default(''),
 });
 
 // Iroh P2P remote-access tunnel. When enabled, mStream binds an Iroh endpoint
@@ -363,7 +467,7 @@ const discogsOptions = Joi.object({
 //   secretKey     — base64 of 32 random bytes; the endpoint's identity. The
 //                   EndpointId (and therefore every issued QR) is derived from
 //                   it, so it's auto-generated once and persisted (like
-//                   `secret`/`subsonicSecret`). Losing it changes the EndpointId
+//                   `secret`). Losing it changes the EndpointId
 //                   and breaks every previously-issued QR/ticket.
 //   connectSecret — base64 shared secret carried inside the QR. The tunnel only
 //                   completes a connection after the client proves knowledge of
@@ -414,6 +518,13 @@ const federationOptions = Joi.object({
   secretKey: Joi.string().optional(),
   serverName: Joi.string().max(64).allow('').default(''),
   limits: federationLimitsOptions.default(federationLimitsOptions.validate({}).value),
+  // The federation-requests inbox: whether OTHER discovery peers may send
+  // this server pairing requests over the DM transport. Opt-in (default
+  // off) — the sidecar's DM handler is fail-closed until the stack pushes
+  // this flag down via setDmAccept. Gates NEW inbound requests only:
+  // replies to this server's own outbound requests always pass (see
+  // pushAcceptPolicy in state/federation-requests.js).
+  acceptRequests: Joi.boolean().default(false),
 });
 
 // The music-discovery P2P layer (p2p-sidecar: iroh-blobs snapshot sharing
@@ -447,7 +558,24 @@ const discoveryP2pOptions = Joi.object({
   // below still applies — the shelf stops at whichever limit hits first.
   autoFetch: Joi.boolean().default(true),
   autoFetchCount: Joi.number().integer().min(0).max(50).default(6),
+  // Auto-fetch only pulls snapshots whose announced embedding model matches
+  // ours — the similarity search reads nothing else, so an incompatible
+  // snapshot is dead weight that still costs disk and a download. Flip on
+  // to opt back in (migration readiness, or seeding the swarm with blobs
+  // you can't search); the manual admin fetch always works regardless.
+  autoFetchIncompatibleModels: Joi.boolean().default(false),
   maxPeerDbStorageMb: Joi.number().integer().min(10).max(100000).default(500),
+  // Sidecar memory watchdog: when the p2p-sidecar's resident set exceeds
+  // this many MB, the mesh-health watch kills it and lets crash recovery
+  // replay the stack — a planned ~6s blip with a loud log line, instead of
+  // the container's OOM killer choosing a victim hours later (the #880
+  // outage: a leaking sidecar quietly out-grew the entire server on a
+  // ~102-hour fuse). A healthy sidecar sits at 20–30MB, so the default is
+  // ~10x headroom. 0 disables the watchdog (rotationDays' 0=off
+  // convention). Deliberately no minimum above that: tests force a breach
+  // by setting it to 1, and an operator picking a too-small ceiling gets a
+  // visible restart-per-watch-tick, not a silent failure.
+  sidecarMaxRssMb: Joi.number().integer().min(0).max(100000).default(256),
   // Rotation: once a full shelf's snapshot has been held this many days,
   // the hourly pass may SWAP it (never just drop it) for a catalog peer we
   // don't hold yet, so network suggestions cycle instead of freezing on
@@ -492,11 +620,6 @@ const dlnaOptions = Joi.object({
   shareUserData: Joi.boolean().default(true),
 });
 
-const subsonicOptions = Joi.object({
-  mode: Joi.string().valid('disabled', 'same-port', 'separate-port').default('disabled'),
-  port: Joi.number().integer().min(1).max(65535).default(3012),
-});
-
 // LAN service discovery. Advertises the API as a `_mstream._tcp` mDNS/DNS-SD
 // service so zero-config clients (the portable mStream player) can find the
 // server without typing an IP. Advertise-only: it exposes metadata, not the
@@ -526,7 +649,7 @@ const discoveryOptions = Joi.object({
 // `transmission` holds the saved RPC credentials for the Transmission
 // backend. Empty `host` means "no credentials saved" (the admin UI
 // shows the login form rather than the status card). Plaintext on
-// purpose — matches the existing pattern for `lastFM`, `discogs`, and
+// purpose — matches the existing pattern for `lastFM` and
 // `rpn.password`; encrypting these would be inconsistent and would
 // require a key-rotation story we don't have. Anyone who can read the
 // config file can also read the .torrent files; threat-modelling the
@@ -567,6 +690,114 @@ const delugeCredsOptions = Joi.object({
   port:     Joi.number().integer().min(1).max(65535).default(8112),
   password: Joi.string().allow('').default(''),
   useHttps: Joi.boolean().default(false),
+});
+
+// Discovery plug-ins — what a user may DO with a recommendation the
+// discovery network surfaced (src/discovery-plugins/). One entry per
+// built-in, declared explicitly: the registry treats a plug-in with no
+// entry as OFF, so a plug-in cannot switch itself on by shipping. `links`
+// (URLs built from the recommendation, no network, no credentials) is the
+// base plug-in and defaults ON; anything that talks to a catalogue or lands
+// files will default OFF and carry its own settings here. Flipped live by
+// POST /api/v1/admin/config/discovery-plugins — no reboot.
+const discoveryPluginsOptions = Joi.object({
+  links: Joi.object({
+    enabled: Joi.boolean().default(true),
+  }).default({ enabled: true }),
+  // 30-second previews. Each sends the recommendation's artist + title (or
+  // ISRC) to the catalogue's public search API — only when a user asks for
+  // that provider's preview, never on menu open — the same services the
+  // album-art downloader already queries by default.
+  deezer: Joi.object({
+    enabled: Joi.boolean().default(true),
+  }).default({ enabled: true }),
+  itunes: Joi.object({
+    enabled: Joi.boolean().default(true),
+    // Storefront for the search (two-letter country code); previews and
+    // store links differ per storefront.
+    country: Joi.string().length(2).uppercase().default('US'),
+  }).default({ enabled: true, country: 'US' }),
+  // Full-length playback of a paired peer's recommendation through this
+  // server's federation stream proxy. Nothing leaves the federation.
+  'federation-play': Joi.object({
+    enabled: Joi.boolean().default(true),
+  }).default({ enabled: true }),
+  // "Add to your collection": copies a paired peer's file into a folder of
+  // the user's own library as a job (through the same stream proxy playback
+  // uses, so the peer's key limits apply). Runs only for accounts that may
+  // upload and may start jobs (discoveryJobs.enabledFor); the destination
+  // is a per-user setting (library · base folder · layout template).
+  'federation-copy': Joi.object({
+    enabled: Joi.boolean().default(true),
+  }).default({ enabled: true }),
+  // "Get it" from YouTube: search, score, download with yt-dlp into the
+  // user's collection destination, the way a peer copy lands (so the same
+  // upload rules apply). Lands files from outside the federation, so OFF by
+  // default; listed only while yt-dlp and ffmpeg are present. `binary` is
+  // also where the Youtube DL route looks for yt-dlp. Its default, `yt-dlp`,
+  // means: the copy on this server's PATH while it is no more than a month
+  // behind the newest release, otherwise a copy mStream downloads itself
+  // (verified against the pins in bin/yt-dlp/manifest.json) and keeps
+  // current with a daily check (src/util/yt-dlp-bootstrap.js). Any other
+  // value — a command name or a path — is used as it is. It is a config-file
+  // setting only — the admin API does not edit an executable path (that
+  // would hand an admin session command execution on the host); a change
+  // needs a restart. The one exception, decided 2026-12-08, is
+  // transcode.ffmpegDirectory (POST /api/v1/admin/transcode/ffmpeg-directory):
+  // the Transcode page lets an admin choose where ffmpeg lives, a folder
+  // holding a system or custom build included. The rule was never airtight
+  // for ffmpeg: an admin session can root a library at the data directory
+  // and upload over the managed bin/ffmpeg pair.
+  // `autoUpdate: false` freezes mStream's own copy at the build it
+  // has (air-gapped hosts, a release that regressed); the server's own copy
+  // is then measured against the pinned release alone.
+  youtube: Joi.object({
+    enabled: Joi.boolean().default(false),
+    binary: Joi.string().min(1).default('yt-dlp'),
+    autoUpdate: Joi.boolean().default(true),
+    codec: Joi.string().valid('mp3', 'm4a', 'aac', 'opus', 'ogg', 'flac', 'wav').default('mp3'),
+    maxFilesizeMb: Joi.number().integer().min(1).max(4096).default(100),
+    searchResults: Joi.number().integer().min(1).max(20).default(8),
+  }).default({ enabled: false, binary: 'yt-dlp', autoUpdate: true, codec: 'mp3', maxFilesizeMb: 100, searchResults: 8 }),
+});
+
+// One plug-in's config schema, for the admin panel's settings editor: the
+// panel validates with the schema the config file is held to, so the two can
+// never disagree. null = a plug-in this build keeps no config for.
+export function discoveryPluginSchema(name) {
+  const known = discoveryPluginsOptions.describe().keys || {};
+  return Object.prototype.hasOwnProperty.call(known, String(name)) ? discoveryPluginsOptions.extract(String(name)) : null;
+}
+
+// The discovery plug-in JOB runner (acquire / hand-off plug-ins —
+// src/discovery-plugins/jobs.js). `enabledFor` is the acquisition gate,
+// mirroring torrent.enabledFor: 'all' lets every user start jobs,
+// 'whitelist' only users with users.allow_discovery_jobs = 1 (V74).
+// Flipped live by POST /api/v1/admin/config/discovery-jobs.
+const discoveryJobsOptions = Joi.object({
+  enabledFor: Joi.string().valid('all', 'whitelist').default('all'),
+  // Jobs in flight at once across every plug-in (each plug-in also caps
+  // itself). Small on purpose: these are catalogue fetches and downloads.
+  maxConcurrent: Joi.number().integer().min(1).max(16).default(2),
+  // One account's share of the queue: jobs queued or running at once. Past
+  // it the job route answers 429 — an artist copy is one job however many
+  // songs it holds, so this is about how many asks, not how much work. The
+  // runner also takes turns between accounts (src/discovery-plugins/jobs.js).
+  maxQueuedPerUser: Joi.number().integer().min(1).max(500).default(20),
+  // The most songs one folder copy from a paired server may take (the
+  // federation-copy plug-in's folder scope): a folder holding more fails
+  // at once with the count, and the user adds its folders one at a time.
+  // One folder job holds the copy slot for as long as it runs, so this is
+  // how long one press may keep the others waiting.
+  maxFolderSongs: Joi.number().integer().min(1).max(100000).default(1000),
+  // Finished rows (done / failed / cancelled) older than this are pruned.
+  retentionDays: Joi.number().integer().min(1).max(3650).default(30),
+  // Where a download is assembled before it enters a library
+  // (src/discovery-plugins/staging.js): one folder per job, removed when the
+  // job ends; a folder a crash left behind goes at the next retention pass.
+  // A config-file setting only — put it on the same drive as the libraries
+  // and the finished file is moved into place, not copied.
+  stagingDir: Joi.string().default(path.join(dataRoot, 'save', 'discover-staging')),
 });
 
 const torrentOptions = Joi.object({
@@ -648,7 +879,7 @@ const schema = Joi.object({
     "opus": true, "m3u": false
   }),
   lastFM: lastFMOptions.default(lastFMOptions.validate({}).value),
-  discogs: discogsOptions.default(discogsOptions.validate({}).value),
+  stats: statsOptions.default(statsOptions.validate({}).value),
   scanOptions: scanOptions.default(scanOptions.validate({}).value),
   noUpload: Joi.boolean().default(false),
   noMkdir: Joi.boolean().default(false),
@@ -670,27 +901,12 @@ const schema = Joi.object({
   lockAdmin: Joi.boolean().default(false),
   adminAccess: adminAccessOptions.default(adminAccessOptions.validate({}).value),
   storage: storageJoi.default(storageJoi.validate({}).value),
-  // 'default'  — mStream's classic UI (webapp/alpha/)
-  // 'velvet'   — mStream's alternative UI (webapp/velvet/)
-  // 'subsonic' — bundled Airsonic Refix (webapp/subsonic/), a third-party
-  //              Subsonic web client pointed at our own /rest/* endpoints.
-  //              Users log in with their mStream username + password;
-  //              every HTTP call from the UI speaks Subsonic.
-  ui: Joi.string().valid('default', 'velvet', 'subsonic').default('default'),
   webAppDirectory: Joi.string().default(path.join(appRoot, 'webapp')),
   rpn: rpnOptions.default(rpnOptions.validate({}).value),
   transcode: transcodeOptions.default(transcodeOptions.validate({}).value),
+  updates: updatesOptions.default(updatesOptions.validate({}).value),
   lyrics: lyricsOptions.default(lyricsOptions.validate({}).value),
   secret: Joi.string().optional(),
-  // Separate secret used to derive the AES-256-GCM key for the
-  // Subsonic-specific password column added in V35. Kept distinct from
-  // `secret` (which signs JWTs) so the two can rotate independently —
-  // rotating the JWT secret invalidates active sessions; rotating the
-  // Subsonic secret invalidates all stored Subsonic passwords (users
-  // would have to re-set them via the mobile-clients panel).
-  // Auto-generated on first boot like `secret`, persisted to the
-  // config file.
-  subsonicSecret: Joi.string().optional(),
   maxRequestSize: Joi.string().pattern(/[0-9]+(KB|MB)/i).default('1MB'),
   // Cap on the total uncompressed size of a bulk zip download
   // (/api/v1/download/*). The source files are summed before any bytes are
@@ -706,11 +922,24 @@ const schema = Joi.object({
   downloadSizeLimit: Joi.string().pattern(/^(0|[0-9]+(\.[0-9]+)?(KB|MB|GB))$/i).default('0'),
   db: dbOptions.default(dbOptions.validate({}).value),
   compression: compressionOptions.default(compressionOptions.validate({}).value),
+  // One-time onboarding marker: the launcher auto-opens the setup wizard
+  // while this is false/absent, and the server's boot log prints the setup
+  // invitation. Written true by util/admin.js markSetupComplete() the moment
+  // the FIRST library or FIRST user lands (and backfilled at boot for
+  // installs that predate the flag — see serveIt). Never unset: deleting
+  // every folder later must not resurrect first-run behavior.
+  setupComplete: Joi.boolean().default(false),
   folders: Joi.object().pattern(
     Joi.string(),
     Joi.object({
       root: Joi.string().required(),
       type: Joi.string().valid('music', 'audio-books').default('music'),
+      // Honored at library creation (the config→SQLite migration), so
+      // the FIRST scan already follows symlinks — config-managed
+      // installs get the same at-birth semantics as the admin API's
+      // followSymlinks parameter. Editable later per library from the
+      // admin Directories page.
+      followSymlinks: Joi.boolean().default(false),
     })
   ).default({}),
   users: Joi.object().pattern(
@@ -733,8 +962,9 @@ const schema = Joi.object({
   iroh: irohOptions.default(irohOptions.validate({}).value),
   federation: federationOptions.default(federationOptions.validate({}).value),
   discoveryP2p: discoveryP2pOptions.default(discoveryP2pOptions.validate({}).value),
+  discoveryPlugins: discoveryPluginsOptions.default(discoveryPluginsOptions.validate({}).value),
+  discoveryJobs: discoveryJobsOptions.default(discoveryJobsOptions.validate({}).value),
   dlna: dlnaOptions.default(dlnaOptions.validate({}).value),
-  subsonic: subsonicOptions.default(subsonicOptions.validate({}).value),
   discovery: discoveryOptions.default(discoveryOptions.validate({}).value),
   torrent: torrentOptions.default(torrentOptions.validate({}).value),
   autoBootServerAudio: Joi.boolean().default(false),
@@ -770,7 +1000,7 @@ export async function setup(configFileArg) {
     await fs.writeFile(configFileArg, JSON.stringify({}), 'utf8');
   }
 
-  const programData = JSON.parse(await fs.readFile(configFileArg, 'utf8'));
+  const programData = await readJsonFile(configFileArg);
   configFile = configFileArg;
 
   // Verify paths are real
@@ -787,19 +1017,64 @@ export async function setup(configFileArg) {
     await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
   }
 
-  // Setup the separate Subsonic-password secret. Kept independent of
-  // `secret` so a JWT-secret rotation doesn't accidentally invalidate
-  // every user's Subsonic password (HKDF derives the AES key from this
-  // secret; rotating it makes existing ciphertexts unreadable).
-  if (!programData.subsonicSecret) {
-    winston.info('Config file does not have subsonicSecret.  Generating a secret and saving');
-    programData.subsonicSecret = await asyncRandom(128);
-    await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
+  // Settings that no longer exist. `ui` picked the web UI back when there
+  // were three of them; the bundled Subsonic client left with the Subsonic
+  // API and the velvet UI was removed (schema V69), so the default UI is the
+  // only one and the key means nothing — whatever its value. The admin panel
+  // wrote `"ui": "default"` into most config files for years, so the plain
+  // value is expected and gets an info line; a retired value ('velvet',
+  // 'subsonic') gets a warning, because that operator's users will see a
+  // different UI than they used to. `discogs` configured the velvet-only
+  // Discogs art lookup. Both keys are inert under allowUnknown; they are
+  // removed from the file and the result persisted, so the note appears
+  // exactly once (the lockAdmin -> adminAccess precedent).
+  {
+    const retired = [];
+    let retiredUi = null;
+    if (programData.ui !== undefined) {
+      retiredUi = programData.ui;
+      retired.push(retiredUi === 'default' ? 'ui' : `ui='${retiredUi}'`);
+      delete programData.ui;
+    }
+    if (programData.discogs !== undefined) { retired.push('discogs'); delete programData.discogs; }
+    if (retired.length > 0) {
+      const msg = `[config] Removing retired setting(s) ${retired.join(', ')} from the config file — `
+        + 'the default web UI is the only UI, and the Discogs art lookup went with the velvet UI.';
+      if (retiredUi !== null && retiredUi !== 'default') { winston.warn(msg); } else { winston.info(msg); }
+      await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
+    }
+  }
+
+  // The Subsonic API, its per-user secrets and the bundled Subsonic web
+  // client were removed (docs/subsonic-deprecation.md). Two leftovers can
+  // sit in an existing config file (the third, ui: 'subsonic', is handled
+  // with the other retired settings above):
+  //   subsonic: {...}  — inert (validation runs with allowUnknown), but an
+  //                      operator who had the API on deserves one clear log
+  //                      line about why their clients stopped connecting.
+  //   subsonicSecret   — key material for the dropped password column;
+  //                      nothing can read those ciphertexts any more.
+  // Both are removed from the file and the result persisted, so the notice
+  // appears exactly once.
+  {
+    const stale = [];
+    if (programData.subsonic !== undefined) {
+      const mode = programData.subsonic && programData.subsonic.mode;
+      stale.push(mode && mode !== 'disabled' ? `subsonic.mode='${mode}'` : 'subsonic');
+      delete programData.subsonic;
+    }
+    if (programData.subsonicSecret !== undefined) { stale.push('subsonicSecret'); delete programData.subsonicSecret; }
+    if (stale.length > 0) {
+      winston.warn(`[config] The Subsonic API was removed in mStream 6.26 (see docs/subsonic-deprecation.md); `
+        + `dropping ${stale.join(', ')} from the config file. Subsonic clients can no longer connect `
+        + 'to this server — the first-party mStream apps are the supported clients.');
+      await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
+    }
   }
 
   // Iroh tunnel identity (secretKey -> stable EndpointId) and the pipe secret
   // (connectSecret). Generated once and persisted up-front — same generate-and-
-  // persist precedent as secret/subsonicSecret/dlna.uuid — so the EndpointId and
+  // persist precedent as secret/dlna.uuid — so the EndpointId and
   // any issued QR stay stable across reboots, and so enabling the feature later
   // from the admin panel doesn't need a key-generation round-trip. secretKey is
   // base64 of exactly 32 bytes (the size Iroh's SecretKey expects).
@@ -824,8 +1099,8 @@ export async function setup(configFileArg) {
   // Back-compat migration for the lockAdmin -> adminAccess rename. A config
   // file that predates adminAccess and had lockAdmin=true meant "admin
   // disabled", which is now adminAccess.mode='none'. Coerce + persist before
-  // validation so the upgrade is sticky (matches the secret/subsonicSecret/
-  // dlna.uuid generate-and-persist precedents in this function). A pre-existing
+  // validation so the upgrade is sticky (matches the secret/dlna.uuid
+  // generate-and-persist precedents in this function). A pre-existing
   // adminAccess always wins; a missing/false lockAdmin needs no migration
   // (adminAccess defaults to mode='all', which is the lockAdmin=false meaning).
   if (programData.adminAccess === undefined && programData.lockAdmin === true) {
@@ -851,6 +1126,25 @@ export async function setup(configFileArg) {
       + 'to silence this notice.');
   }
 
+  // A retired embedding-model id in the config would fail Joi's .valid()
+  // enum and THROW — i.e. an upgrade that silently bricks the server for
+  // anyone who ever tried that model and left the line in. Coerce to the
+  // default and persist, same generate-and-persist shape as the lockAdmin
+  // migration above, so the fix is sticky and the warning appears once.
+  // Vectors already stored under the retired pin are NOT deleted: every row
+  // carries its own (model_id, model_version), so the discovery worker
+  // re-embeds them against the new model on its next pass, exactly as it
+  // does for any deliberate model swap.
+  const retiredModel = programData.scanOptions && programData.scanOptions.discoveryModel;
+  if (retiredModel && Object.hasOwn(RETIRED_EMBEDDING_MODELS, retiredModel)) {
+    winston.warn(`[config] scanOptions.discoveryModel='${retiredModel}' is no longer available — `
+      + `${RETIRED_EMBEDDING_MODELS[retiredModel]}. Falling back to '${DEFAULT_EMBEDDING_MODEL}' `
+      + 'and saving; tracks embedded with the old model will be re-embedded on the next '
+      + 'discovery pass.');
+    programData.scanOptions.discoveryModel = DEFAULT_EMBEDDING_MODEL;
+    await fs.writeFile(configFileArg, JSON.stringify(programData, null, 2), 'utf8');
+  }
+
   program = await schema.validateAsync(programData, { allowUnknown: true });
 
   // Derive the legacy lockAdmin flag from adminAccess.mode. Every existing
@@ -872,28 +1166,10 @@ export async function setup(configFileArg) {
     );
   }
 
-  // Enforce the `ui=subsonic` <-> Subsonic same-port constraint: the
-  // bundled Airsonic Refix SPA is configured to talk to the SAME origin
-  // it was served from (env.js SERVER_URL=""). If Subsonic is disabled
-  // or on a separate port, the SPA loads fine but every /rest/* call
-  // 404s and the user sees a "no server" splash with no indication why.
-  // Auto-coerce to same-port + log a loud warning so the operator sees
-  // what we did.
-  if (program.ui === 'subsonic') {
-    if (program.subsonic.mode !== 'same-port') {
-      winston.warn(
-        `[config] ui='subsonic' requires subsonic.mode='same-port' (had '${program.subsonic.mode}'); ` +
-        `forcing same-port so the bundled Refix client can reach the /rest/* API it was built against. ` +
-        `Set ui='default' or ui='velvet' if you need Subsonic disabled/separate-port.`
-      );
-      program.subsonic.mode = 'same-port';
-    }
-  }
-
   // Persist a stable DLNA UUID so renderers recognise the server across reboots
   if (!program.dlna.uuid) {
     program.dlna.uuid = crypto.randomUUID();
-    const rawConfig = JSON.parse(await fs.readFile(configFileArg, 'utf8'));
+    const rawConfig = await readJsonFile(configFileArg);
     if (!rawConfig.dlna) { rawConfig.dlna = {}; }
     rawConfig.dlna.uuid = program.dlna.uuid;
     await fs.writeFile(configFileArg, JSON.stringify(rawConfig, null, 2), 'utf8');
@@ -910,9 +1186,24 @@ export async function setup(configFileArg) {
     program.storage.albumArtDirectory,
     program.storage.logsDirectory,
     program.storage.waveformCacheDirectory,
-    program.transcode.ffmpegDirectory,
   ]) {
     if (dir) { await fs.mkdir(dir, { recursive: true }); }
+  }
+
+  // The ffmpeg directory is created best-effort too. It can be a drive that
+  // is not mounted this boot, or a directory the admin panel set that has
+  // since gone, and that must not keep the server from starting: the
+  // bootstrap (util/ffmpeg-bootstrap.js) has its own answer for a directory
+  // it cannot use, the default directory standing in for it.
+  try {
+    if (program.transcode.ffmpegDirectory) {
+      await fs.mkdir(program.transcode.ffmpegDirectory, { recursive: true });
+    }
+  } catch (err) {
+    winston.warn(
+      `[config] transcode.ffmpegDirectory '${program.transcode.ffmpegDirectory}' is not creatable `
+      + `(${err.code || err.message}). Until it points at a directory that can be created, ffmpeg `
+      + 'comes from mStream\'s default ffmpeg directory or the system PATH.');
   }
 
   // The model cache is created best-effort, OUTSIDE the fatal loop above: a
@@ -937,7 +1228,7 @@ export async function setup(configFileArg) {
   // pattern as dlna.uuid above.
   if (!program.discovery.mdns.instanceId) {
     program.discovery.mdns.instanceId = crypto.randomUUID();
-    const rawConfig = JSON.parse(await fs.readFile(configFileArg, 'utf8'));
+    const rawConfig = await readJsonFile(configFileArg);
     if (!rawConfig.discovery) { rawConfig.discovery = {}; }
     if (!rawConfig.discovery.mdns) { rawConfig.discovery.mdns = {}; }
     rawConfig.discovery.mdns.instanceId = program.discovery.mdns.instanceId;

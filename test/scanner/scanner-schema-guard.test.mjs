@@ -20,7 +20,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { MIGRATIONS, SCHEMA_VERSION } from '../../src/db/schema.js';
+import { SCHEMA_VERSION, SCANNER_SCHEMA_CONTRACT } from '../../src/db/schema.js';
+import { applyAllMigrations } from '../helpers/apply-migrations.mjs';
 import {
   writeScannerPidfile, clearScannerPidfile, reapOrphanedScanner,
   looksLikeScanner,
@@ -40,10 +41,10 @@ function makeDb(tmp) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
-  for (const m of MIGRATIONS) {
-    db.exec(m.sql);
-    db.exec(`PRAGMA user_version = ${m.version}`);
-  }
+  // Shared helper: runs the per-migration JS hooks the runner runs (V59
+  // recreates fts_tracks in its hook; without it the FTS triggers dangle
+  // and V68's DROP COLUMN refuses the schema).
+  applyAllMigrations(db);
   return { db, dbPath };
 }
 
@@ -227,10 +228,7 @@ describe('stale sweep verify-absence (deleteStaleTracks)', () => {
     const db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode = WAL');
     // Build the world as it was BEFORE the repair migration...
-    for (const m of MIGRATIONS.filter(m => m.version <= 45)) {
-      db.exec(m.sql);
-      db.exec(`PRAGMA user_version = ${m.version}`);
-    }
+    applyAllMigrations(db, { upToVersion: 45 });
     db.prepare("INSERT INTO libraries (id, name, root_path) VALUES (1, 'l', 'x')").run();
     // ...poison it the way old JS scanners did (fractional mtimeMs → REAL)...
     db.exec(`INSERT INTO tracks (filepath, library_id, scan_id, modified, lyrics_sidecar_mtime)
@@ -238,10 +236,7 @@ describe('stale sweep verify-absence (deleteStaleTracks)', () => {
     db.exec(`INSERT INTO tracks (filepath, library_id, scan_id, modified, lyrics_sidecar_mtime)
              VALUES ('healthy.mp3', 1, 's', 1781126455012, NULL)`);
     // ...then apply the rest of the migrations (V46).
-    for (const m of MIGRATIONS.filter(m => m.version > 45)) {
-      db.exec(m.sql);
-      db.exec(`PRAGMA user_version = ${m.version}`);
-    }
+    applyAllMigrations(db, { fromVersion: 45 });
     const rows = db.prepare(
       `SELECT filepath, modified, typeof(modified) AS tm,
               lyrics_sidecar_mtime AS lsm, typeof(lyrics_sidecar_mtime) AS tl
@@ -260,6 +255,12 @@ describe('stale sweep verify-absence (deleteStaleTracks)', () => {
 // visited-realpath set (collectFiles); the Rust scanner gets ancestor-loop
 // detection from walkdir. Neither had a regression test — a removed guard
 // would only show up as a stack overflow in production.
+//
+// The per-test timeout is purely the hang-detector for a regressed guard
+// (which never terminates), so generosity costs nothing. 240s because a
+// HEALTHY run — one scanner child over three tiny files — has blown a 60s
+// budget on a loaded windows-latest runner ("test timed out after
+// 60000ms"): child-process boot under load, not the walk.
 describe('symlink cycle termination (followSymlinks=true)', () => {
   function buildCycleLib(tmp) {
     const lib = path.join(tmp, 'music');
@@ -283,7 +284,7 @@ describe('symlink cycle termination (followSymlinks=true)', () => {
     return lib;
   }
 
-  test('JS scanner terminates and indexes each file exactly once', { timeout: 60000 }, async (t) => {
+  test('JS scanner terminates and indexes each file exactly once', { timeout: 240_000 }, async (t) => {
     const tmp = makeTmp('cycle-js');
     const lib = buildCycleLib(tmp);
     if (lib === null) { t.skip('symlink/junction creation not permitted'); return; }
@@ -306,7 +307,7 @@ describe('symlink cycle termination (followSymlinks=true)', () => {
     assert.strictEqual(new Set(rows).size, 3);
   });
 
-  test('Rust scanner terminates and indexes each file exactly once', { timeout: 60000 }, async (t) => {
+  test('Rust scanner terminates and indexes each file exactly once', { timeout: 240_000 }, async (t) => {
     const ext = process.platform === 'win32' ? '.exe' : '';
     const rustBin = [
       path.resolve(__dirname, `../../rust-parser/target/release/rust-parser${ext}`),
@@ -476,7 +477,7 @@ describe('orphan reaper (scan-pidfile.js)', () => {
     }
   });
 
-  test('live orphaned JS scanner is killed', { timeout: 90000 }, async () => {
+  test('live orphaned JS scanner is killed', { timeout: 150000 }, async () => {
     const tmp = makeTmp('orphan');
     // A real "orphan": a node process running a file named scanner.mjs,
     // which is what the identity check requires before killing a
@@ -484,11 +485,22 @@ describe('orphan reaper (scan-pidfile.js)', () => {
     // is written by hand with a foreign ppid.
     //
     // Timing: reapOrphanedScanner is fully synchronous, and for a js
-    // record on Windows it shells out twice (tasklist ≤5s, then the
-    // PowerShell CIM command-line query ≤30s) — up to ~35s on a loaded
-    // runner before it even decides to kill. Only once it returns can
-    // the event loop deliver the child's exit, so the wait below must be
-    // generous too; the declared timeout has to cover reap + wait.
+    // record on Windows the command-line probe can legitimately blow its
+    // whole budget on a cold, loaded runner (wmic ≤5s, then PowerShell
+    // CIM ≤30s — the 30s cap was itself blown on 2026-08-20 after the 8s
+    // cap fell on 2026-08-04). When that happens the verdict is
+    // 'unknown' and the reaper — BY CONTRACT — keeps the record and
+    // declines to kill: a later boot retries. A single reap call plus a
+    // fixed wait therefore flakes by design pressure, not by bug.
+    //
+    // So model successive boots: reap in a loop. The first attempt
+    // doubles as the WMI/PowerShell warm-up, and a retry against warm
+    // services decides in seconds. The loop still fails if the reaper
+    // never kills what it CAN identify — the behavior under guard — and
+    // the record must be gone once it has. Budget arithmetic for the
+    // declared timeout: worst-case attempt ≈ 40s of shell-out caps
+    // (tasklist 5 + wmic 5 + CIM 30) + 10s wait; new attempts start only
+    // inside the first 90s, so the ceiling is ~140s — 150s covers it.
     const fakeScanner = path.join(tmp, 'scanner.mjs');
     fs.writeFileSync(fakeScanner, 'setInterval(() => {}, 1000);\n');
     const p = child.spawn(process.execPath, [fakeScanner], { stdio: 'ignore' });
@@ -501,9 +513,13 @@ describe('orphan reaper (scan-pidfile.js)', () => {
         marker: fakeScanner,
         startedAt: 'x',
       }));
-      reapOrphanedScanner(tmp);
-      const died = await waitFor(() => p.exitCode !== null || p.signalCode !== null, 45000);
-      assert.ok(died, 'orphaned scanner should be terminated by the reaper');
+      const lastBoot = Date.now() + 90000;
+      let died = false;
+      do {
+        reapOrphanedScanner(tmp);
+        died = await waitFor(() => p.exitCode !== null || p.signalCode !== null, 10000);
+      } while (!died && Date.now() < lastBoot);
+      assert.ok(died, 'orphaned scanner should be terminated by the reaper (retried across simulated boots)');
       assert.ok(!fs.existsSync(path.join(tmp, '.scanner.pid.json')));
     } finally {
       try { p.kill(); } catch (_) { /* already dead */ }
@@ -631,6 +647,8 @@ describe('tracks UPSERT column parity (JS + Rust)', () => {
         `${label}: columns inserted but never refreshed on conflict: ${missing.join(', ')}`);
       const stray = u.setColumns.filter(c => !u.columns.includes(c));
       assert.deepEqual(stray, [], `${label}: SET columns not in the insert list`);
+      const twice = u.setColumns.filter((c, i) => u.setColumns.indexOf(c) !== i);
+      assert.deepEqual(twice, [], `${label}: SET columns matched more than once`);
       assert.equal(u.placeholders.length, u.columns.length,
         `${label}: ${u.columns.length} columns but ${u.placeholders.length} placeholders`);
       assert.ok(!u.columns.includes('created_at'),
@@ -641,5 +659,23 @@ describe('tracks UPSERT column parity (JS + Rust)', () => {
   test('scanner.mjs and main.rs insert the same columns in the same order', () => {
     assert.deepEqual(js.columns, rust.columns);
     assert.deepEqual(js.setColumns, rust.setColumns);
+  });
+
+  // The column lists above say nothing about the preserve CASEs' conditions
+  // (lyrics, art, analysed BPM/key, AcoustID MBIDs) — a Rust CASE with a
+  // different WHEN would pass them. The clobber-guard tests exercise one
+  // statement's semantics; this keeps the other byte-for-byte the same,
+  // modulo indentation.
+  test('scanner.mjs and main.rs run the same UPSERT text (whitespace aside)', () => {
+    const stmt = (file) => fs.readFileSync(path.resolve(__dirname, '../..', file), 'utf8')
+      .match(/INSERT INTO tracks \(filepath[\s\S]*?RETURNING id/)[0].replace(/\s+/g, ' ');
+    assert.equal(stmt('rust-parser/src/main.rs'), stmt('src/db/scanner.mjs'));
+  });
+
+  test('schema.js and main.rs agree on SCANNER_SCHEMA_CONTRACT', () => {
+    const rustContract = Number(fs.readFileSync(
+      path.resolve(__dirname, '../../rust-parser/src/main.rs'), 'utf8')
+      .match(/const SCANNER_SCHEMA_CONTRACT: i64 = (\d+);/)[1]);
+    assert.equal(rustContract, SCANNER_SCHEMA_CONTRACT);
   });
 });

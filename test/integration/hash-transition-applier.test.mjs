@@ -47,8 +47,12 @@ import { cacheFilePath, failedMarkerPath } from '../../src/db/waveform-lib.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// A connection of the test's own to a database the server under test has
+// open. It waits for a lock the way the server's own connections do (5 s):
+// node:sqlite does not wait unless told to, and a write that meets the
+// server's write lock then fails at once with "database is locked".
 function withDb(p, fn) {
-  const db = new DatabaseSync(p);
+  const db = new DatabaseSync(p, { timeout: 5000 });
   try { return fn(db); } finally { db.close(); }
 }
 
@@ -79,7 +83,11 @@ function seedTransitions(mstreamDbPath, hops) {
   withDb(mstreamDbPath, (d) => {
     const ins = d.prepare(
       'INSERT OR REPLACE INTO hash_transitions (old_hash, new_hash) VALUES (?, ?)');
-    d.exec('BEGIN');
+    // IMMEDIATE: the write lock is taken here, where a connection may wait
+    // for it. This transaction writes first, so a plain BEGIN would wait at
+    // the INSERT just the same; one that came to read first would not wait
+    // at all (see transaction() in src/db/manager.js).
+    d.exec('BEGIN IMMEDIATE');
     try {
       for (const [oldHash, newHash] of hops) { ins.run(oldHash, newHash); }
       d.exec('COMMIT');
@@ -101,6 +109,28 @@ async function forceRescanAndDrain(server, mstreamDbPath) {
     await sleep(500);
   }
   assert.fail('hash_transitions did not drain');
+}
+
+// Resolves once the server reports its ffmpeg resolved. GET
+// /api/v1/admin/transcode's `downloaded` is transcode's lockInit, which
+// init() sets only AFTER ensureFfmpeg() has published ffmpegBin() — so it
+// can never read true while the enrichment gates still see no binary.
+// 240 ticks (2 min) is far past the resolution chain's healthy worst case
+// (two version probes, each capped at 10s); running out means ffmpeg is
+// genuinely not resolving, and the message says so instead of the
+// embedding wait later timing out with no reason.
+async function waitForServerFfmpeg(server) {
+  let last = null;
+  for (let i = 0; i < 240; i++) {
+    try {
+      last = await fetch(`${server.baseUrl}/api/v1/admin/transcode`).then((r) => r.json());
+      if (last.downloaded === true) { return; }
+    } catch (err) {
+      last = { fetchError: err.message };
+    }
+    await sleep(500);
+  }
+  assert.fail(`server never resolved ffmpeg (last /api/v1/admin/transcode: ${JSON.stringify(last)})`);
 }
 
 // The anon export id the single-write-path invariant requires after a
@@ -165,6 +195,21 @@ describe('hash-transition applier (discovery ON — live worker)', () => {
     // 'failed' with still no row, means more waiting is pointless — fail
     // NOW with the reason, so the next CI failure names its cause instead
     // of presenting as a mystery timeout.
+    //
+    // ffmpeg FIRST, or the fail-fast misfires. The discovery gate reads
+    // ffmpegBin(), which stays null until the server's ensureFfmpeg() has
+    // finished BOTH version probes (ffmpeg -version, then ffprobe -version).
+    // Those run beside the boot scan, and on a loaded box the two spawns can
+    // outlast the whole scan of this small library. A first exec of a freshly
+    // copied binary alone costs ~0.9s each on macOS. Until then the pass
+    // reports disabled/'no-ffmpeg', which the admin panel shows as "waiting
+    // for ffmpeg", while task-queue's retryWhenFfmpegResolves() holds the
+    // enqueue until resolution. That state is transient, not a verdict, and
+    // the first status poll read it as one (full `npm test` on master
+    // 9116d63b, 2026-11-20). With ffmpeg resolved, every 'disabled' reason
+    // left ('config', 'runtime-unavailable') is terminal, so the fail-fast
+    // below is sound again.
+    await waitForServerFfmpeg(server);
     let seed = null;
     let passState = null;
     for (let i = 0; i < 480 && !seed; i++) {

@@ -35,6 +35,20 @@ export const SUPPORTED_VARS = Object.freeze([
 
 const _SUPPORTED_SET = new Set(SUPPORTED_VARS);
 
+// Variables only SOME callers accept, passed as `extraVars` to the
+// validators. PEER is the paired server a discovery collection copy came
+// from (src/discovery-plugins/plugins/federation-copy.js); SERVERFOLDER the
+// folder the copied song sits in on that server, inside its library — the
+// one variable whose value may be several folders ("Artist/Album"), each
+// made safe on its own (sanitizeFolders). Torrent templates never see
+// either — the admin validator runs with the base set, so an operator
+// cannot save a torrent template that renders an empty segment for every
+// torrent.
+export const EXTRA_VARS = Object.freeze({
+  PEER: 'PEER',
+  SERVERFOLDER: 'SERVERFOLDER',
+});
+
 // Suggested template the admin UI offers as a "use suggested" preset
 // when the operator hasn't typed anything yet. Conservative — works
 // against any metadata that has at least artist + album. Matches the
@@ -69,10 +83,24 @@ export function sanitizeSegment(raw) {
   let s = String(raw);
   // eslint-disable-next-line no-control-regex
   s = s.replace(/[/\\:*?<>|"\x00-\x1f]+/g, '-');
+  // A tag value is not a shell string: a "~" or a "$HOME" in an album name
+  // is a name, but validateResolvedPath refuses both in the rendered path
+  // (they are typos in a TEMPLATE), and a value that reaches it unchanged
+  // fails the copy after the whole file was transferred. Folded here.
+  s = s.replace(/\$\{HOME\}|\$HOME\b|~/g, '-');
   s = s.replace(/\s+/g, ' ');
   s = s.replace(/^[.\s]+|[.\s]+$/g, '');
   if (s.length > _MAX_SEGMENT_LEN) { s = s.slice(0, _MAX_SEGMENT_LEN); }
   return s;
+}
+
+// A value that is a path of folders ({{SERVERFOLDER}}): split on either
+// separator, each segment made safe as sanitizeSegment makes a value, the
+// ones that come out empty dropped ('', '.', '..'), re-joined with '/'. So
+// it may add folders to the rendered path, never climb out of it.
+export function sanitizeFolders(raw) {
+  if (raw == null) { return ''; }
+  return String(raw).split(/[/\\]+/).map((s) => sanitizeSegment(s)).filter(Boolean).join('/');
 }
 
 // Pull the {{VAR}} tokens out of a template string. Returns an
@@ -96,8 +124,13 @@ function _scanTokens(template) {
  * sample-resolve. The caller is expected to follow up with a
  * sample-resolve (`resolveTemplate(template, SAMPLE_METADATA)`) and
  * validate the resolved path via `validateResolvedPath`.
+ *
+ * `extraVars` widens the allowlist for callers whose metadata carries
+ * more than the torrent pipeline's (EXTRA_VARS above); the default is
+ * the base set, so existing callers are unchanged.
  */
-export function validateTemplate(template) {
+export function validateTemplate(template, { extraVars = [] } = {}) {
+  const allowed = extraVars.length ? new Set([...SUPPORTED_VARS, ...extraVars]) : _SUPPORTED_SET;
   if (typeof template !== 'string') {
     return { valid: false, error: 'invalid_type', message: 'Template must be a string' };
   }
@@ -122,10 +155,10 @@ export function validateTemplate(template) {
     return { valid: false, error: 'unbalanced_braces', message: 'Template has stray { or } — variables must use {{NAME}} (double braces)' };
   }
   for (const t of tokens) {
-    if (!_SUPPORTED_SET.has(t.name)) {
+    if (!allowed.has(t.name)) {
       return {
         valid: false, error: 'unknown_variable',
-        message: `Unknown variable ${t.raw}. Supported: ${SUPPORTED_VARS.map(v => '{{' + v + '}}').join(', ')}`,
+        message: `Unknown variable ${t.raw}. Supported: ${[...allowed].map(v => '{{' + v + '}}').join(', ')}`,
       };
     }
   }
@@ -166,8 +199,16 @@ export function validateTemplate(template) {
  * {{YEAR}} collapses `Artist - {{YEAR}}` to `Artist -` (which then
  * trims trailing whitespace) rather than producing `Artist - /Album`
  * with an awkward dangling separator.
+ *
+ * A path longer than _MAX_RESOLVED_LEN is cut to it, as the torrent
+ * pipeline has always had it. `truncate: false` returns it whole instead,
+ * for a caller that refuses an over-long path (validateResolvedPath:
+ * path_too_long) rather than file under a name cut mid-folder — the
+ * discovery collection layout, whose {{SERVERFOLDER}} alone can pass the
+ * cap, and two songs whose paths differ only past it would share the cut
+ * one.
  */
-export function resolveTemplate(template, metadata) {
+export function resolveTemplate(template, metadata, { truncate = true } = {}) {
   if (!template || typeof template !== 'string') {
     return { path: '', missingVars: [] };
   }
@@ -180,6 +221,11 @@ export function resolveTemplate(template, metadata) {
     // ALBUMARTIST falls back to ARTIST when not provided — typical
     // library convention since compilation-album fields are rare.
     ALBUMARTIST: sanitizeSegment(meta.albumartist || meta.artist),
+    // EXTRA_VARS: empty (dropped) unless the caller's metadata carries it.
+    PEER:        sanitizeSegment(meta.peer),
+    // Several folders, each sanitised: inside literal text ("Copy of
+    // {{SERVERFOLDER}}") the value's own folders follow the literal's.
+    SERVERFOLDER: sanitizeFolders(meta.serverfolder),
   };
   const missing = new Set();
   const substituted = template.replace(
@@ -200,7 +246,7 @@ export function resolveTemplate(template, metadata) {
   // the downstream daemon path is built with '/' too).
   const segments = substituted.split(/[/\\]+/).map(s => s.trim()).filter(s => s.length > 0);
   let path = segments.join('/');
-  if (path.length > _MAX_RESOLVED_LEN) { path = path.slice(0, _MAX_RESOLVED_LEN); }
+  if (truncate && path.length > _MAX_RESOLVED_LEN) { path = path.slice(0, _MAX_RESOLVED_LEN); }
   return { path, missingVars: Array.from(missing) };
 }
 
@@ -226,7 +272,8 @@ export function validateResolvedPath(path) {
     return { valid: false, error: 'path_too_long', message: `Resolved path exceeds ${_MAX_RESOLVED_LEN} characters` };
   }
   // Same rules as _validateSubPath / _validateDirectoryName — keep
-  // them in sync. eslint-disable-next-line no-control-regex
+  // them in sync.
+  // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f]/.test(path)) {
     return { valid: false, error: 'invalid_chars', message: 'Resolved path cannot contain control characters' };
   }
@@ -263,15 +310,20 @@ export function validateResolvedPath(path) {
  *   - resolves to a safe non-empty path under SAMPLE_METADATA
  *
  * Returns `{ valid: true, sample: <resolved path> }` on success or
- * `{ valid: false, error, message }` otherwise.
+ * `{ valid: false, error, message }` otherwise. `extraVars` and
+ * `sampleMetadata` let a caller with a wider variable set (EXTRA_VARS)
+ * validate against its own sample. `truncate: false` checks the sample
+ * whole, for a caller whose render refuses a path past the cap rather
+ * than cutting it — a template whose sample alone passes the cap could
+ * otherwise be saved and then refused by every render.
  */
-export function validateForSave(template) {
-  const synt = validateTemplate(template);
+export function validateForSave(template, { extraVars = [], sampleMetadata = SAMPLE_METADATA, truncate = true } = {}) {
+  const synt = validateTemplate(template, { extraVars });
   if (!synt.valid) { return synt; }
   if (synt.empty) {
     return { valid: false, error: 'empty_template', message: 'Template is required. Leave the field blank in the UI to remove the template.' };
   }
-  const { path: sample } = resolveTemplate(template, SAMPLE_METADATA);
+  const { path: sample } = resolveTemplate(template, sampleMetadata, { truncate });
   const pathCheck = validateResolvedPath(sample);
   if (!pathCheck.valid) { return pathCheck; }
   return { valid: true, sample };

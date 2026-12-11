@@ -43,10 +43,97 @@ mirrors). Older versions are kept beside `current` for rollback — once mStream
 is no longer running from one, delete it whenever you like.
 
 Re-running to upgrade re-points the app-menu / Start Menu entry and the
-login item at the new version, but never stops a running mStream: Quit it
-from the tray icon and start it again to switch. A copy you extracted by hand
-somewhere else (or run with `--portable`) is left untouched — the script only
-manages its own folder.
+login item at the new version — and if the tray app is running from a copy
+the script manages, it restarts itself into the new version within a
+minute (the script only asks; the tray performs its usual graceful stop
+and takeover — set `MSTREAM_NO_RELAUNCH=1` to leave it on the old version
+until you restart it yourself). The macOS `.pkg` and Windows `setup.exe`
+do the equivalent themselves, and the `.pkg` also starts mStream when it
+wasn't running: an upgrade over an app you quit comes back quietly in the
+menu bar, and the app's very first start (for a user who has never run
+it, even one whose data folder `install.sh` or a bare `mstream-server`
+already made) turns the login item on and, while nothing is set up yet,
+opens the setup wizard. It starts it for the user signed in at the screen, so an
+install with nobody signed in (an MDM push, or `sudo installer` over SSH
+at the login window) leaves it for the login item or your next open. What
+is never touched: a headless `mstream-server` you started (any installer
+only ever tells you about it, and the `.pkg` won't start the app while
+something already listens on the port the app's server would take; a
+server on its own config and port doesn't hold it back), and a copy you
+extracted by hand somewhere else (or run with `--portable`) — the script
+only manages its own folder.
+
+## Automatic updates
+
+mStream checks the release feed once a day (plus once shortly after boot)
+and, by default, **updates itself**: new versions download in the
+background, stage beside the running one behind `current`, and apply on
+their own once the server is genuinely idle — nothing streaming, no scan
+running, and a quiet stretch (about ten minutes) since the last request,
+so a restart never lands under someone actively browsing. Under the tray
+app the restart is seamless; a `.pkg` install downloads the verified
+installer and waits for your click (Installer.app needs a human): the
+tray's update item and the admin panel open it. The admin panel's About
+page shows the state and holds the controls:
+
+- `updates.mode` — `auto` (the default, described above), `stage`
+  (download and stage only; applying takes a restart or a click — the
+  previous default), or `notify` (report only, download nothing). A mode
+  set in the config stays exactly as set — the default only fills the
+  blank. On a headless install, `auto` applies by exiting with code 0 so
+  the process supervisor's restart lands on the new version — but only
+  when a supervisor that restarts on a clean exit is actually detectable:
+  pm2, or systemd with `Restart=always`/`on-success` (the default
+  `Restart=no` and `on-failure` don't restart an exit 0, so they don't
+  count). For supervisors mStream can't see — a docker `--restart` policy,
+  runit, your own wrapper loop — set `MSTREAM_SUPERVISED=1`. With nothing
+  detected, `auto` behaves like `stage` and says so in the log and the
+  admin panel: exiting would be an outage, not an apply.
+- `updates.check` — set `false` and mStream never phones home; the admin
+  panel's "check now" button still works on demand.
+
+Auto became the default only once the whole recovery ladder was in place:
+a release is sha256-verified and boot-probed **before** it can take over a
+working install, and one that still crashes at first boot is rolled back
+and held automatically — by the tray app on desktops, by the server binary
+itself headless — until a newer release ships. A bad release followed by a
+fixed one heals end to end with no operator action.
+
+The check and the downloads honor `MSTREAM_RELEASE_BASE` for mirrors, verify
+every download against the release's `manifest.json` sha256s, and only ever
+stage into layouts the installer owns: package-manager installs (deb/rpm,
+the macOS `.pkg`), Docker, npm, and hand-extracted copies are told about
+updates but never touched (a `.pkg` install gets the verified installer
+downloaded beside your data; only Installer.app installs it). Before
+switching an install to a freshly extracted version, the installers probe it
+twice: `-V` (does the binary run here at all) and `--boot-probe` (would it
+actually *boot* — the new build loads its module graph, runs your existing
+config through its schema, and opens the database read-only, all without
+writing anything). A version that fails either probe never takes over a
+working install: the stage fails loudly and the next release retries.
+
+If an applied update crashes before it ever serves, the desktop launcher's
+**boot watchdog** rolls it back on its own: after a failed retry it
+re-points `current` at the previous version (kept on disk for exactly this),
+restores the `~/Applications` copy on macOS, relaunches, and records the
+failed version in `update-hold.json` so the daily check doesn't re-stage it.
+The admin panel shows the held version; the hold clears automatically the
+moment a release newer than it ships (or by hand via the panel's
+"clear hold & retry"). Headless installs have their own watchdog built into
+the server binary itself: it counts boot attempts before any of the work
+that can crash, and on the third failed boot of the version `current` is
+committed to, it rolls `current` back, records the hold, and hands that
+very invocation over to the previous version's binary — no supervisor
+required (set `MSTREAM_BOOT_WATCHDOG=0` to disable it). The server-side
+guards back both watchdogs up: a held version is never staged or applied,
+and a `current` link left on one is re-pointed at the running version.
+
+Rolling back? Re-run the installer with `MSTREAM_VERSION=<old tag>`, restart,
+and then **skip the bad release** (the admin panel's skip link, or
+`updates.skipVersion` in the config) — otherwise the next daily check
+re-stages the very version you just backed out of. A staged version that
+gets skipped is un-staged on the spot: `current` returns to the running
+version. The skip clears itself the moment a newer release ships.
 
 To uninstall, run the same one-liner with `MSTREAM_UNINSTALL=1` set: it
 removes the app folders, the `mstream-server` command, the menu / Start Menu /
@@ -59,10 +146,82 @@ directly, with `manifest.json` holding their sha256s:
 **Just double-click it.** The desktop face of the bundle — `mStream.exe` on
 Windows, `mStream.app` on macOS, `mstream-desktop` on Linux — starts the
 server in the background, puts an mStream icon in your tray / menu bar
-(a status line — "Running · up 3h 12m", or Starting… / Stopped — then Open
-mStream · Quick Connect · Start at login · View logs · Restart server · Quit),
-and opens your browser at the player. Start-at-login is on by default; one
-click in the tray menu turns it off.
+(a status line — "Running · up 3h 12m", or Starting… / Stopped — and the
+update line under it, then Open mStream Player · Quick Connect · Open Web
+App · Start at login · View logs · Restart server · Quit). Boots are quiet
+once set up. A
+left click on the tray / menu-bar icon opens the desktop player on macOS
+and Windows (or brings it forward when it is already open), and a right
+click (a two-finger click on a trackpad) shows the menu; on Linux, where
+the desktop's tray host owns the clicks, the menu's Open mStream Player
+item does it. Re-clicking the app icon (or launching it again) does the
+same, and an install without a desktop player gets the web player in your
+browser instead. Start-at-login
+is on by default; one click in the tray menu turns it off. On a **first
+install** the tray opens the guided setup wizard by itself (the bundled
+`mstream-player setup` — music folders, admin account, extras). On a
+desktop build whose bundled player hosts its pages in a window (its
+`mstream-player --version` names `window-pages`; player 0.12.0 and later)
+the wizard opens in the player's own window, like the player itself, with
+its artwork and the Quick Connect QR drawn as real pixels. Otherwise — and
+whenever no window can open there, or the window's process crashes (a
+graphics-driver fault, say) — it opens in a real terminal:
+Terminal.app on macOS (which draws the artwork as character art, having no
+pixel protocol); Windows Terminal on Windows (a plain console window without
+it); and on Linux whichever terminal emulator the desktop has — the one
+`xdg-terminal-exec` declares when that is installed, else a pixel-capable
+one (kitty, Ghostty, WezTerm, foot) so the artwork stays pixels, else the
+distro's own (Ptyxis, GNOME Console, GNOME Terminal, Konsole, the Xfce and
+MATE terminals, Alacritty, xterm). The browser admin panel comes last: a
+wizard that failed in its window, or a Linux desktop with none of those
+terminals, opens it instead, and the launcher log says why. The wizard is
+one-time onboarding — the server records `setupComplete` in its config the
+moment the first folder or account lands, and everything after that lives
+in the admin panel.
+**Quick Connect** opens the same way on all three — the wizard's pairing
+page (a scannable QR plus the app links) in the player's own window on such
+a desktop build, else in a terminal window; when an install has no player
+binary, the page failed in its window, or no terminal could be opened, it
+opens the web player's Quick Connect modal instead. Headless installs get the
+setup invitation as a boot log line whenever the server has no folders and
+no accounts yet.
+
+**Open Web App** opens the server's web app — the web player, with the
+admin panel behind its menu — in your browser. The server's management
+screens live in the desktop player's **Admin** tab (player v0.11.0 and
+later), and the browser admin panel is always at `<server>/admin`.
+
+**Open mStream Player** opens the bundled player's desktop face —
+`mstream-player gui`, the mouse-first player — pointed at this server as
+its *bundled* server: the player seeds it as the default on first run and
+never offers to remove it, and other servers can be added beside it as
+usual. A desktop build (its `mstream-player --version` names `window`)
+opens it in the player's own window. Otherwise — and whenever no window can
+open there, or the window fails as it opens — it opens in a terminal
+window, the same kind as the wizard's, sized for it (100×30 cells; dragged
+under its 100×24 floor the player asks for more room, since no terminal can
+be told a minimum size). `mStream.exe --player`
+(`mstream-desktop --player`; `open -a mStream --args --player` on macOS)
+does the same from a shortcut or a second launch — at once when the tray
+already runs, otherwise as soon as the server is up. The web player in the
+browser comes last: an install whose player predates the GUI (player
+releases before 0.8.0), or where no terminal could be opened, gets it
+instead, and the launcher log says why. The player holds an instance lock
+the launcher hands it (player 0.8.0 and later), so a second click, a
+re-click of the app icon, or a second launch brings the open player forward
+instead of opening another: on macOS the player's own window is activated
+by its pid, or Terminal.app when the player fell back to it; on Windows
+the player's own window is raised, else the window with the player's title;
+and on Linux `wmctrl` or `xdotool` does it when one is installed. With
+server audio on
+(`autoBootServerAudio`), the open desktop player is also the server-audio
+engine — one player per server: the launcher hands the player the server's
+player port (`rustPlayerPort`, default 3333; player 0.9.0 and later host
+their control API there whenever they run), the server stops its headless
+engine and drives the desktop player instead while it is open, and starts
+the headless engine again when it closes. The switch decides only whether
+the server takes the desktop player up on it; the server remote's queue
+starts empty on either hand-over.
 
 **Terminal users lose nothing.** The same desktop binary run from a terminal
 behaves exactly like the server itself (same flags, output, and exit codes) —
@@ -124,24 +283,50 @@ enabling Quick Connect yourself later always sticks, flag or no flag.
   path (or run `desktop-file-install`). Headless boxes just run
   `mstream-server`. The tray app needs glibc ≥ 2.31 (Debian 11 / Ubuntu
   20.04 or newer); on older distros (e.g. RHEL/Rocky 8) run
-  `mstream-server` directly — the server itself has a much lower floor.
+  `mstream-server` directly — see the glibc floor below.
 * **linux-arm64 and musl bundles ship server-only** (no tray launcher): those
   targets are overwhelmingly headless (Pi servers, Alpine/NAS containers).
   Their entry point is `mstream-server`, exactly as before.
 * **Alpine / musl Linux** — use the `*-musl` bundle (the glibc Linux build can't
   run on musl). Bun's musl binary needs the GNU C++ runtime: `apk add libstdc++`.
   For transcoding/waveforms also `apk add ffmpeg`.
-  **Known limitation:** the discovery/recommendation embedding model runs on
-  onnxruntime, which ships glibc-only binaries — it cannot load on musl (and
-  Alpine's `gcompat` shim is not sufficient: onnxruntime needs fortified glibc
-  symbols the shim doesn't implement). Everything else works, but
-  recommendations/Discover/sonic Auto-DJ won't build their data on musl —
-  including Alpine-based Docker images. Use a glibc system or a Debian/Ubuntu-
-  based image for that feature; the server detects this case, logs one clear
-  error, and disables the embedding pass instead of retrying it.
-* The fast Rust library scanner needs glibc ≥ 2.34 on glibc systems; on older
-  glibc it automatically falls back to a portable static build, so scanning stays
-  fast. ffmpeg (transcoding/waveforms) is auto-downloaded on first use, or
+* **Recommendations on bundles** (Discover, similar tracks, sonic Auto-DJ) work
+  on every bundle, musl and Intel Mac included: bundles run the embedding model
+  on the WebAssembly build of ONNX Runtime shipped in `bin/onnxruntime-web`,
+  which needs no native library. It is a few times slower per track than the
+  native addon a source install uses where it loads, so the first backfill of a
+  large library on a Raspberry Pi takes hours rather than one; it runs in the
+  background and resumes across restarts. `scanOptions.embeddingThreads` caps
+  the worker's threads (default two, one on machines with 2 GB or less), and
+  `scanOptions.embeddingRuntime` (`auto` / `native` / `wasm`) forces a runtime
+  when diagnosing. The server log names the runtime each pass used.
+* **Native vs WebAssembly on source and Docker installs** — `auto` (the
+  default) tries the native `onnxruntime-node` addon first and falls back to
+  the same WebAssembly build when the addon is missing, cannot load, or
+  crashes while loading. The crash case is real: an addon paired with an
+  older `libonnxruntime` than it was built against (the linuxserver Docker
+  image replaces the addon's bundled library with Alpine's package, which
+  lags npm) segfaults on its first session instead of throwing, so the worker
+  loads the addon and builds a session in a throwaway process each pass and
+  skips it when that process dies. The
+  log line `Discovery-embedding runtime: wasm …; skipped native (…)` says
+  which runtime ran and why the other was passed over; set
+  `scanOptions.embeddingRuntime` to `wasm` to skip the attempt on an install
+  known to lack a working addon.
+* **glibc floor (linux-x64 / linux-arm64 bundles)** — the server, the Rust
+  library scanner and Quick Connect run on glibc ≥ 2.28: Debian 10, Ubuntu
+  20.04, RHEL/Rocky/Alma 8 and anything newer (Debian 11's 2.31 included).
+  `install.sh` refuses a first install on an older host and says so (an
+  upgrade of a working install goes ahead with a warning; `MSTREAM_KEY`
+  forces one). A hand-extracted bundle on such a host still boots — the
+  server binary itself needs only glibc 2.17 — but the scanner falls back
+  to the portable static build the bundle also ships (so scanning stays
+  fast) and Quick Connect stays off; the log names the glibc version each
+  needed. The tray app needs 2.31, and the optional discovery-network
+  sidecar (`discoveryP2p`, off by default) currently 2.34. Releases up to
+  6.33.1 needed 2.34 for the scanner and Quick Connect.
+* ffmpeg (transcoding/waveforms) is auto-downloaded on first use — unpacking
+  it needs the `xz` tool (`apt install xz-utils` on a minimal Debian) — or
   install it via your package manager.
 
 ---

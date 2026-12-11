@@ -4,9 +4,10 @@
  * Scenario: the scanner detects a file whose content hash changed (typical
  * trigger: external ID3 tag editor rewriting frames). Before deleting the
  * old tracks row and inserting a fresh one, we migrate the user-facing
- * rows keyed on track_hash — user_metadata, user_bookmarks, and
- * user_play_queue — so stars, play counts, bookmarks, and queue entries
- * follow the file's new identity rather than silently orphaning.
+ * rows keyed on track_hash — user_metadata, user_bookmarks,
+ * user_play_queue, and the play_events listening log — so stars, play
+ * counts, bookmarks, queue entries and history follow the file's new
+ * identity rather than silently orphaning.
  *
  * This test runs against an in-memory SQLite DB with the same schema shape
  * the real scanner would see, so it exercises the migration in isolation
@@ -30,7 +31,10 @@ function mkDb() {
       play_count INTEGER DEFAULT 0,
       last_played TEXT,
       rating INTEGER,
-      starred_at TEXT
+      starred_at TEXT,
+      skip_count INTEGER NOT NULL DEFAULT 0,
+      listened_ms INTEGER NOT NULL DEFAULT 0,
+      first_played TEXT
     );
     CREATE TABLE user_bookmarks (
       user_id INTEGER NOT NULL,
@@ -65,9 +69,21 @@ function mkDb() {
       audio_hash      TEXT PRIMARY KEY,
       last_attempt_at INTEGER NOT NULL,
       outcome         TEXT NOT NULL,
-      attempts        INTEGER NOT NULL DEFAULT 1
+      attempts        INTEGER NOT NULL DEFAULT 1,
+      bpm             INTEGER,
+      musical_key     TEXT
     );
     CREATE UNIQUE INDEX um_unique ON user_metadata(user_id, track_hash);
+    CREATE TABLE play_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL,
+      track_hash TEXT,
+      filepath TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      counted INTEGER NOT NULL DEFAULT 0,
+      started_at TEXT NOT NULL
+    );
   `);
   return db;
 }
@@ -77,14 +93,14 @@ describe('hash migration helper', () => {
     const db = mkDb();
     db.prepare('INSERT INTO user_metadata (user_id, track_hash, play_count) VALUES (1, ?, 5)').run('aaaa');
     const res = migrateHashReferences(db, 'aaaa', 'aaaa');
-    assert.deepEqual(res, { metadata: 0, bookmarks: 0, queues: 0 });
+    assert.deepEqual(res, { metadata: 0, bookmarks: 0, queues: 0, events: 0 });
   });
 
   test('no-op when either hash is falsy', () => {
     const db = mkDb();
     db.prepare('INSERT INTO user_metadata (user_id, track_hash, play_count) VALUES (1, ?, 5)').run('aaaa');
-    assert.deepEqual(migrateHashReferences(db, null, 'bbbb'), { metadata: 0, bookmarks: 0, queues: 0 });
-    assert.deepEqual(migrateHashReferences(db, 'aaaa', ''),   { metadata: 0, bookmarks: 0, queues: 0 });
+    assert.deepEqual(migrateHashReferences(db, null, 'bbbb'), { metadata: 0, bookmarks: 0, queues: 0, events: 0 });
+    assert.deepEqual(migrateHashReferences(db, 'aaaa', ''),   { metadata: 0, bookmarks: 0, queues: 0, events: 0 });
     // Original row untouched.
     const row = db.prepare('SELECT play_count FROM user_metadata WHERE track_hash = ?').get('aaaa');
     assert.equal(row.play_count, 5);
@@ -116,6 +132,45 @@ describe('hash migration helper', () => {
     // Old-hash rows gone.
     const orphaned = db.prepare('SELECT COUNT(*) AS n FROM user_metadata WHERE track_hash = ?').get('oldhash');
     assert.equal(orphaned.n, 0);
+  });
+
+  test('a collision merges the V70 counters: skips and listened time sum, first_played keeps the earliest', () => {
+    const db = mkDb();
+    // The user already holds the NEW identity (stars keyed on the audio hash)…
+    db.prepare(`INSERT INTO user_metadata (user_id, track_hash, play_count, last_played, skip_count, listened_ms, first_played)
+                VALUES (1, 'newhash', 2, '2026-09-01 10:00:00', 1, 100000, '2026-08-01 10:00:00')`).run();
+    // …and plays keyed on the OLD one.
+    db.prepare(`INSERT INTO user_metadata (user_id, track_hash, play_count, last_played, skip_count, listened_ms, first_played)
+                VALUES (1, 'oldhash', 5, '2026-09-05 10:00:00', 3, 250000, '2026-07-01 10:00:00')`).run();
+
+    assert.equal(migrateHashReferences(db, 'oldhash', 'newhash').metadata, 1);
+
+    const row = db.prepare('SELECT * FROM user_metadata WHERE user_id = 1 AND track_hash = ?').get('newhash');
+    assert.equal(row.play_count, 7);
+    assert.equal(row.last_played, '2026-09-05 10:00:00');
+    assert.equal(row.skip_count, 4);
+    assert.equal(row.listened_ms, 350000);
+    assert.equal(row.first_played, '2026-07-01 10:00:00');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_metadata WHERE track_hash = ?').get('oldhash').n, 0);
+  });
+
+  test('the listening log follows the key, on a content change and on a scheme re-key alike', () => {
+    for (const schemeRekey of [false, true]) {
+      const db = mkDb();
+      const ins = db.prepare(`INSERT INTO play_events (event_id, user_id, track_hash, filepath, outcome, counted, started_at)
+                              VALUES (?, ?, ?, 'a.mp3', 'completed', 1, '2026-09-01 10:00:00.000')`);
+      ins.run('e1', 1, 'oldhash');
+      ins.run('e2', 1, 'oldhash');
+      ins.run('e3', 2, 'oldhash');       // another user's play of the same track moves too
+      ins.run('e4', 1, 'other');         // untouched
+      ins.run('e5', 1, null);            // a hashless play (failed parse) is left alone
+      const res = migrateHashReferences(db, 'oldhash', 'newhash', { schemeRekey });
+      assert.equal(res.events, 3, `scheme re-key ${schemeRekey}`);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM play_events WHERE track_hash = 'newhash'").get().n, 3);
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM play_events WHERE track_hash = 'oldhash'").get().n, 0);
+      assert.equal(db.prepare("SELECT track_hash FROM play_events WHERE event_id = 'e4'").get().track_hash, 'other');
+      assert.equal(db.prepare("SELECT track_hash FROM play_events WHERE event_id = 'e5'").get().track_hash, null);
+    }
   });
 
   test('migrates user_bookmarks rows', () => {
@@ -238,7 +293,7 @@ describe('hash migration helper', () => {
     `).run('oldhash', JSON.stringify(['oldhash']));
 
     const res = migrateHashReferences(db, 'oldhash', 'newhash');
-    assert.deepEqual(res, { metadata: 1, bookmarks: 1, queues: 1 });
+    assert.deepEqual(res, { metadata: 1, bookmarks: 1, queues: 1, events: 0 });
 
     const m = db.prepare('SELECT play_count, rating FROM user_metadata WHERE track_hash = ?').get('newhash');
     assert.equal(m.play_count, 10);
@@ -357,5 +412,55 @@ describe('hash migration helper', () => {
       `${table}: content-derived cooldown stays at the old identity — new audio ` +
       'must not inherit a failure for attempts that never ran against it');
     }
+  });
+
+  // V78: the analysis ledger holds the measured bpm / key. Same rows as
+  // hash_migration_tests in rust-parser/src/main.rs.
+  describe('V78 analysis values', () => {
+    const measured = (db, hash) => {
+      const r = db.prepare('SELECT bpm, musical_key FROM audio_analysis_lookups WHERE audio_hash = ?').get(hash);
+      return r ? [r.bpm, r.musical_key] : null;
+    };
+
+    test('scheme re-key: values follow; a value-less canonical row takes the old values; its own win', () => {
+      const db = mkDb();
+      db.exec(`
+        INSERT INTO audio_analysis_lookups (audio_hash, last_attempt_at, outcome, bpm, musical_key) VALUES
+          ('oldhash', 100, 'analyzed', 93, 'E major'),
+          ('h1', 100, 'analyzed', 126, 'C minor'),
+          ('h2', 200, 'lowconf', NULL, NULL),
+          ('h3', 100, 'analyzed', 90, 'A minor'),
+          ('h4', 200, 'analyzed', 91, NULL);
+      `);
+      migrateHashReferences(db, 'oldhash', 'newhash', { schemeRekey: true });
+      assert.deepEqual(measured(db, 'newhash'), [93, 'E major'], 'a lone row re-keys with its values');
+      assert.equal(measured(db, 'oldhash'), null);
+      migrateHashReferences(db, 'h1', 'h2', { schemeRekey: true });
+      assert.deepEqual(measured(db, 'h2'), [126, 'C minor'], 'same bytes: the old measurement fills the gap');
+      assert.equal(measured(db, 'h1'), null, 'the old row is still dropped');
+      migrateHashReferences(db, 'h3', 'h4', { schemeRekey: true });
+      assert.deepEqual(measured(db, 'h4'), [91, 'A minor'], 'the canonical row keeps its own value');
+    });
+
+    test('content change: the measurement stays with the old audio', () => {
+      const db = mkDb();
+      db.exec(`INSERT INTO audio_analysis_lookups (audio_hash, last_attempt_at, outcome, bpm, musical_key)
+               VALUES ('oldhash', 100, 'analyzed', 93, 'E major')`);
+      migrateHashReferences(db, 'oldhash', 'newhash');
+      assert.deepEqual(measured(db, 'oldhash'), [93, 'E major']);
+      assert.equal(measured(db, 'newhash'), null, 'new audio inherits no measurement');
+    });
+
+    test('a pre-V78 ledger (no value columns) still re-keys on a collision', () => {
+      const db = mkDb();
+      db.exec(`DROP TABLE audio_analysis_lookups;
+               CREATE TABLE audio_analysis_lookups (audio_hash TEXT PRIMARY KEY,
+                 last_attempt_at INTEGER NOT NULL, outcome TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 1);
+               INSERT INTO audio_analysis_lookups (audio_hash, last_attempt_at, outcome) VALUES
+                 ('h1', 100, 'error'), ('h2', 200, 'analyzed');`);
+      migrateHashReferences(db, 'h1', 'h2', { schemeRekey: true });
+      assert.deepEqual(db.prepare('SELECT audio_hash, outcome FROM audio_analysis_lookups').all().map((r) => ({ ...r })),
+        [{ audio_hash: 'h2', outcome: 'analyzed' }]);
+    });
   });
 });

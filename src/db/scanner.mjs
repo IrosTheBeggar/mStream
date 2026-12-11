@@ -2,7 +2,7 @@
 // Scans a directory for audio files and writes metadata directly to SQLite.
 // Spawned as a child process by task-queue.js.
 
-import { parseFile } from 'music-metadata';
+import { parseFile, parseBuffer } from 'music-metadata';
 import { DatabaseSync } from './sqlite-driver.js';
 import fs from 'fs';
 import path from 'path';
@@ -11,10 +11,16 @@ import Joi from 'joi';
 import { Jimp } from 'jimp';
 import { migrateHashReferences as migrateHashRefsShared } from './hash-migration.js';
 import { extractLyrics, sidecarMtimeCached } from './lyrics-extraction.js';
-import { lrcToSearchText } from '../api/subsonic/lrc-parser.js';
+import { normaliseId3v2Tag, id3v2TagSize, MAX_ID3V2_TAG } from './id3v2-normalise.js';
+import { lrcToSearchText } from '../util/lrc-parser.js';
 import { computeHashes, HASH_GENERATION, SAMPLE_THRESHOLD_DEFAULT } from './audio-hash.js';
-import { extractArtists, chooseAlbumArtistId } from './artist-extraction.js';
+import { extractArtists, chooseAlbumArtistId, creditValuesFromParsed, id3IsPrimary, txxxAlbumArtist } from './artist-extraction.js';
+import { readId3TextFrames } from './id3-raw.js';
 import { migrateAlbumStars, migrateArtistStars, migrateAlbumArtState } from './album-migration.js';
+import { albumKey } from './album-key.js';
+import { refreshDirtyAlbums } from './album-aggregate.js';
+import { refreshDirtyArtists } from './artist-aggregate.js';
+import { nameKey } from './name-key.js';
 import { cleanupOrphans, cleanupStaleArt, reconcileAlbumArt, deleteStaleTracks, VARIOUS_ARTISTS_MBZ_ID } from './orphan-cleanup.js';
 import { isIgnoredDirName, isDotEntry } from './scan-ignore.js';
 import { detectSource } from './source-detect.js';
@@ -42,6 +48,9 @@ const schema = Joi.object({
   // embedded picture and a folder image. task-queue.js always sends it; the
   // default keeps standalone / older invocations working.
   albumArtPriority: Joi.string().valid('metadata', 'folder').default('metadata'),
+  // V73: artist names never delimiter-split (scanOptions.artistSplitExceptions,
+  // exact spelling). task-queue.js passes the admin list; default none.
+  artistSplitExceptions: Joi.array().items(Joi.string()).default([]),
   supportedFiles: Joi.object().pattern(
     Joi.string(), Joi.boolean()
   ).required(),
@@ -125,12 +134,16 @@ if (validationError) {
 // ── Open SQLite database ────────────────────────────────────────────────────
 
 const db = new DatabaseSync(loadJson.dbPath);
-db.exec('PRAGMA journal_mode = WAL');
-db.exec('PRAGMA foreign_keys = ON');
 // Wait up to 5s when another connection holds the write lock (e.g. the
 // main server's shared-playlist cleanup or any API-triggered write).
 // Without this, the scanner fails immediately with "database is locked".
+// First, so it covers the journal_mode read below too.
 db.exec('PRAGMA busy_timeout = 5000');
+// No journal_mode here: the server sets it on the database header and this
+// connection inherits it — WAL, or DELETE where file locks can't keep the
+// processes apart (src/db/journal-mode.js). Forcing WAL would undo that.
+const walMode = db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal';
+db.exec('PRAGMA foreign_keys = ON');
 // V31 AFTER triggers on tracks/artists/albums maintain the FTS5
 // index. Not strictly required for V31's design (the triggers don't
 // recursively fire other user triggers), but set on as defence-in-
@@ -142,8 +155,9 @@ db.exec('PRAGMA recursive_triggers = ON');
 // fast-path — and skips the per-COMMIT fsync — a big win for bulk inserts,
 // especially on the HDD/NAS storage this often runs on. Safe here because
 // scanner data is re-derivable; the main server connection (manager.js)
-// stays on the FULL default for user-data durability.
-db.exec('PRAGMA synchronous = NORMAL');
+// stays on the FULL default for user-data durability. Under the DELETE
+// fallback NORMAL is not corruption-proof on a power cut, so FULL there.
+db.exec(`PRAGMA synchronous = ${walMode ? 'NORMAL' : 'FULL'}`);
 // Keep the FTS5 index + end-of-scan cleanup working set in RAM.
 db.exec('PRAGMA cache_size = -65536');   // 64 MB page cache
 db.exec('PRAGMA temp_store = MEMORY');
@@ -180,18 +194,51 @@ const stmts = {
             album_art_file, album_art_source, hash_v
        FROM tracks WHERE filepath = ? AND library_id = ?`
   ),
+  // V72: artists are found by name_key (src/db/name-key.js) — case / quote
+  // variants of one name share a row; the display name is the scan-end
+  // majority of the credits' raw spellings (artist-aggregate.js), so the
+  // name written here is provisional.
   findArtist: db.prepare(
+    'SELECT id FROM artists WHERE name_key = ?'
+  ),
+  // Second probe, by exact name: a row some other writer inserted without
+  // the real key (raw-SQL / fixture inserts keyed by the artists_ai_key
+  // trigger's ASCII approximation, or a key computed by the other engine
+  // over an odd code point). artists.name is UNIQUE, so inserting would
+  // fail the whole batch where this finds the row.
+  findArtistByName: db.prepare(
     'SELECT id FROM artists WHERE name = ?'
   ),
+  // order_name is not written here: the scan-end refresh derives it (the
+  // row is born agg_dirty = 1).
   insertArtist: db.prepare(
-    'INSERT INTO artists (name) VALUES (?)'
+    'INSERT INTO artists (name, name_key) VALUES (?, ?)'
   ),
+  // V72: ARTISTSORT / MusicBrainz artist id. Converge on the BINARY-smallest
+  // value seen rather than the first written — order-independent, so two
+  // scans (or the two engines) of one library land on the same sort_name
+  // and order_name even when files disagree. The sort fill flags the row:
+  // order_name derives from sort_name.
+  fillArtistSort: db.prepare(
+    `UPDATE artists SET sort_name = ?1, agg_dirty = 1
+      WHERE id = ?2 AND (sort_name IS NULL OR ?1 < sort_name)`
+  ),
+  fillArtistMbz: db.prepare(
+    `UPDATE artists SET mbz_artist_id = ?1
+      WHERE id = ?2 AND (mbz_artist_id IS NULL OR ?1 < mbz_artist_id)`
+  ),
+  // V71: albums are found by album_key (MBID first, else exact name +
+  // album-artist id — src/db/album-key.js). Year is NOT identity any more:
+  // the row's year / year_min / year_max / track_count / duration_total /
+  // compilation / album_artist are consensus values recomputed at scan end
+  // (album-aggregate.js) from every track on the row, so the values written
+  // at INSERT are just the first track's provisional ones.
   findAlbum: db.prepare(
-    'SELECT id FROM albums WHERE name = ? AND artist_id IS ? AND year IS ?'
+    'SELECT id FROM albums WHERE album_key = ?'
   ),
   insertAlbum: db.prepare(
-    `INSERT INTO albums (name, artist_id, year, album_art_file, album_art_source, album_artist, compilation, mbz_album_id, mbz_release_group_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO albums (album_key, name, artist_id, year, album_art_file, album_art_source, album_artist, compilation, mbz_album_id, mbz_release_group_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ),
   // album_art_source rides alongside album_art_file: when we fill a
   // previously-art-less album we also record where the art came from.
@@ -207,20 +254,6 @@ const stmts = {
         SET mbz_album_id = COALESCE(mbz_album_id, ?),
             mbz_release_group_id = COALESCE(mbz_release_group_id, ?)
       WHERE id = ? AND (mbz_album_id IS NULL OR mbz_release_group_id IS NULL)`
-  ),
-  // Keep the album_artist display string + compilation flag fresh on
-  // re-scan so subsequent tracks sharing the album don't drop them. The
-  // WHERE guard makes it a no-op (0 rows matched → no row rewrite, no WAL
-  // frame) when nothing actually changed — otherwise every track of a
-  // shared album rewrites the album row identically. Ports the same guard
-  // from the Rust scanner's find_or_create_album. Bind order:
-  // display, comp, id, comp, display, display.
-  updateAlbumTags: db.prepare(
-    `UPDATE albums
-        SET album_artist = COALESCE(?, album_artist),
-            compilation  = ?
-      WHERE id = ?
-        AND (compilation IS NOT ? OR (? IS NOT NULL AND album_artist IS NOT ?))`
   ),
   // V34 dropped tracks.genre — the canonical store is the track_genres
   // M2M (populated below via setTrackGenres). Keep the column list AND
@@ -251,6 +284,20 @@ const stmts = {
   // work on exactly the albums that have nothing local. Local art
   // appearing later still wins (excluded non-NULL replaces). Mirror of
   // the rust UPSERT.
+  //
+  // Enrichment preserve (bpm / musical_key / bpm_source, and the AcoustID
+  // mbz_recording_id / mbz_id_source): a value a post-scan pass derived from
+  // the AUDIO survives a re-parse that reads none from the file, while the
+  // audio is the same: same canonical hash, or a hashing-scheme re-key
+  // (hash_v behind — the rule hash-migration.js applies to the ledgers). A
+  // value the file does supply always wins and turns provenance to 'tag';
+  // replaced audio drops the old estimate. Only a row whose provenance IS the
+  // enricher qualifies, and bpm_source covers both values, so a mixed row (a
+  // tag BPM, an analysed key) still loses its analysed half here: the
+  // essentia pass copies it back from audio_analysis_lookups (V78) before it
+  // selects work. "tracks." reads the pre-image, so the audio_hash / hash_v
+  // assignments above do not affect these conditions. Same text in both
+  // scanners (scanner-schema-guard.test.mjs compares the statements).
   insertTrack: db.prepare(
     `INSERT INTO tracks (filepath, library_id, title, artist_id, album_id, track_number,
      disc_number, year, duration, format, file_hash, audio_hash, album_art_file, album_art_source,
@@ -259,8 +306,9 @@ const stmts = {
      lyrics_embedded, lyrics_synced_lrc, lyrics_lang, lyrics_sidecar_mtime, lyrics_source, lyrics_search_text,
      bpm, musical_key, bpm_source,
      modified, scan_id, source,
-     mbz_recording_id, mbz_release_track_id, isrc, mbz_id_source, hash_v)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     mbz_recording_id, mbz_release_track_id, isrc, mbz_id_source, hash_v,
+     tag_album, tag_album_artist, tag_compilation, artist_display)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(filepath, library_id) DO UPDATE SET
        title=excluded.title, artist_id=excluded.artist_id, album_id=excluded.album_id,
        track_number=excluded.track_number, disc_number=excluded.disc_number, year=excluded.year,
@@ -278,11 +326,17 @@ const stmts = {
        lyrics_source=CASE WHEN excluded.lyrics_embedded IS NULL AND excluded.lyrics_synced_lrc IS NULL AND tracks.lyrics_source NOT IN ('embedded', 'sidecar') THEN tracks.lyrics_source ELSE excluded.lyrics_source END,
        lyrics_search_text=CASE WHEN excluded.lyrics_embedded IS NULL AND excluded.lyrics_synced_lrc IS NULL AND tracks.lyrics_source NOT IN ('embedded', 'sidecar') THEN tracks.lyrics_search_text ELSE excluded.lyrics_search_text END,
        lyrics_sidecar_mtime=excluded.lyrics_sidecar_mtime,
-       bpm=excluded.bpm, musical_key=excluded.musical_key, bpm_source=excluded.bpm_source,
+       bpm=CASE WHEN excluded.bpm IS NULL AND tracks.bpm_source = 'essentia' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.bpm ELSE excluded.bpm END,
+       musical_key=CASE WHEN excluded.musical_key IS NULL AND tracks.bpm_source = 'essentia' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.musical_key ELSE excluded.musical_key END,
+       bpm_source=CASE WHEN excluded.bpm_source IS NULL AND tracks.bpm_source = 'essentia' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.bpm_source ELSE excluded.bpm_source END,
        modified=excluded.modified, scan_id=excluded.scan_id, source=excluded.source,
-       mbz_recording_id=excluded.mbz_recording_id, mbz_release_track_id=excluded.mbz_release_track_id,
-       isrc=excluded.isrc, mbz_id_source=excluded.mbz_id_source,
-       hash_v=excluded.hash_v
+       mbz_recording_id=CASE WHEN excluded.mbz_recording_id IS NULL AND tracks.mbz_id_source = 'acoustid' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.mbz_recording_id ELSE excluded.mbz_recording_id END,
+       mbz_release_track_id=excluded.mbz_release_track_id,
+       isrc=excluded.isrc,
+       mbz_id_source=CASE WHEN excluded.mbz_recording_id IS NULL AND tracks.mbz_id_source = 'acoustid' AND (COALESCE(tracks.audio_hash, tracks.file_hash) IS COALESCE(excluded.audio_hash, excluded.file_hash) OR tracks.hash_v < excluded.hash_v) THEN tracks.mbz_id_source ELSE excluded.mbz_id_source END,
+       hash_v=excluded.hash_v,
+       tag_album=excluded.tag_album, tag_album_artist=excluded.tag_album_artist, tag_compilation=excluded.tag_compilation,
+       artist_display=excluded.artist_display
      RETURNING id`
   ),
   // V17: M2M artist-link maintenance. Album-artists use INSERT OR IGNORE
@@ -292,9 +346,18 @@ const stmts = {
   // (which keeps the same track_id and so does NOT cascade-drop them the
   // way the old INSERT OR REPLACE did); without the explicit DELETEs a
   // tag edit that drops an artist/genre would leak the stale M2M row.
+  // V72: tag_name = the raw spelling this credit was tagged with; the artist
+  // aggregate refresh picks the display name from these. One row per
+  // (album, artist, role), so the spelling converges on the BINARY-smallest
+  // one seen (order-independent — the parity snapshot compares it across
+  // engines); the V72 seed copy counts as a spelling seen. The UPDATE arm
+  // fires album_artists_au_agg, so a changed spelling re-votes.
   insertAlbumArtist: db.prepare(
-    `INSERT OR IGNORE INTO album_artists (album_id, artist_id, role, position)
-     VALUES (?, ?, ?, ?)`
+    `INSERT INTO album_artists (album_id, artist_id, role, position, tag_name)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(album_id, artist_id, role) DO UPDATE SET tag_name = excluded.tag_name
+       WHERE excluded.tag_name IS NOT NULL
+         AND (album_artists.tag_name IS NULL OR excluded.tag_name < album_artists.tag_name)`
   ),
   deleteTrackArtists: db.prepare(
     'DELETE FROM track_artists WHERE track_id = ?'
@@ -303,13 +366,14 @@ const stmts = {
     'DELETE FROM track_genres WHERE track_id = ?'
   ),
   insertTrackArtist: db.prepare(
-    `INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position)
-     VALUES (?, ?, ?, ?)`
+    `INSERT OR IGNORE INTO track_artists (track_id, artist_id, role, position, tag_name)
+     VALUES (?, ?, ?, ?, ?)`
   ),
   // One-shot lookup of the seeded "Various Artists" row id. Used when
-  // the album-artist fallback chain hits the compilation branch.
+  // the album-artist fallback chain hits the compilation branch. V72: by
+  // key, so a tag spelled "various artists" lands on the seed too.
   findVariousArtists: db.prepare(
-    `SELECT id FROM artists WHERE name = 'Various Artists' LIMIT 1`
+    `SELECT id FROM artists WHERE name_key = 'various artists' LIMIT 1`
   ),
   // The OLD album's artist, read while its row still exists — feeds the
   // album-artist star re-home when a re-mint orphans it.
@@ -391,7 +455,8 @@ function getVariousArtistsId() {
   let row = stmts.findVariousArtists.get();
   if (!row) {
     db.prepare(
-      `INSERT OR IGNORE INTO artists (name, mbz_artist_id) VALUES ('Various Artists', ?)`
+      `INSERT OR IGNORE INTO artists (name, name_key, mbz_artist_id)
+       VALUES ('Various Artists', 'various artists', ?)`
     ).run(VARIOUS_ARTISTS_MBZ_ID);
     row = stmts.findVariousArtists.get();
   }
@@ -429,22 +494,27 @@ function migrateHashReferences(oldHash, newHash, opts) {
 
 function findOrCreateArtist(name) {
   if (!name) { return null; }
-  const row = stmts.findArtist.get(name);
+  const key = nameKey(name);
+  const row = stmts.findArtist.get(key) ?? stmts.findArtistByName.get(name);
   if (row) { return row.id; }
-  const result = stmts.insertArtist.run(name);
+  const result = stmts.insertArtist.run(name, key);
   return Number(result.lastInsertRowid);
 }
 
 function findOrCreateAlbum(name, artistId, year, albumArtFile, albumArtSource, albumArtistDisplay, isCompilation, mbzAlbumId, mbzReleaseGroupId) {
   if (!name) { return null; }
-  const row = stmts.findAlbum.get(name, artistId, year);
+  // V71: identity is the album key — MBID when the track carries one, else
+  // the exact album name + the album-artist id the fallback chain picked
+  // (src/db/album-key.js). Year, the display credit and the compilation
+  // flag are provisional at INSERT and become consensus values in the
+  // end-of-scan aggregate refresh (album-aggregate.js) — the per-track
+  // guarded UPDATE that used to keep them "fresh" is gone with it. The
+  // tracks_*_agg triggers flag the row for that refresh as the track
+  // row is written; nothing to mark here.
+  const key = albumKey({ name, artistId, mbzAlbumId: mbzAlbumId || null });
+  const row = stmts.findAlbum.get(key);
   if (row) {
-    // Re-asserting album metadata on every scan keeps the display string
-    // and compilation flag fresh if the user edits the tag and rescans.
     if (albumArtFile) { stmts.updateAlbumArt.run(albumArtFile, albumArtSource || null, row.id); }
-    const disp = albumArtistDisplay || null;
-    const comp = isCompilation ? 1 : 0;
-    stmts.updateAlbumTags.run(disp, comp, row.id, comp, disp, disp);
     // V55: fill-NULL the MusicBrainz release / release-group ids from tags.
     if (mbzAlbumId || mbzReleaseGroupId) {
       stmts.updateAlbumMbz.run(mbzAlbumId || null, mbzReleaseGroupId || null, row.id);
@@ -452,7 +522,7 @@ function findOrCreateAlbum(name, artistId, year, albumArtFile, albumArtSource, a
     return row.id;
   }
   const result = stmts.insertAlbum.run(
-    name, artistId, year, albumArtFile || null, albumArtSource || null,
+    key, name, artistId, year, albumArtFile || null, albumArtSource || null,
     albumArtistDisplay || null, isCompilation ? 1 : 0,
     mbzAlbumId || null, mbzReleaseGroupId || null,
   );
@@ -737,7 +807,9 @@ async function getAlbumArt(songInfo) {
   // same picture identically (see cache_art_bytes in rust-parser).
   const embedded = [];
   for (const pic of (Array.isArray(songInfo.picture) ? songInfo.picture : [])) {
-    if (!pic || !pic.data) { continue; }
+    // music-metadata already drops a picture with no bytes; the rust scanner
+    // skips them too (an APIC with an empty body is not a cover).
+    if (!pic || !pic.data || pic.data.length === 0) { continue; }
     const hash = crypto.createHash('md5').update(pic.data).digest('hex');
     embedded.push({
       cacheFile: hash + '.' + pictureExt(pic.format),
@@ -821,8 +893,13 @@ async function getAlbumArt(songInfo) {
   }
 }
 
+// Cache names whose bytes Jimp could not decode this run: one warning per
+// picture, not one per track sharing it (an album's worth otherwise).
+const thumbnailFailures = new Set();
+
 async function compressAlbumArt(buff, imgName) {
   if (loadJson.compressImage === false) { return; }
+  if (thumbnailFailures.has(imgName)) { return; }
   // Once per cache file, not once per parsed track: the name is
   // content-addressed, so existing thumbnails are always current. Without
   // this gate every (re)parsed track re-decodes + re-resizes its elected
@@ -830,9 +907,27 @@ async function compressAlbumArt(buff, imgName) {
   // scan, and the V49 forced rescan would re-encode the whole library.
   if (fs.existsSync(path.join(loadJson.albumArtDirectory, 'zl-' + imgName))) { return; }
 
-  const img = await Jimp.fromBuffer(buff);
-  await img.scaleToFit({ w: 256, h: 256 }).write(path.join(loadJson.albumArtDirectory, 'zl-' + imgName));
-  await img.scaleToFit({ w: 92, h: 92 }).write(path.join(loadJson.albumArtDirectory, 'zs-' + imgName));
+  // music-metadata hands embedded pictures over as a bare Uint8Array.
+  // Jimp's decoders want a Node Buffer — pngjs dies on a plain view with
+  // "data.readUInt32BE is not a function" — and that error used to bubble
+  // out of parseMyFile and cost the track its row: every file with
+  // embedded PNG art, whenever compressImage was on. Same bytes, no copy.
+  const input = Buffer.isBuffer(buff) ? buff
+    : ArrayBuffer.isView(buff) ? Buffer.from(buff.buffer, buff.byteOffset, buff.byteLength)
+      : Buffer.from(buff);
+  try {
+    const img = await Jimp.fromBuffer(input);
+    await img.scaleToFit({ w: 256, h: 256 }).write(path.join(loadJson.albumArtDirectory, 'zl-' + imgName));
+    await img.scaleToFit({ w: 92, h: 92 }).write(path.join(loadJson.albumArtDirectory, 'zs-' + imgName));
+  } catch (err) {
+    // Thumbnails are best-effort, like compress_album_art in rust-parser
+    // (which returns on a decode failure): the full-size cache file is
+    // already written and the art route serves it when a zl-/zs- variant
+    // is missing. A picture Jimp can't decode — WebP, a truncated JPEG,
+    // bytes that aren't an image at all — must not cost the track its row.
+    thumbnailFailures.add(imgName);
+    console.error(`Warning: album art thumbnails skipped for ${imgName}: ${err.message}`);
+  }
 }
 
 // Write a track's art set (built by getAlbumArt) into art_files + the
@@ -899,16 +994,66 @@ function pictureExt(format) {
 
 // ── Parse a single file ─────────────────────────────────────────────────────
 
+// Files past this are streamed to music-metadata as before, normalised tag
+// or not: a rewrite needs the file in memory.
+const MAX_NORMALISE_FILE = 256 * 1024 * 1024;
+
+// The ID3v2 tag at the head of the file (header + body, as far as the file
+// goes), or null when there isn't one worth looking at.
+function readId3v2Tag(absolutePath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(absolutePath, 'r');
+    const head = Buffer.alloc(10);
+    if (fs.readSync(fd, head, 0, 10, 0) !== 10 || head.toString('latin1', 0, 3) !== 'ID3') { return null; }
+    const size = id3v2TagSize(head);
+    if (size === 0 || size > MAX_ID3V2_TAG) { return null; }
+    const tag = Buffer.alloc(10 + size);
+    const got = fs.readSync(fd, tag, 0, 10 + size, 0);
+    return tag.subarray(0, got);
+  } catch (_e) {
+    return null;                                 // let parseFile report it
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (_e) { /* closed */ } }
+  }
+}
+
+// music-metadata, with the two ID3v2 tag shapes it cannot read rewritten in
+// memory first — see src/db/id3v2-normalise.js. Only the tag is read up
+// front: a file whose tag needs no rewrite streams to parseFile as before,
+// one that does is spliced (rewritten tag + the untouched rest) and parsed
+// from memory. The tag keeps its declared size, so nothing after it moves.
+function parseAudio(absolutePath, options) {
+  const tag = readId3v2Tag(absolutePath);
+  const patchedTag = tag && normaliseId3v2Tag(tag);
+  if (patchedTag) {
+    let file = null;
+    try {
+      if (fs.statSync(absolutePath).size <= MAX_NORMALISE_FILE) { file = fs.readFileSync(absolutePath); }
+    } catch (_e) { file = null; }
+    if (file && file.length >= tag.length) {
+      const patched = Buffer.concat([patchedTag, file.subarray(tag.length)]);
+      return parseBuffer(patched, { path: absolutePath, size: patched.length }, options);
+    }
+  }
+  return parseFile(absolutePath, options);
+}
+
 async function parseMyFile(absolutePath, modified) {
   let songInfo;
   let parsedNative = null;
   try {
-    const parsed = await parseFile(absolutePath, { skipCovers: loadJson.skipImg });
+    const parsed = await parseAudio(absolutePath, { skipCovers: loadJson.skipImg });
     parsedNative = parsed.native;
     songInfo = parsed.common;
+    if (!(typeof songInfo.albumartist === 'string' && songInfo.albumartist.trim())) {
+      const fromTxxx = txxxAlbumArtist(parsed.native);
+      if (fromTxxx) { songInfo.albumartist = fromTxxx; }
+    }
     songInfo.duration = parsed.format?.duration || null;
-    // OpenSubsonic extended audio-format fields. music-metadata exposes
-    // these as part of parsed.format — store what's available; missing
+    // Extended audio-format fields (sample rate / bit depth / channels).
+    // music-metadata exposes these as part of parsed.format — store what's
+    // available; missing
     // values stay NULL and clients just don't render the corresponding
     // quality badge.
     songInfo.sampleRate = Number.isFinite(parsed.format?.sampleRate) ? parsed.format.sampleRate : null;
@@ -940,7 +1085,7 @@ async function parseMyFile(absolutePath, modified) {
     songInfo.bpm = (() => {
       if (parsed.common?.bpm == null) { return null; }
       const n = Math.round(Number(parsed.common.bpm));
-      // Range matches velvet's tag-extraction window. < 20 / > 300 are
+      // Range matches the velvet fork's tag-extraction window. < 20 / > 300 are
       // almost certainly malformed; storing them just pollutes the
       // future BPM-continuity filter.
       return Number.isFinite(n) && n >= 20 && n <= 300 ? n : null;
@@ -964,27 +1109,40 @@ async function parseMyFile(absolutePath, modified) {
     songInfo.isrc              = firstStr(parsed.common?.isrc);
     songInfo.mbzAlbumId        = firstStr(parsed.common?.musicbrainz_albumid);
     songInfo.mbzReleaseGroupId = firstStr(parsed.common?.musicbrainz_releasegroupid);
-    // tracks.acoustid_id is deliberately NOT read from tags in Phase 1: lofty
-    // (the Rust scanner) has no AcoustID ItemKey, so reading it only here would
-    // break scanner parity. Its natural source is the Phase 2 fingerprint pass,
-    // which owns the column; it stays NULL until then.
+    // tracks.acoustid_id is deliberately NOT read from tags in Phase 1 by
+    // either scanner (lofty 0.23+ does have an AcoustId key; the Rust side
+    // skips it to stay in step). Its natural source is the Phase 2
+    // fingerprint pass, which owns the column; it stays NULL until then.
     // Provenance for the track-level ids — 'tag' when any was read from the
     // file. Mirrors bpmSource; the future fingerprint pass writes 'acoustid'.
     songInfo.mbzIdSource = (songInfo.mbzRecordingId != null || songInfo.mbzReleaseTrackId != null
       || songInfo.isrc != null) ? 'tag' : null;
-    // Multi-artist / compilation extraction — see src/db/artist-extraction.js
-    // for the rules. Stored as a sub-object so `insertTrack` can pull it
-    // without re-parsing.
-    songInfo.artistInfo = extractArtists(parsed.common);
+    // Multi-artist / compilation / role extraction — see
+    // src/db/artist-extraction.js for the rules. Stored as a sub-object so
+    // `insertTrack` can pull it without re-parsing. The credit values come
+    // from the file's PRIMARY tag the way lofty reads them: ID3v2 files hand
+    // over the raw frames (id3-raw.js — music-metadata pre-splits v2.3 TPE1 /
+    // TCOM on "/" and would turn "AC/DC" into two artists), Vorbis / MP4 /
+    // APE from the native list (never the ARTISTS list tag lofty ignores).
+    const creditValues = creditValuesFromParsed(parsed,
+      id3IsPrimary(parsed) ? readId3TextFrames(absolutePath) : null);
+    if (creditValues?.degraded) {
+      console.error(`Warning: ID3 credit frames of ${absolutePath} could not be read raw; `
+        + 'using the music-metadata view (v2.3 slash-split names re-joined)');
+    }
+    songInfo.artistInfo = extractArtists(parsed.common, {
+      values: creditValues,
+      splitExceptions: loadJson.artistSplitExceptions || [],
+    });
     // V19: lyrics from embedded tags + sibling sidecars. Returns the
     // four tracks.lyrics_* column values flat; insertTrack binds them
     // directly. Kept in a sub-object for the same reason as artistInfo.
-    songInfo.lyricsInfo = extractLyrics(parsed.common, absolutePath);
+    songInfo.lyricsInfo = extractLyrics(parsed.common, absolutePath, parsed.native);
   } catch (err) {
     console.error(`Warning: metadata parse error on ${absolutePath}: ${err.message}`);
     songInfo = { track: { no: null, of: null }, disk: { no: null, of: null }, duration: null,
                  sampleRate: null, channels: null, bitDepth: null,
-                 artistInfo: { trackArtists: [], albumArtists: [], isCompilation: false,
+                 artistInfo: { trackArtists: [], albumArtists: [], roleCredits: {}, isCompilation: false,
                                trackArtistDisplay: '', albumArtistDisplay: null } };
     // Intentionally do NOT set lyricsInfo on the error path — the
     // fallback below re-runs the extractor so a `.lrc` sidecar still
@@ -1036,7 +1194,7 @@ async function parseMyFile(absolutePath, modified) {
 
 function insertTrack(song) {
   const ai = song.artistInfo || {
-    trackArtists: [], albumArtists: [], isCompilation: false,
+    trackArtists: [], albumArtists: [], roleCredits: {}, isCompilation: false,
     trackArtistDisplay: song.artist || '', albumArtistDisplay: null,
   };
 
@@ -1093,7 +1251,9 @@ function insertTrack(song) {
     song.aaFile || null,
     song.aaSource || null,
     // V34: tracks.genre dropped — setTrackGenres (below) populates the M2M.
-    song.replaygain_track_gain?.dB || null,
+    // Keep a 0 dB gain, which `||` turned into NULL (the Rust scanner
+    // stores 0.0 too); anything non-finite is still no gain.
+    Number.isFinite(song.replaygain_track_gain?.dB) ? song.replaygain_track_gain.dB : null,
     song.sampleRate || null,
     song.channels || null,
     song.bitDepth || null,
@@ -1126,7 +1286,16 @@ function insertTrack(song) {
     song.mbzReleaseTrackId ?? null,
     song.isrc ?? null,
     song.mbzIdSource ?? null,
-    HASH_GENERATION
+    HASH_GENERATION,
+    // V71 consensus inputs for the album aggregate refresh: this track's own
+    // album name, raw ALBUMARTIST display string and compilation flag. The
+    // album row's values are the majority / OR over these at scan end.
+    song.album ? String(song.album) : null,
+    ai.albumArtistDisplay || null,
+    ai.isCompilation ? 1 : 0,
+    // V73: the ARTIST tag as written (plural values joined with ", ") —
+    // the API's `artist-display`. Mirrors the Rust scanner.
+    ai.trackArtistDisplay || null
   );
   const trackId = Number(row.id);
 
@@ -1142,9 +1311,24 @@ function insertTrack(song) {
   // albums.artist_id so the M2M row isn't empty (keeps the "union via
   // album_artists OR albums.artist_id" query shape from needing two
   // branches for the legacy single-artist case).
-  const albumArtistsForM2M = albumArtistIds.length ? albumArtistIds : (primaryAlbumArtistId ? [primaryAlbumArtistId] : []);
-  for (let i = 0; i < albumArtistsForM2M.length; i++) {
-    stmts.insertAlbumArtist.run(albumId, albumArtistsForM2M[i], 'main', i);
+  // V72: each credit carries the raw spelling it came from (tag_name). The
+  // fallback credit's spelling is the primary track artist's tag when that
+  // is what the chain picked, else the canonical 'Various Artists' — the
+  // seed's own spelling, so untagged compilations vote to keep it (the
+  // refresh pins the seed's name regardless; see artist-aggregate.js).
+  const albumCredits = albumArtistIds.length
+    ? albumArtistIds.map((id, i) => [id, ai.albumArtists[i] ?? null])
+    : (primaryAlbumArtistId
+      ? [[primaryAlbumArtistId,
+        primaryAlbumArtistId === primaryTrackArtistId ? primaryTrackArtistName : 'Various Artists']]
+      : []);
+  // Guarded on the album, like the Rust twin: a track with no ALBUM tag
+  // has credits but no row to hang them on (the upsert form no longer
+  // swallows the NOT NULL violation the way INSERT OR IGNORE did).
+  if (albumId) {
+    for (let i = 0; i < albumCredits.length; i++) {
+      stmts.insertAlbumArtist.run(albumId, albumCredits[i][0], 'main', i, albumCredits[i][1]);
+    }
   }
 
   // track_artists: clear first, then repopulate. Load-bearing under the
@@ -1152,11 +1336,38 @@ function insertTrack(song) {
   // way the old INSERT OR REPLACE did).
   stmts.deleteTrackArtists.run(trackId);
   const trackArtistIds = ai.trackArtists.map(n => findOrCreateArtist(n)).filter(Number.isFinite);
+  const trackArtistTags = ai.trackArtists.slice();
   // Fall back to the primary track artist if the extractor returned
   // nothing (edge case: file with no ARTIST tag at all).
-  if (!trackArtistIds.length && primaryTrackArtistId) { trackArtistIds.push(primaryTrackArtistId); }
+  if (!trackArtistIds.length && primaryTrackArtistId) {
+    trackArtistIds.push(primaryTrackArtistId);
+    trackArtistTags.push(primaryTrackArtistName);
+  }
   for (let i = 0; i < trackArtistIds.length; i++) {
-    stmts.insertTrackArtist.run(trackId, trackArtistIds[i], i === 0 ? 'main' : 'featured', i);
+    stmts.insertTrackArtist.run(trackId, trackArtistIds[i], i === 0 ? 'main' : 'featured', i,
+      trackArtistTags[i] ?? null);
+  }
+  // V73: the other credit roles (composer / conductor / remixer / lyricist),
+  // one row per (artist, role) in tag order. The PK is (track, artist,
+  // role), so an artist can be both a performer and the composer. Mirrors
+  // the Rust scanner.
+  for (const [role, names] of Object.entries(ai.roleCredits || {})) {
+    for (let i = 0; i < names.length; i++) {
+      const id = findOrCreateArtist(names[i]);
+      if (Number.isFinite(id)) { stmts.insertTrackArtist.run(trackId, id, role, i, names[i]); }
+    }
+  }
+
+  // V72: ARTISTSORT / ALBUMARTISTSORT and MusicBrainz artist ids, index-
+  // aligned to the credit lists by the extractor (see alignSort / alignIds
+  // in artist-extraction.js), fill-NULL. Mirrors the Rust scanner.
+  for (let i = 0; i < trackArtistIds.length; i++) {
+    if (ai.trackArtistSorts?.[i]) { stmts.fillArtistSort.run(ai.trackArtistSorts[i], trackArtistIds[i]); }
+    if (ai.trackArtistMbids?.[i]) { stmts.fillArtistMbz.run(ai.trackArtistMbids[i], trackArtistIds[i]); }
+  }
+  for (let i = 0; i < albumArtistIds.length; i++) {
+    if (ai.albumArtistSorts?.[i]) { stmts.fillArtistSort.run(ai.albumArtistSorts[i], albumArtistIds[i]); }
+    if (ai.albumArtistMbids?.[i]) { stmts.fillArtistMbz.run(ai.albumArtistMbids[i], albumArtistIds[i]); }
   }
 
   // Multi-art (V48): clear first, then write the full art set + junctions —
@@ -1181,6 +1392,7 @@ function insertTrack(song) {
 
 let fileCount = 0;      // new/modified files parsed
 let totalProcessed = 0; // all files SUCCESSFULLY touched (including unchanged)
+let emptyFilesSkipped = 0; // zero-byte entries the walk refused (collectFiles)
 let errorCount = 0;     // per-file failures — counted separately so the
                         // scanComplete filesScanned matches the Rust
                         // contract (visited = processed + unchanged +
@@ -1350,6 +1562,14 @@ function collectFiles(dir, out) {
       collectFiles(filepath, out);
     } else if (stat.isFile() && loadJson.supportedFiles[getFileType(file).toLowerCase()]) {
       if (ignoreDotFiles && isDotEntry(file)) { continue; }
+      // A zero-byte file is not audio and can never play — it is not a
+      // track. Refused here (never parsed, never a fast-path hit) and
+      // treated as ineligible by the stale sweep (orphan-cleanup.js), so a
+      // row indexed before this rule, or a file truncated to nothing
+      // since, converges out of the index the way an unsupported
+      // extension does. Mirrors the Rust walk. Counted for one summary
+      // line per scan instead of a warning per file.
+      if (stat.size === 0) { emptyFilesSkipped++; continue; }
       // Math.trunc(mtimeMs), NOT stat.mtime.getTime(): Node builds the
       // Date by ROUNDING the fractional ms (dateFromMs adds 0.5) while
       // the Rust scanner's as_millis() TRUNCATES — so getTime() disagrees
@@ -1671,6 +1891,9 @@ async function run() {
     // expected count.
     const files = [];
     collectFiles(scanRoot, files);
+    if (emptyFilesSkipped > 0) {
+      console.error(`Warning: skipped ${emptyFilesSkipped} empty file(s) (0 bytes) — not indexed`);
+    }
     try {
       progressStmts.insert.run(loadJson.scanId, loadJson.libraryId, loadJson.vpath || '', files.length || null);
     } catch (_) {}
@@ -1719,7 +1942,8 @@ async function run() {
         console.log(JSON.stringify({
           event: 'scanComplete',
           filesProcessed: 0, filesUnchanged: 0, filesScanned: 0, staleEntriesRemoved: 0,
-          movedTracksRehomed: 0, movedRefsRehomed: 0, folderArtLinked: 0,
+          movedTracksRehomed: 0, movedRefsRehomed: 0, folderArtLinked: 0, albumsAggregated: 0,
+          artistsAggregated: 0,
         }));
         return;
       }
@@ -1782,6 +2006,42 @@ async function run() {
           failedWalkPrefixes, supportedFiles: loadJson.supportedFiles,
           ignoreDotFiles, ignoreDotFolders,
           moveRehome: { libraryId: loadJson.libraryId } });
+
+    // Clean up orphaned artists, albums, and genres. Runs on every
+    // whole-library scan, and on subtree scans that DELETED rows —
+    // sweeping the last track of an album must reap the album now, not
+    // at the next full scan. The orphan probes are global NOT EXISTS
+    // queries, correct to run at any scope; a delete-less subtree scan
+    // still skips them (nothing can be newly orphaned).
+    // yieldBetweenChunks: we are a dedicated scanner process, so the
+    // inter-chunk sleep costs nothing and gives concurrent server
+    // writes a real window during big cleanups.
+    // expectedSchemaVersion: the orphan loops are the widest inter-chunk
+    // windows of the whole scan (three chunked DELETEs with 10-20ms
+    // yields) — re-verify per chunk for the same reason the stale sweep
+    // does.
+    if (!subtreeMode || sweep.removed > 0) {
+      // Replay recorded re-home hops now that the stale sweep has
+      // removed the doomed rows that masked their guards mid-scan —
+      // BEFORE the orphan sweep decides what's a ghost.
+      replayReHomes();
+      cleanupOrphans(db, {
+        yieldBetweenChunks: true,
+        expectedSchemaVersion: schemaVersionAtOpen,
+      });
+    }
+    // V71: recompute the consensus columns of every album the tracks_*_agg
+    // triggers flagged this scan (album-aggregate.js) — AFTER the orphan
+    // sweep, so rows it just reaped are not recomputed first (a starred
+    // trackless ghost survives it and is refreshed to track_count 0).
+    // Runs in subtree mode too — a subtree scan dirties albums like any
+    // other. Same schema guard + inter-chunk yield as the sweeps above.
+    const albumsAggregated = refreshDirtyAlbums(db,
+      { yieldBetweenChunks: true, expectedSchemaVersion: schemaVersionAtOpen });
+    // V72: same for artists (display name = majority spelling, order_name,
+    // counts) — after albums, so album_count sees the surviving rows.
+    const artistsAggregated = refreshDirtyArtists(db,
+      { yieldBetweenChunks: true, expectedSchemaVersion: schemaVersionAtOpen });
     // Structured end-of-scan event — parsed by task-queue.js to decide whether
     // to run the waveform post-processor and to print a human-readable summary.
     // Field shapes mirror the rust-parser's emitter:
@@ -1807,35 +2067,14 @@ async function run() {
       movedTracksRehomed: sweep.movedTracks,
       movedRefsRehomed: sweep.movedRefs,
       folderArtLinked,
+      // V71/V72: album / artist rows whose aggregate columns were recomputed.
+      albumsAggregated,
+      artistsAggregated,
       // Subtrees the scan could not see (their rows were shielded from
       // cleanup) — surfaced so a permanently unreadable directory is
       // operator-visible in the scan summary, not just a stderr line.
       walkErrors
     }));
-
-    // Clean up orphaned artists, albums, and genres. Runs on every
-    // whole-library scan, and on subtree scans that DELETED rows —
-    // sweeping the last track of an album must reap the album now, not
-    // at the next full scan. The orphan probes are global NOT EXISTS
-    // queries, correct to run at any scope; a delete-less subtree scan
-    // still skips them (nothing can be newly orphaned).
-    // yieldBetweenChunks: we are a dedicated scanner process, so the
-    // inter-chunk sleep costs nothing and gives concurrent server
-    // writes a real window during big cleanups.
-    // expectedSchemaVersion: the orphan loops are the widest inter-chunk
-    // windows of the whole scan (three chunked DELETEs with 10-20ms
-    // yields) — re-verify per chunk for the same reason the stale sweep
-    // does.
-    if (!subtreeMode || sweep.removed > 0) {
-      // Replay recorded re-home hops now that the stale sweep has
-      // removed the doomed rows that masked their guards mid-scan —
-      // BEFORE the orphan sweep decides what's a ghost.
-      replayReHomes();
-      cleanupOrphans(db, {
-        yieldBetweenChunks: true,
-        expectedSchemaVersion: schemaVersionAtOpen,
-      });
-    }
     // Art passes stay whole-library-only: both walk disk truth for the
     // entire library (or cache dir), a cost a targeted subtree scan
     // shouldn't pay — and a swept track's art junction rows already

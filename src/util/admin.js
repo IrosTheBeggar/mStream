@@ -4,6 +4,8 @@ import express from 'express';
 import * as auth from './auth.js';
 import * as config from '../state/config.js';
 import * as mStreamServer from '../server.js';
+import * as transcode from '../api/transcode.js';
+import { dirIdentity, defaultFfmpegDir } from './ffmpeg-bootstrap.js';
 import * as dbQueue from '../db/task-queue.js';
 import * as logger from '../logger.js';
 import * as db from '../db/manager.js';
@@ -14,11 +16,11 @@ import { sweepVpathsForActiveClient } from '../torrent/vpath-sweep.js';
 import winston from 'winston';
 import * as dlnaSsdp from '../dlna/ssdp.js';
 import * as dlnaServer from '../dlna/dlna-server.js';
-import * as subsonicServer from '../subsonic/subsonic-server.js';
 import { getDirname } from './esm-helpers.js';
 import { launchWorker } from './worker-process.js';
 import { invalidateWhitelistCache } from './admin-network.js';
-import { updateJsonAtomic, completedWrites } from './atomic-json.js';
+import { updateJsonAtomic, completedWrites, readJsonFile } from './atomic-json.js';
+import WebError from './web-error.js';
 
 const __dirname = getDirname(import.meta.url);
 
@@ -43,7 +45,7 @@ const __dirname = getDirname(import.meta.url);
 const loaded = new WeakMap();   // returned object -> { file, base (deep clone), writes }
 
 export async function loadFile(file) {
-  const doc = JSON.parse(await fs.readFile(file, 'utf-8'));
+  const doc = await readJsonFile(file);
   if (doc && typeof doc === 'object') {
     loaded.set(doc, { file: path.resolve(file), base: structuredClone(doc), writes: completedWrites(file) });
   }
@@ -82,25 +84,52 @@ function mergeChanges(current, base, mine) {
   return out;
 }
 
+// ── One-time onboarding marker ───────────────────────────────────────────────
+
+// Written the moment the FIRST library or FIRST user lands (both call this;
+// it self-no-ops after the first write). The launcher reads the raw config
+// file for this flag to decide whether to auto-open the setup wizard, and
+// the boot log's setup invitation keys off it too — one source of truth the
+// SERVER owns; the wizard itself never touches the config. updateJsonAtomic
+// so a racing settings save can't resurrect a pre-write document. The
+// in-memory mirror keeps this boot's invitation logic coherent without a
+// reboot; no reboot is requested — nothing running consumes the flag live.
+export async function markSetupComplete() {
+  if (config.program.setupComplete) { return; }
+  config.program.setupComplete = true;
+  await updateJsonAtomic(config.configFile, (current) => {
+    current.setupComplete = true;
+    return current;
+  });
+  winston.info('First-run setup marker written (setupComplete: true)');
+}
+
 // ── Directory / Library management (now in SQLite) ──────────────────────────
 
-export async function addDirectory(directory, vpath, autoAccess, isAudioBooks, mstream) {
+export async function addDirectory(directory, vpath, autoAccess, isAudioBooks, followSymlinks, mstream) {
   const stat = await fs.stat(directory);
   if (!stat.isDirectory()) { throw new Error(`${directory} is not a directory`); }
 
+  // A name collision is the caller's request, not a crash. A WebError is
+  // answered with its status + message (and logged as a warn-level
+  // rejection); the plain Error this used to be surfaced as an unhandled
+  // 500 "Server Error" with the reason only in the server log. Same for
+  // the two unknown-library throws below (404).
   const existing = db.getLibraryByName(vpath);
-  if (existing) { throw new Error(`'${vpath}' already exists`); }
+  if (existing) { throw new WebError(`'${vpath}' already exists`, 409); }
 
   const d = db.getDB();
   const type = isAudioBooks ? 'audio-books' : 'music';
-  // follow_symlinks is explicitly set to 0 here rather than relying
-  // on the column default: dev hosts that ran an earlier V21 variant
-  // (nullable column, no DEFAULT) would otherwise get NULL on new
-  // INSERTs. Reader code in task-queue.js is null-safe (`=== 1`) but
-  // we'd rather not leave dangling NULLs in the table.
+  // follow_symlinks is set explicitly (0 or 1, never omitted) rather
+  // than relying on the column default: dev hosts that ran an earlier
+  // V21 variant (nullable column, no DEFAULT) would otherwise get NULL
+  // on new INSERTs. Reader code in task-queue.js is null-safe (`=== 1`)
+  // but we'd rather not leave dangling NULLs in the table. Taking the
+  // flag at creation (not via a follow-up edit) matters because the
+  // caller queues the first scan immediately after this returns.
   const result = d.prepare(
-    'INSERT INTO libraries (name, root_path, type, follow_symlinks) VALUES (?, ?, ?, 0)'
-  ).run(vpath, directory, type);
+    'INSERT INTO libraries (name, root_path, type, follow_symlinks) VALUES (?, ?, ?, ?)'
+  ).run(vpath, directory, type, followSymlinks === true ? 1 : 0);
   const libraryId = Number(result.lastInsertRowid);
 
   if (autoAccess === true) {
@@ -112,6 +141,7 @@ export async function addDirectory(directory, vpath, autoAccess, isAudioBooks, m
   }
 
   db.invalidateCache();
+  await markSetupComplete();
 
   // Add to express routing
   mstream.use(`/media/${vpath}/`, express.static(directory));
@@ -150,7 +180,7 @@ export async function addDirectory(directory, vpath, autoAccess, isAudioBooks, m
  */
 export async function setLibraryFollowSymlinks(vpath, followSymlinks) {
   const library = db.getLibraryByName(vpath);
-  if (!library) { throw new Error(`'${vpath}' not found`); }
+  if (!library) { throw new WebError(`'${vpath}' not found`, 404); }
   db.getDB().prepare(
     'UPDATE libraries SET follow_symlinks = ? WHERE id = ?'
   ).run(followSymlinks ? 1 : 0, library.id);
@@ -183,16 +213,23 @@ export async function deleteLibraryRows(d, libraryId) {
     if (changes === 0) { break; }
     await new Promise((resolve) => setImmediate(resolve));
   }
-  // CASCADE handles what's left: user_libraries, cue_points (indexed by
-  // V63), backup_destinations + their backup_history, and the SET NULL
-  // sweep over play_events.library_id (also indexed by V63 — this was a
-  // full ever-growing-table scan before).
+  // The plug-in download records key on the library NAME (plugin_downloads,
+  // V75), not the id, so they would outlive the library and match a library
+  // re-added under the same name at another root — where "Remove" would
+  // reach a stranger's file. They go to history with the library.
+  const lib = d.prepare('SELECT name FROM libraries WHERE id = ?').get(libraryId);
+  if (lib) {
+    d.prepare('UPDATE plugin_downloads SET removed_at = ?, removed_by = NULL WHERE vpath = ? AND removed_at IS NULL')
+      .run(Date.now(), lib.name);
+  }
+  // CASCADE handles what's left: user_libraries, backup_destinations +
+  // their backup_history.
   d.prepare('DELETE FROM libraries WHERE id = ?').run(libraryId);
 }
 
 export async function removeDirectory(vpath) {
   const library = db.getLibraryByName(vpath);
-  if (!library) { throw new Error(`'${vpath}' not found`); }
+  if (!library) { throw new WebError(`'${vpath}' not found`, 404); }
 
   // Cancel this library's backups BEFORE the cascade below destroys
   // their backup_destinations rows. Without this, an in-flight backup
@@ -261,7 +298,11 @@ export async function removeDirectory(vpath) {
 
 export async function addUser(username, password, admin, vpaths, allowMkdir, allowUpload, allowServerAudio = false) {
   const existing = db.getUserByUsername(username);
-  if (existing) { throw new Error(`'${username}' already exists`); }
+  // A name collision is the caller's request, not a crash: 409, like the
+  // library-name collision in addDirectory. The six `does not exist` guards
+  // below are 404 for the same reason; as plain Errors all of them surfaced
+  // as an unhandled 500 "Server Error" with the reason only in the log.
+  if (existing) { throw new WebError(`'${username}' already exists`, 409); }
 
   const hash = await auth.hashPassword(password);
   const d = db.getDB();
@@ -283,13 +324,20 @@ export async function addUser(username, password, admin, vpaths, allowMkdir, all
   }
 
   db.invalidateCache();
+  await markSetupComplete();
 }
 
 export async function deleteUser(username) {
   const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
   const d = db.getDB();
+  // The account's discovery plug-in jobs stop: a queued one now, a running
+  // one at its next cancel poll (the plug-ins also check the account before
+  // each song). Its rows stay, with user_id going NULL below.
+  const { cancelAllForUser } = await import('../db/discovery-plugin-jobs.js');
+  const stopped = cancelAllForUser(user.id);
+  if (stopped > 0) { winston.info(`deleting user ${username}: cancelled ${stopped} live discovery job(s)`); }
   // CASCADE will delete user_metadata, playlists, playlist_tracks, user_libraries
   d.prepare('DELETE FROM users WHERE id = ?').run(user.id);
 
@@ -298,7 +346,7 @@ export async function deleteUser(username) {
 
 export async function editUserPassword(username, password) {
   const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
   const hash = await auth.hashPassword(password);
   db.getDB().prepare(
@@ -310,7 +358,7 @@ export async function editUserPassword(username, password) {
 
 export async function editUserVPaths(username, vpaths) {
   const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
   const d = db.getDB();
   // Clear existing and re-add
@@ -324,49 +372,28 @@ export async function editUserVPaths(username, vpaths) {
   db.invalidateCache();
 }
 
-export async function editUserAccess(username, admin, allowMkdir, allowUpload, allowFileModify = true, allowServerAudio = false) {
+// allowFileModify left undefined keeps the user's stored value (NULL into
+// the COALESCE below).
+export async function editUserAccess(username, admin, allowMkdir, allowUpload, allowFileModify, allowServerAudio = false) {
   const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
+  const fileModify = allowFileModify === undefined ? null : (allowFileModify ? 1 : 0);
   db.getDB().prepare(
-    'UPDATE users SET is_admin = ?, allow_mkdir = ?, allow_upload = ?, allow_file_modify = ?, allow_server_audio = ? WHERE id = ?'
-  ).run(admin ? 1 : 0, allowMkdir ? 1 : 0, allowUpload ? 1 : 0, allowFileModify ? 1 : 0, allowServerAudio ? 1 : 0, user.id);
+    'UPDATE users SET is_admin = ?, allow_mkdir = ?, allow_upload = ?, allow_file_modify = COALESCE(?, allow_file_modify), allow_server_audio = ? WHERE id = ?'
+  ).run(admin ? 1 : 0, allowMkdir ? 1 : 0, allowUpload ? 1 : 0, fileModify, allowServerAudio ? 1 : 0, user.id);
 
-  db.invalidateCache();
-}
-
-// Set or clear the V35 opt-in Subsonic-specific password. Pass null/empty
-// to clear (revert the user to no token-auth, friendly error message
-// at /rest/* time). Used by both the admin endpoint and (by way of
-// the user-side endpoint) by users managing their own.
-//
-// Imports the encrypt helper lazily — the helper depends on
-// config.program.subsonicSecret which isn't populated until config.setup
-// runs, and admin.js is imported much earlier in the boot path.
-export async function setSubsonicPassword(username, plaintext) {
-  const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
-
-  const d = db.getDB();
-  if (plaintext == null || plaintext === '') {
-    d.prepare('UPDATE users SET subsonic_password_encrypted = NULL WHERE id = ?').run(user.id);
-  } else {
-    const { encryptSubsonicPassword } = await import('./subsonic-password.js');
-    const encrypted = encryptSubsonicPassword(plaintext);
-    d.prepare('UPDATE users SET subsonic_password_encrypted = ? WHERE id = ?').run(encrypted, user.id);
-  }
   db.invalidateCache();
 }
 
 // Set a user's stored Last.fm credentials — the V1 lastfm_user/lastfm_password
 // columns that live directly on the users row. Same lookup-then-UPDATE shape as
-// editUserPassword, and the same storage write the self-service /lastfm/connect
-// endpoint (velvet-stubs.js) uses. Registering the creds with the in-process
-// Scribble session map (warmScrobbleUser) is the route handler's job — that
-// singleton lives in the api layer, so util/ stays out of it.
+// editUserPassword. Registering the creds with the in-process Scribble session
+// map (warmScrobbleUser) is the route handler's job — that singleton lives in
+// the api layer, so util/ stays out of it.
 export async function setUserLastFM(username, lastfmUser, lastfmPassword) {
   const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
   db.getDB().prepare(
     'UPDATE users SET lastfm_user = ?, lastfm_password = ? WHERE id = ?'
@@ -376,27 +403,6 @@ export async function setUserLastFM(username, lastfmUser, lastfmPassword) {
 }
 
 // ── Config file settings (server-level, stay in JSON) ───────────────────────
-
-export async function editUI(ui) {
-  if (config.program.ui === ui) { return; }
-  const loadConfig = await loadFile(config.configFile);
-  loadConfig.ui = ui;
-  // When switching TO ui='subsonic', auto-enable Subsonic same-port if
-  // it's currently disabled / separate-port. The bundled Refix SPA
-  // only works with same-port (its env.js SERVER_URL="" resolves to
-  // the current origin). Leaving the admin to manually fix subsonic
-  // mode after a UI switch produces a broken client with a silent
-  // failure mode — they see Refix's "couldn't reach server" error
-  // with no guidance. Flip it for them and log.
-  if (ui === 'subsonic') {
-    if (!loadConfig.subsonic) { loadConfig.subsonic = {}; }
-    if (loadConfig.subsonic.mode !== 'same-port') {
-      loadConfig.subsonic.mode = 'same-port';
-    }
-  }
-  await saveFile(loadConfig, config.configFile);
-  mStreamServer.reboot();
-}
 
 export async function editPort(port) {
   if (config.program.port === port) { return; }
@@ -424,6 +430,52 @@ export async function editDownloadSizeLimit(val) {
   loadConfig.downloadSizeLimit = val;
   await saveFile(loadConfig, config.configFile);
   config.program.downloadSizeLimit = val;
+}
+
+// Flip one discovery plug-in on or off — live: the registry reads
+// config.program on every call, so the next GET /api/v1/discovery/plugins
+// (and the ping flag) already reflects it. The caller has validated `name`
+// against the registry; this only persists. Other settings the plug-in
+// keeps under the same key survive the write.
+export async function editDiscoveryPlugin(name, enabled) {
+  const loadConfig = await loadFile(config.configFile);
+  loadConfig.discoveryPlugins = loadConfig.discoveryPlugins || {};
+  loadConfig.discoveryPlugins[name] = { ...(loadConfig.discoveryPlugins[name] || {}), enabled };
+  await saveFile(loadConfig, config.configFile);
+  config.program.discoveryPlugins = config.program.discoveryPlugins || {};
+  config.program.discoveryPlugins[name] = { ...(config.program.discoveryPlugins[name] || {}), enabled };
+}
+
+// A discovery plug-in's own settings (yt-dlp's binary, the iTunes storefront)
+// — live: plug-ins read config.program per call. The caller has validated
+// `settings` against the plug-in's config schema and stripped `enabled`
+// (that is the switch above); only the keys it names are written.
+export async function editDiscoveryPluginSettings(name, settings) {
+  const loadConfig = await loadFile(config.configFile);
+  loadConfig.discoveryPlugins = loadConfig.discoveryPlugins || {};
+  loadConfig.discoveryPlugins[name] = { ...(loadConfig.discoveryPlugins[name] || {}), ...settings };
+  await saveFile(loadConfig, config.configFile);
+  config.program.discoveryPlugins = config.program.discoveryPlugins || {};
+  config.program.discoveryPlugins[name] = { ...(config.program.discoveryPlugins[name] || {}), ...settings };
+}
+
+// Patch the discovery job runner's settings (gate, concurrency, retention)
+// — live: the gate is read per request, the cap per runner tick, the clock
+// per retention pass. The caller has Joi-validated `patch`; this persists
+// only the keys it names.
+export async function editDiscoveryJobs(patch) {
+  const loadConfig = await loadFile(config.configFile);
+  loadConfig.discoveryJobs = { ...(loadConfig.discoveryJobs || {}), ...patch };
+  await saveFile(loadConfig, config.configFile);
+  config.program.discoveryJobs = { ...(config.program.discoveryJobs || {}), ...patch };
+}
+
+// Per-user half of the discovery acquisition gate (V74 users.allow_discovery_jobs).
+export async function editUserAllowDiscoveryJobs(username, allow) {
+  const user = db.getUserByUsername(username);
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
+  db.getDB().prepare('UPDATE users SET allow_discovery_jobs = ? WHERE id = ?').run(allow ? 1 : 0, user.id);
+  db.invalidateCache();
 }
 
 export async function editUpload(val) {
@@ -564,6 +616,17 @@ export async function editIgnoreDotFolders(val) {
   loadConfig.scanOptions.ignoreDotFolders = val;
   await saveFile(loadConfig, config.configFile);
   config.program.scanOptions.ignoreDotFolders = val;
+}
+
+// V73: artist names never delimiter-split (scanOptions.artistSplitExceptions).
+// Same live pattern — task-queue reads config.program when it builds each
+// scan's jsonLoad, so the next scan honours the new list.
+export async function editArtistSplitExceptions(list) {
+  const loadConfig = await loadFile(config.configFile);
+  if (!loadConfig.scanOptions) { loadConfig.scanOptions = {}; }
+  loadConfig.scanOptions.artistSplitExceptions = list;
+  await saveFile(loadConfig, config.configFile);
+  config.program.scanOptions.artistSplitExceptions = list;
 }
 
 // Filesystem-watcher toggle. Persist + in-memory like the others; the
@@ -718,6 +781,17 @@ export async function editRotationDays(val) {
   config.program.discoveryP2p.rotationDays = val;
 }
 
+// RSS ceiling (MB) for the sidecar memory watchdog (0 = watchdog off).
+// Live: the mesh-health watch reads the config fresh every tick, so the
+// next tick enforces the new ceiling — no restart, no stack bounce.
+export async function editSidecarMaxRssMb(val) {
+  const loadConfig = await loadFile(config.configFile);
+  if (!loadConfig.discoveryP2p) { loadConfig.discoveryP2p = {}; }
+  loadConfig.discoveryP2p.sidecarMaxRssMb = val;
+  await saveFile(loadConfig, config.configFile);
+  config.program.discoveryP2p.sidecarMaxRssMb = val;
+}
+
 // Append a bootstrap peer (deduplicated) so a friend joined through the
 // UI survives restarts — the join RPC itself is session-only.
 export async function editAddBootstrapPeer(val) {
@@ -834,6 +908,30 @@ export async function editAlbumArtServices(val) {
 // Lyrics backfill knobs live under config.lyrics (not scanOptions).
 // Both are LIVE — the backfill worker reads them fresh per pass, so no
 // reboot is needed.
+// ── Listening-history settings (config.stats; live, no reboot) ──
+// The retention sweep and the ingest's counted rule both read
+// config.program.stats at run time, so a saved value applies to the next
+// sweep / the next batch of plays without a restart.
+export async function editStatsRetention(retentionMonths) {
+  const loadConfig = await loadFile(config.configFile);
+  if (!loadConfig.stats) { loadConfig.stats = {}; }
+  loadConfig.stats.retentionMonths = retentionMonths;
+  await saveFile(loadConfig, config.configFile);
+  if (!config.program.stats) { config.program.stats = {}; }
+  config.program.stats.retentionMonths = retentionMonths;
+}
+
+export async function editStatsThresholds({ playThresholdMs, playThresholdFraction }) {
+  const loadConfig = await loadFile(config.configFile);
+  if (!loadConfig.stats) { loadConfig.stats = {}; }
+  loadConfig.stats.playThresholdMs = playThresholdMs;
+  loadConfig.stats.playThresholdFraction = playThresholdFraction;
+  await saveFile(loadConfig, config.configFile);
+  if (!config.program.stats) { config.program.stats = {}; }
+  config.program.stats.playThresholdMs = playThresholdMs;
+  config.program.stats.playThresholdFraction = playThresholdFraction;
+}
+
 export async function editLyricsBackfill(val) {
   const loadConfig = await loadFile(config.configFile);
   if (!loadConfig.lyrics) { loadConfig.lyrics = {}; }
@@ -909,6 +1007,76 @@ export async function editAutoUpdate(val) {
   config.program.transcode.autoUpdate = val;
 }
 
+// Point transcode.ffmpegDirectory somewhere else (the admin panel's FFmpeg
+// Directory). Live, no soft reboot: persisted, then ffmpeg is resolved again
+// from the new directory (transcode.reinit). Resolves { changed } once the
+// change is in place; the resolution goes on in the background, since a
+// directory with no ffmpeg in it means a download that can take minutes (the
+// panel follows it through GET /api/v1/admin/transcode).
+//
+// Changes run one at a time, each deciding "unchanged" against the one before
+// it. Run side by side, a change back to the current directory could look
+// unchanged while another change was still saving, and answer `changed:
+// false` for a directory that was then replaced. `dir` has been checked by
+// the caller: an absolute path to a directory that exists.
+//
+// The same directory spelled differently (case on Windows, a symlink) is no
+// change (dirIdentity). The default directory is stored as no setting at all,
+// so the config keeps following dataRoot if that ever moves (a relocated
+// portable install).
+let ffmpegDirectoryChange = Promise.resolve();
+
+export function editFfmpegDirectory(dir) {
+  const run = ffmpegDirectoryChange.then(async () => {
+    const previous = config.program.transcode.ffmpegDirectory;
+    if (previous && dirIdentity(previous) === dirIdentity(dir)) { return { changed: false }; }
+    const isDefault = dirIdentity(dir) === dirIdentity(defaultFfmpegDir());
+    const next = isDefault ? defaultFfmpegDir() : dir;
+    const loadConfig = await loadFile(config.configFile);
+    if (isDefault) {
+      if (loadConfig.transcode) { delete loadConfig.transcode.ffmpegDirectory; }
+    } else {
+      if (!loadConfig.transcode) { loadConfig.transcode = {}; }
+      loadConfig.transcode.ffmpegDirectory = dir;
+    }
+    await saveFile(loadConfig, config.configFile);
+    config.program.transcode.ffmpegDirectory = next;
+    winston.info(`[admin] transcode.ffmpegDirectory changed from ${previous} to ${next}${isDefault ? ' (the default)' : ''}: resolving ffmpeg again`);
+    transcode.reinit().catch((err) => {
+      winston.error(`[admin] ffmpeg could not be resolved from ${next}`, { stack: err });
+    });
+    return { changed: true };
+  });
+  ffmpegDirectoryChange = run.catch(() => {});
+  return run;
+}
+
+// Release auto-update settings (util/update-check.js). Same live-effect
+// contract as editAutoUpdate above: the checker reads config.program.updates
+// at each firing, so no reboot is needed. Written through updateJsonAtomic —
+// the read and the write are ONE serialized step, so a settings POST racing
+// any other config save can't resurrect the document it read before that
+// save landed (the plain load-then-save shape loses that race).
+async function editUpdatesField(field, val) {
+  await updateJsonAtomic(config.configFile, (doc) => {
+    // updateJsonAtomic hands us null for ANY read failure — absent file,
+    // but also a transiently locked or momentarily unparsable one. The
+    // config file always exists on a booted server, so null here means
+    // "could not read it": throwing 500s the settings POST and leaves the
+    // file intact, instead of replacing the operator's whole config with
+    // just an updates block.
+    if (doc === null) { throw new Error('config file unreadable - not overwriting it'); }
+    if (!doc.updates) { doc.updates = {}; }
+    doc.updates[field] = val;
+    return doc;
+  });
+  config.program.updates[field] = val;
+}
+
+export function editUpdatesCheck(val) { return editUpdatesField('check', val); }
+export function editUpdatesMode(val) { return editUpdatesField('mode', val); }
+export function editUpdatesSkipVersion(val) { return editUpdatesField('skipVersion', val); }
+
 // Set the SQLite synchronous mode for the main DB connection (FULL | NORMAL).
 // Persisted to config and applied to the live connection immediately —
 // PRAGMA synchronous is per-connection and takes effect on the next
@@ -977,22 +1145,6 @@ export async function editAdminAccess({ mode, whitelist }) {
   config.program.lockAdmin = (mode === 'none');
   // The whitelist BlockList is cached in admin-network.js; rebuild it.
   invalidateWhitelistCache();
-}
-
-// Legacy lock-api toggle, preserved for the velvet admin UI's existing
-// POST /api/v1/admin/lock-api endpoint. A thin shim over the richer
-// adminAccess setting. lock=true always fully disables (mode='none'). lock=false
-// (unlock) only relaxes to 'all' when currently fully locked — if the operator
-// has configured a richer mode ('localhost'/'whitelist'), a boolean unlock must
-// NOT silently strip their IP gate, since the boolean can't represent it.
-export async function lockAdminApi(val) {
-  if (val) {
-    await editAdminAccess({ mode: 'none' });
-    return;
-  }
-  if (config.program.adminAccess?.mode === 'none') {
-    await editAdminAccess({ mode: 'all' });
-  }
 }
 
 export async function editDlnaBrowse(browse) {
@@ -1066,33 +1218,6 @@ export async function enableDlna(mode, port) {
   dlnaServer.stop();
   if (mode !== 'disabled') { dlnaSsdp.start(); }
   if (mode === 'separate-port') { dlnaServer.start(); }
-}
-
-export async function enableSubsonic(mode, port) {
-  const effectivePort = port !== undefined ? port : config.program.subsonic.port;
-  if (mode === config.program.subsonic.mode && effectivePort === config.program.subsonic.port) { return; }
-
-  const prevMode = config.program.subsonic.mode;
-
-  const loadConfig = await loadFile(config.configFile);
-  if (!loadConfig.subsonic) { loadConfig.subsonic = {}; }
-  loadConfig.subsonic.mode = mode;
-  if (port !== undefined) { loadConfig.subsonic.port = port; }
-  await saveFile(loadConfig, config.configFile);
-  config.program.subsonic.mode = mode;
-  if (port !== undefined) { config.program.subsonic.port = port; }
-
-  // same-port registers /rest/* routes on the main Express app, which needs a
-  // full reboot to take effect or be removed. Express doesn't support
-  // dynamic middleware removal.
-  if (mode === 'same-port' || prevMode === 'same-port') {
-    mStreamServer.reboot();
-    return;
-  }
-
-  // disabled ↔ separate-port: hot-swap the secondary server in place.
-  subsonicServer.stop();
-  if (mode === 'separate-port') { subsonicServer.start(); }
 }
 
 export async function removeSSL() {
@@ -1267,7 +1392,7 @@ export async function editTorrentQbittorrent(creds) {
 // 0 (fail-closed) — see SCHEMA_V36.
 export async function editUserAllowTorrent(username, allowTorrent) {
   const user = db.getUserByUsername(username);
-  if (!user) { throw new Error(`'${username}' does not exist`); }
+  if (!user) { throw new WebError(`'${username}' does not exist`, 404); }
 
   db.getDB().prepare(
     'UPDATE users SET allow_torrent = ? WHERE id = ?'

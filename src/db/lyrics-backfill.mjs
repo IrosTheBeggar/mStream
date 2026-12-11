@@ -30,7 +30,7 @@ import path from 'path';
 import { DatabaseSync } from './sqlite-driver.js';
 import Joi from 'joi';
 import { LYRICS_PROVIDERS } from './lyrics-lookup-lib.js';
-import { lrcToSearchText } from '../api/subsonic/lrc-parser.js';
+import { lrcToSearchText } from '../util/lrc-parser.js';
 
 const SCHEMA_GUARD_EXIT = 3;
 
@@ -74,7 +74,8 @@ if (validationError) {
 // ── Open SQLite database ─────────────────────────────────────────────────────
 
 const db = new DatabaseSync(cfg.dbPath);
-db.exec('PRAGMA journal_mode = WAL');
+// No journal_mode here: the server sets it on the database header and this
+// connection inherits it (src/db/journal-mode.js).
 db.exec('PRAGMA foreign_keys = ON');
 db.exec('PRAGMA busy_timeout = 5000');
 

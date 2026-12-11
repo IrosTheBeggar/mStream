@@ -2,14 +2,13 @@
  * Tests for the status/admin heavy-hitter fixes (audit PR-E: H6, H2, M1,
  * M3):
  *
- *   - V63 puts library_id indexes on cue_points + play_events, and the
- *     discovery V2 partial index backs the coverage counts;
+ *   - the discovery V2 partial index backs the coverage counts;
  *   - getEnrichmentCoverage serves STALE data on TTL expiry and refreshes
  *     off-request (stale-while-revalidate), memoises the globally-scoped
  *     passes across library signatures, and force:true still recomputes
  *     synchronously;
- *   - deleteLibraryRows removes >chunk-size libraries fully (tracks,
- *     cascades, play_events SET NULL) without a single monolithic DELETE;
+ *   - deleteLibraryRows removes >chunk-size libraries fully (tracks +
+ *     cascades) without a single monolithic DELETE;
  *   - POST /api/v1/share caps the playlist at the producer, and
  *     GET /api/v1/admin/db/shared returns counts, never blobs (live
  *     server).
@@ -27,10 +26,24 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startServer } from '../helpers/server.mjs';
 
-// Captured at import by enrichment-status-lib.js — set before the dynamic
-// imports below. Long enough that back-to-back calls in one test stay
-// inside the window, short enough that "aging out" is a quick sleep.
-process.env.MSTREAM_TEST_COVERAGE_TTL_MS = '150';
+// The window enrichment-status-lib.js keeps its memos for. It captures the
+// value at import, so it is set before the dynamic imports below.
+const TTL_MS = 150;
+process.env.MSTREAM_TEST_COVERAGE_TTL_MS = String(TTL_MS);
+
+// The memos' windows are measured with Date.now(), and the cache tests below
+// hold that clock and move it by hand: nothing but Date is held, so timers
+// and the event loop run as usual, and node:test puts the real clock back
+// when the test ends. Returns the way to move it.
+//   Left to the real clock, those tests depended on how busy the machine
+// was. "Back to back" was taken to mean "inside the window", and a first,
+// cold compute that took longer than the window had aged the global memo
+// out before the second signature asked. On a loaded machine that was a
+// failure in every few runs.
+function holdClock(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  return (ms) => t.mock.timers.tick(ms);
+}
 
 let testRoot;
 let config, manager, ddb, coverage, adminUtil;
@@ -83,66 +96,89 @@ after(() => {
 
 // ── migrations ──────────────────────────────────────────────────────────────
 
-describe('V63 + discovery V2 indexes', () => {
-  test('library_id indexes exist on cue_points and play_events', () => {
-    const names = manager.getDB().prepare(
-      "SELECT name FROM sqlite_master WHERE type='index' AND name IN "
-      + "('idx_cue_points_library','idx_play_events_library')"
-    ).all().map((r) => r.name).sort();
-    assert.deepEqual(names, ['idx_cue_points_library', 'idx_play_events_library']);
-  });
-
-  test('discovery.db lands at V2 with the embedded-model partial index', () => {
+describe('discovery V2 indexes', () => {
+  // V2's partial index, widened by V4 to the mood pin (same name stem, the
+  // V2 one dropped as its prefix).
+  test('discovery.db lands at the current schema with the embedded-model partial index', () => {
     const d2 = ddb.getDiscoveryDb();
-    assert.equal(d2.prepare('PRAGMA user_version').get().user_version, 2);
+    const v = d2.prepare('PRAGMA user_version').get().user_version;
+    assert.equal(v, ddb.DISCOVERY_SCHEMA_VERSION);
+    assert.ok(v >= 4, 'the V4 index swap has been applied');
     const idx = d2.prepare(
-      "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_discovery_tracks_embedded_model'"
+      "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_discovery_tracks_embedded_model_mood'"
     ).get();
     assert.ok(idx, 'partial index present');
+    assert.match(idx.sql, /\(model_id, audio_hash, mood_version\)/);
     assert.match(idx.sql, /WHERE embedding IS NOT NULL/);
+  });
+
+  test('the status counts — embeddings and moods — seek through it', () => {
+    const d2 = ddb.getDiscoveryDb();
+    for (const [sql, params] of [
+      ['SELECT COUNT(*) AS n FROM discovery_tracks WHERE embedding IS NOT NULL AND model_id = ?', ['m']],
+      ['SELECT COUNT(*) AS n FROM discovery_tracks WHERE embedding IS NOT NULL AND model_id = ? AND mood_version = ?', ['m', '1']],
+    ]) {
+      const plan = d2.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((r) => r.detail).join(' | ');
+      assert.match(plan, /idx_discovery_tracks_embedded_model_mood/, plan);
+    }
   });
 });
 
 // ── H6: stale-while-revalidate coverage ─────────────────────────────────────
 
 describe('getEnrichmentCoverage caching', () => {
-  test('fresh window serves the memo; expiry serves STALE and refreshes off-request', async () => {
+  test('fresh window serves the memo; expiry serves STALE and refreshes off-request', async (t) => {
+    const advance = holdClock(t);
     coverage.invalidateCoverageCache();
     const c1 = coverage.getEnrichmentCoverage([L1]);
     assert.equal(c1.totals.tracks, 5);
+    advance(TTL_MS - 1);
     assert.equal(coverage.getEnrichmentCoverage([L1]), c1, 'inside the TTL: same object');
 
     // Change the world, age the memo out.
     manager.getDB().prepare("INSERT INTO tracks (filepath, library_id, title) VALUES ('a5.mp3', ?, 'A5')")
       .run(L1);
-    await sleep(200);   // > MSTREAM_TEST_COVERAGE_TTL_MS
+    advance(2);         // one millisecond past the window
 
     const stale = coverage.getEnrichmentCoverage([L1]);
     assert.equal(stale, c1, 'expired memo is served AS-IS — the poll never blocks on a recompute');
     assert.equal(stale.totals.tracks, 5, 'still the old count');
 
-    // The chunked background refresh lands within a few ticks.
-    let fresh;
-    for (let i = 0; i < 50; i++) {
+    // The chunked background refresh lands within a few turns of the event
+    // loop. How long those take is the machine's business: ask until it has.
+    let fresh = c1;
+    for (let i = 0; i < 500 && fresh === c1; i++) {
       await sleep(20);
       fresh = coverage.getEnrichmentCoverage([L1]);
-      if (fresh !== c1) { break; }
     }
     assert.notEqual(fresh, c1, 'background refresh replaced the memo');
+    // Six, not five: the refresh began after the insert. One begun by the
+    // read inside the window would have counted before it.
     assert.equal(fresh.totals.tracks, 6, 'and it sees the new track');
   });
 
-  test('globally-scoped passes are shared across library signatures', () => {
+  test('globally-scoped passes are shared across library signatures', (t) => {
+    // One window: the clock stands still while both signatures ask.
+    const advance = holdClock(t);
     coverage.invalidateCoverageCache();
     const a = coverage.getEnrichmentCoverage([L1]);
     const b = coverage.getEnrichmentCoverage([L2]);
     assert.notEqual(a, b, 'different signatures, different snapshots');
+    assert.ok(a.passes.waveform && a.passes.discovery, 'both global passes have counts to share');
     assert.equal(a.passes.waveform, b.passes.waveform,
       'waveform counts computed once for both signatures');
     assert.equal(a.passes.discovery, b.passes.discovery,
       'discovery counts computed once for both signatures');
     assert.equal(a.totals.tracks, 6);
     assert.equal(b.totals.tracks, 3, 'library-scoped counts still differ');
+
+    // And for one window only. A signature that first asks after it has
+    // passed gets counts of its own, which is also the proof that the clock
+    // held here is the one the memo reads.
+    advance(TTL_MS + 1);
+    const c = coverage.getEnrichmentCoverage([L3]);
+    assert.notEqual(c.passes.waveform, a.passes.waveform, 'a new window, a new waveform count');
+    assert.notEqual(c.passes.discovery, a.passes.discovery, 'and a new discovery count');
   });
 
   test('force recomputes synchronously', () => {
@@ -163,22 +199,12 @@ describe('deleteLibraryRows', () => {
     d.exec('BEGIN');
     const insT = d.prepare('INSERT INTO tracks (filepath, library_id, title) VALUES (?, ?, ?)');
     for (let i = 0; i < 1200; i++) { insT.run(`c${i}.mp3`, L3, `C${i}`); }
-    d.prepare(`INSERT INTO users (username, password, salt) VALUES ('pe-user', 'x', 'y')`).run();
-    const uid = d.prepare("SELECT id FROM users WHERE username='pe-user'").get().id;
-    d.prepare(`INSERT INTO cue_points (filepath, library_id, position) VALUES ('c0.mp3', ?, 1.5)`).run(L3);
-    d.prepare(`INSERT INTO play_events (event_id, user_id, filepath, library_id)
-               VALUES ('pe-evt-1', ?, 'c0.mp3', ?)`).run(uid, L3);
     d.exec('COMMIT');
 
     await adminUtil.deleteLibraryRows(d, L3);
 
     assert.equal(d.prepare('SELECT COUNT(*) AS n FROM tracks WHERE library_id = ?').get(L3).n, 0);
     assert.equal(d.prepare('SELECT COUNT(*) AS n FROM libraries WHERE id = ?').get(L3).n, 0);
-    assert.equal(d.prepare('SELECT COUNT(*) AS n FROM cue_points WHERE library_id = ?').get(L3).n, 0,
-      'cue_points cascade');
-    const pe = d.prepare("SELECT library_id FROM play_events WHERE event_id = 'pe-evt-1'").get();
-    assert.ok(pe, 'play event survives the library');
-    assert.equal(pe.library_id, null, 'library_id nulled by the cascade');
     // Other libraries untouched.
     assert.equal(d.prepare('SELECT COUNT(*) AS n FROM tracks WHERE library_id = ?').get(L1).n, 7);
   });

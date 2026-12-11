@@ -33,28 +33,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
+import { findFreePort } from '../helpers/free-port.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { NO_DOWNLOADS_ENV } from '../helpers/server-env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-async function waitForReady(baseUrl, timeoutMs = 30_000) {
+// 90 s, not 30: the same loaded-CI-runner ceiling test/helpers/server.mjs
+// uses for this wait — a starved Windows shard has expired 30 s at boot.
+async function waitForReady(baseUrl, timeoutMs = 90_000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
@@ -81,7 +72,6 @@ async function bootMstream(tmpDir, musicDir, extraConfig = {}) {
     // header becomes req.ip, letting us simulate remote clients.
     trustProxy: true,
     dlna:     { mode: 'disabled' },
-    subsonic: { mode: 'disabled' },
     folders:  { testlib: { root: musicDir } },
     storage: {
       albumArtDirectory:   path.join(tmpDir, 'image-cache'),
@@ -103,7 +93,7 @@ async function bootMstream(tmpDir, musicDir, extraConfig = {}) {
     {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NODE_ENV: 'test' },
+      env: { ...process.env, NODE_ENV: 'test', ...NO_DOWNLOADS_ENV },
     },
   );
   proc.stdout.on('data', () => {});
@@ -346,73 +336,6 @@ describe('live mode change without reboot', () => {
     assert.equal(loop.status, 200, 'loopback reachable under the new localhost mode');
     const body = await loop.json();
     assert.equal(body.adminAccess.mode, 'localhost', 'config reflects the live change');
-  });
-});
-
-// ────────────────────────────────────────────────────────────────────
-
-describe('legacy lock-api alias semantics', () => {
-  // NOTE on the round-trip: once lock-api{lock:true} flips mode to 'none',
-  // the admin guard's first check (config.program.lockAdmin===true → 405)
-  // fires for EVERY /api/v1/admin/* route — including lock-api itself. So a
-  // subsequent {lock:false} can't reach its handler over HTTP; relaxing from
-  // 'none' is an out-of-band (config-edit + reboot) operation by design. We
-  // therefore exercise each lock-api branch against the behavior it actually
-  // produces rather than asserting an impossible none→all HTTP transition:
-  //   • lock:true   → mode 'none', admin disabled (verified below).
-  //   • lock:false  → no-op when already non-'none' (preserves the richer
-  //                   configured mode), call returns 200 (verified below).
-  let tmpDir, server;
-
-  before(async () => {
-    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mstream-aa-lockapi-'));
-    const musicDir = path.join(tmpDir, 'music');
-    await fs.mkdir(musicDir, { recursive: true });
-    server = await bootMstream(tmpDir, musicDir, { adminAccess: { mode: 'all' } });
-  });
-
-  after(async () => {
-    if (server?.proc) await killProc(server.proc);
-    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-  });
-
-  function postLockApi(lock) {
-    return fetch(`${server.baseUrl}/api/v1/admin/lock-api`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lock }),
-    });
-  }
-
-  test('{lock:false} on a non-none mode is a no-op that preserves the mode', async () => {
-    // We boot 'all'. lock:false must NOT touch the configured mode (it only
-    // relaxes when currently 'none'), and admin stays reachable.
-    const r = await postLockApi(false);
-    assert.equal(r.status, 200, 'unlock call succeeds');
-
-    const cfg = await getAdminConfig(server.baseUrl);
-    assert.equal(cfg.status, 200, 'admin still reachable after a no-op unlock');
-    const body = await cfg.json();
-    assert.equal(body.adminAccess.mode, 'all', "lock:false left the 'all' mode intact");
-  });
-
-  test('{lock:true} disables admin → 405', async () => {
-    // Run after the no-op-unlock test (node:test runs tests in source order
-    // within a describe), so we are still in 'all' and the call gets through.
-    const lock = await postLockApi(true);
-    assert.equal(lock.status, 200, 'lock-api call itself succeeds while still unlocked');
-
-    const locked = await getAdminConfig(server.baseUrl);
-    assert.equal(locked.status, 405, 'lock:true must map to mode none (admin disabled)');
-    const body = await locked.json();
-    assert.equal(body.error, 'Admin API Disabled');
-  });
-
-  test('once locked, lock-api itself is gated (405) — relaxing from none is out-of-band', async () => {
-    // Confirms the documented limitation above: the unlock can't reach its
-    // handler because the admin guard short-circuits the locked surface.
-    const unlock = await postLockApi(false);
-    assert.equal(unlock.status, 405, 'lock-api is behind the same guard it disabled');
   });
 });
 

@@ -5,9 +5,11 @@
 // cryptographic EndpointId instead of an IP:port.
 //
 // Shape ("iroh as a transport tunnel"): we DON'T touch mStream's existing
-// HTTP/Subsonic/DLNA stack. We bind an Iroh endpoint that accepts QUIC
+// HTTP/DLNA stack. We bind an Iroh endpoint that accepts QUIC
 // connections on a custom ALPN and proxies each bi-directional stream to the
-// local mStream HTTP server on 127.0.0.1:<port>. One QUIC stream per client TCP
+// loopback bridge listener server.js opens for it: plain HTTP on 127.0.0.1,
+// whatever address and TLS setting the public listener has
+// (util/bridge-listener.js, mStream#1101). One QUIC stream per client TCP
 // connection, so full HTTP semantics (keep-alive, range/seek, parallel
 // requests) are preserved — a plain TCP-over-QUIC tunnel.
 //
@@ -20,11 +22,13 @@
 // (not the sniffable QUIC ALPN). mStream's normal auth wall still gates the API
 // behind the tunnel — the secret only gates the pipe.
 //
-// PORTABILITY: @number0/iroh is an optional, prebuilt-native dependency with no
-// binary for some platforms (e.g. Intel macOS). It is loaded LAZILY via dynamic
-// import inside start()/connectTunnel(), so importing this module never throws;
-// the boot site wraps start() in try/catch and simply leaves the feature off if
-// the binary can't load.
+// PORTABILITY: @number0/iroh is an optional, prebuilt-native dependency that
+// upstream does not publish for every platform (npm has no darwin-x64 package
+// at all; the Intel-Mac bundle carries one CI builds from iroh's own source
+// instead — see bin/iroh/README.md — while a source install there has none).
+// It is loaded LAZILY via dynamic import inside start()/connectTunnel(), so
+// importing this module never throws; the boot site wraps start() in try/catch
+// and simply leaves the feature off if the binary can't load.
 //
 // The native loader, the byte pumps, and the ticket-envelope helpers are shared
 // with the federation endpoint — they live in src/state/iroh-common.js and are
@@ -36,11 +40,11 @@ import winston from 'winston';
 import {
   loadIroh,
   asBuffer,
-  delay,
   bridgeStreamToBackend,
   buildEnvelope,
-  parseEnvelope,
-} from './iroh-common.js';
+  parseEnvelope, describeAddr, handshakeTrace, ticketAddr,
+  getBridgeTarget, createBridgeCheck } from './iroh-common.js';
+import { withTimeout, settleWithin } from '../util/async.js';
 
 // Shared plumbing re-exported for existing consumers.
 export {
@@ -68,6 +72,7 @@ let connectSecretBuf = null; // Buffer the handshake compares against
 // still-closing endpoint, returned as a no-op, and the tunnel stayed dead
 // until the next process restart (same shape discovery-p2p-stack.js fixed).
 let stopping = null;
+const bridgeCheck = createBridgeCheck('[iroh] tunnel');
 
 // ---------------------------------------------------------------------------
 // Composite ticket (what the QR encodes): EndpointTicket + connectSecret.
@@ -112,9 +117,11 @@ export function parseCompositeTicket(code) {
 // Validate the shared-secret handshake on a freshly-accepted connection. The
 // client's FIRST bi-stream carries the secret; we compare constant-time and
 // reply OK / NO. Returns true iff the secret matched.
-async function authenticateConnection(conn) {
+async function authenticateConnection(conn, tr) {
   const authBi = await conn.acceptBi();
+  tr?.stage('read');
   const sent = Buffer.from(await authBi.recv.readToEnd(HANDSHAKE_LIMIT));
+  tr?.stage(`reply (${sent.length} bytes)`);
   const ok = sent.length === connectSecretBuf.length && crypto.timingSafeEqual(sent, connectSecretBuf);
   try {
     await authBi.send.writeAll(Array.from(Buffer.from(ok ? 'OK' : 'NO')));
@@ -149,30 +156,34 @@ async function runAcceptLoop(ep, targetHost, targetPort) {
     }
     if (incoming === null) { break; } // endpoint closed
     (async () => {
+      const tr = handshakeTrace('[iroh]');
       let remote = '(unknown)';
       try {
         const accepting = await incoming.accept();
+        tr.stage('connect');
         const conn = await accepting.connect();
         try { remote = conn.remoteId().toString(); } catch (_err) { /* noop */ }
-        const authed = await authenticateConnection(conn);
+        tr.stage('stream', remote);
+        const authed = await authenticateConnection(conn, tr);
         if (!authed) {
-          winston.warn(`[iroh] rejected connection from ${remote} (bad connect secret)`);
+          tr.end('rejected (bad connect secret)', 'warn');
           try { conn.close(1n, Array.from(Buffer.from('unauthorized'))); } catch (_err) { /* noop */ }
           return;
         }
-        winston.info(`[iroh] tunnel connection authorized: ${remote}`);
+        tr.end('authorized');
         await acceptConnection(conn, targetHost, targetPort);
         winston.info(`[iroh] tunnel connection closed: ${remote}`);
       } catch (err) {
-        winston.debug(`[iroh] incoming connection dropped (${remote}): ${err?.message}`);
+        tr.end(`dropped: ${err?.message}`, 'warn');
       }
     })();
   }
 }
 
 // Start the tunnel.
-//   targetPort    (required) local port to proxy accepted streams to (mStream).
-//   targetHost    backend host, default loopback.
+//   targetPort    local port to proxy accepted streams to; default: the bridge
+//                 target server.js registers (iroh-common setBridgeTarget).
+//   targetHost    backend host for targetPort, default loopback.
 //   secretKey     32-byte endpoint identity (Buffer/array or base64 string).
 //   connectSecret shared pipe secret (Buffer or base64 string) the client must present.
 //   awaitOnline   wait (bounded) for a home relay so the ticket has relay info (default true).
@@ -182,7 +193,8 @@ export async function start({ targetPort, targetHost = '127.0.0.1', secretKey, c
     try { await stopping; } catch (_err) { /* stop() is best-effort */ }
   }
   if (endpoint) { return { endpointId: endpointIdStr }; }
-  if (!targetPort) { throw new Error('iroh.start: targetPort is required'); }
+  const target = targetPort ? { targetHost, targetPort } : await getBridgeTarget();
+  if (!target) { throw new Error('iroh.start: targetPort is required (no bridge target registered)'); }
   if (!connectSecret) { throw new Error('iroh.start: connectSecret is required'); }
 
   irohMod = await loadIroh();
@@ -196,20 +208,26 @@ export async function start({ targetPort, targetHost = '127.0.0.1', secretKey, c
   endpointIdStr = ep.id().toString();
 
   if (awaitOnline) {
-    await Promise.race([ep.online().catch(() => {}), delay(8000)]);
+    const t0 = Date.now();
+    const online = await settleWithin(ep.online().then(() => true).catch(() => false), 8000, false);
+    winston.info(`[iroh] endpoint ${online ? 'online' : 'NOT online'} after ${Date.now() - t0}ms: ${describeAddr(ep)}`);
   }
   // stop() ran while we waited for the relay (a soft reboot lands here when
   // an admin saves right after boot): ep is closed and the state cleared —
   // nothing to serve, and the reboot's own start() brings the tunnel back.
   if (endpoint !== ep) { return { endpointId: null }; }
 
-  runAcceptLoop(ep, targetHost, targetPort); // detached; ends when the endpoint closes
-  winston.info(`[iroh] tunnel up — endpointId=${endpointIdStr} -> ${targetHost}:${targetPort}`);
+  runAcceptLoop(ep, target.targetHost, target.targetPort); // detached; ends when the endpoint closes
+  winston.info(`[iroh] tunnel up — endpointId=${endpointIdStr} -> ${target.targetHost}:${target.targetPort}`);
+  bridgeCheck.run(target);
   return { endpointId: endpointIdStr };
 }
 
 // The base32 EndpointId string, or null if not started.
 export function getEndpointId() { return endpointIdStr; }
+
+// { bridgeOk, bridgeError } of the probe start() ran against its target.
+export function getBridgeCheck() { return bridgeCheck.get(); }
 
 // The EndpointAddr (id + relay + direct addresses), or null if not started.
 export function getEndpointAddr() {
@@ -220,7 +238,8 @@ export function getEndpointAddr() {
 // The composite QR string (EndpointTicket + connectSecret), or null if not started.
 export function getTicket() {
   if (!endpoint || !irohMod) { return null; }
-  const ticketStr = irohMod.EndpointTicket.fromAddr(endpoint.addr()).toString();
+  const ticketStr = irohMod.EndpointTicket.fromAddr(ticketAddr(irohMod, endpoint)).toString();
+  if (process.env.MSTREAM_IROH_TRACE === '1') { winston.info(`[iroh] pairing code issued: ${describeAddr(endpoint)}`); }
   return buildCompositeTicket(ticketStr, connectSecretBuf);
 }
 
@@ -235,6 +254,7 @@ export async function stop() {
   endpoint = null;
   endpointIdStr = null;
   connectSecretBuf = null;
+  bridgeCheck.clear();
   stopping = (async () => {
     try { await ep.close(); } catch (_err) { /* best effort */ }
   })();
@@ -257,14 +277,12 @@ export async function connectTunnel(compositeTicket, { awaitOnline = true } = {}
   // Cross-network: establish our own home relay BEFORE dialing, else the first
   // stream can reset on a not-ready path.
   if (awaitOnline) {
-    await Promise.race([client.online().catch(() => {}), delay(8000)]);
+    await settleWithin(client.online().catch(() => {}), 8000);
   }
 
   const addr = EndpointTicket.fromString(ticket).endpointAddr();
-  const conn = await Promise.race([
-    client.connect(addr, TUNNEL_ALPN),
-    new Promise((_r, rej) => setTimeout(() => rej(new Error('connect timed out after 25s')), 25000)),
-  ]);
+  const conn = await withTimeout(
+    client.connect(addr, TUNNEL_ALPN), 25000, 'connect timed out after 25s');
 
   // Secret handshake on the first bi-stream.
   const authBi = await conn.openBi();

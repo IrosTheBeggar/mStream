@@ -1,22 +1,69 @@
-import commandExists from "command-exists";
-import { spawn } from "child_process";
+// Youtube DL: download a YouTube URL the user pasted into a library folder.
+// The yt-dlp mechanics (binary, download, cover, tags) live in
+// src/util/yt-dlp.js, shared with the discovery "youtube" plug-in; the row
+// insert in src/db/insert-downloaded-track.js, shared with every download;
+// the per-account job list in ./ytdl-jobs.js.
+//
+//   POST /api/v1/ytdl            check the name, then start: { message, id, fileName }
+//                                — or 409 { error, reason: 'exists', fileName } when the
+//                                folder already has that name (nothing is started)
+//   GET  /api/v1/ytdl/metadata   what the link is (title, artist, … fileStem, isLive)
+//   GET  /api/v1/ytdl/downloads  the caller's jobs, newest first; settled ones kept 24 h
+//
+// The name check reads the file name yt-dlp will give the download before
+// downloading (one metadata call, which a lookup a moment earlier has
+// usually made already — the probe cache below). The never-replace check at
+// the move stays: a file that turns up while the download runs is still
+// never overwritten.
+
 import winston from "winston";
 import Joi from 'joi';
-import path from 'path';
 import * as config from '../state/config.js';
 import * as transcode from './transcode.js';
 import { joiValidate } from '../util/validation.js';
 import * as vpath from '../util/vpath.js';
-import * as db from '../db/manager.js';
+import { insertDownloadedTrack } from '../db/insert-downloaded-track.js';
+import * as downloadsDb from '../db/plugin-downloads.js';
 import WebError from '../util/web-error.js';
 import { ffmpegBin } from '../util/ffmpeg-bootstrap.js';
-import { parseFile } from 'music-metadata';
-import { generateThumbnails } from '../util/image-thumbs.js';
-import mime from 'mime-types';
-import crypto from 'crypto';
+import * as ytdlp from '../util/yt-dlp.js';
+import * as ytDlpBootstrap from '../util/yt-dlp-bootstrap.js';
+import * as staging from '../discovery-plugins/staging.js';
+import * as jobs from './ytdl-jobs.js';
+import { refuseJukebox } from './discovery-plugin-jobs.js';
 import fs from 'fs/promises';
+import path from 'node:path';
 
-const downloadTracker = new Map();
+// A pasted URL is one song: the size cap and the wall clock the route
+// hands yt-dlp (src/util/yt-dlp.js enforces both, whatever yt-dlp fetches).
+const MAX_FILESIZE_MB = 500;
+const MAX_SECONDS = 60 * 60;
+
+// The probe a POST makes for the name check is bounded tight (a client
+// waits on the answer); a metadata lookup gets longer.
+const PROBE_TIMEOUT_MS = 15000;
+const LOOKUP_TIMEOUT_MS = 60000;
+
+// What a probe found, by sanitised URL, for ten minutes: a client looks a
+// link up, then adds it a few seconds later, and the add then costs no
+// second yt-dlp call. What YouTube says about a video is the same for
+// every account, so the cache is shared. Failures are never kept.
+const PROBE_TTL_MS = 10 * 60 * 1000;
+const PROBE_CACHE_MAX = 64;
+const probeCache = new Map();   // url → { at, value }, oldest first
+
+function cachedProbe(url) {
+  const hit = probeCache.get(url);
+  if (!hit) { return null; }
+  if (Date.now() - hit.at >= PROBE_TTL_MS) { probeCache.delete(url); return null; }
+  return hit.value;
+}
+
+function rememberProbe(url, value) {
+  probeCache.delete(url);
+  probeCache.set(url, { at: Date.now(), value });
+  while (probeCache.size > PROBE_CACHE_MAX) { probeCache.delete(probeCache.keys().next().value); }
+}
 
 const youtubeUrlSchema = Joi.string().uri({ scheme: ['http', 'https'] }).required().custom((value) => {
   const parsed = new URL(value);
@@ -30,43 +77,36 @@ function sanitizeYoutubeUrl(url) {
   const parsed = new URL(url);
   const v = parsed.searchParams.get('v');
   if (!v) { throw new WebError('Invalid YouTube URL - missing video ID', 400); }
+  // `?v=` and nothing else: no playlist, no start time — not "#t=1m"
+  // either, which would make the job, the record and the probe cache name
+  // the same video another way.
   parsed.search = '';
+  parsed.hash = '';
   parsed.searchParams.set('v', v);
   return parsed.toString();
 }
 
-function lookupMetadata(url) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('yt-dlp', ['--dump-json', '--no-download', url]);
-    let stdout = '';
-    let stderr = '';
-
-    proc.stdout.on('data', (data) => { stdout += data; });
-    proc.stderr.on('data', (data) => { stderr += data; });
-
-    proc.on('close', (code) => {
-      if (code !== 0) {
-        winston.error(`yt-dlp metadata lookup failed: ${stderr}`);
-        return reject(new Error('Failed to lookup metadata'));
-      }
-
-      try {
-        const json = JSON.parse(stdout);
-        resolve({
-          title: json.title || null,
-          artist: json.artist || json.creator || json.uploader || null,
-          album: json.album || null,
-          year: json.release_year || json.release_date?.substring(0, 4) || null,
-          thumbnail: json.thumbnail || null,
-        });
-      } catch (e) {
-        reject(new Error('Failed to parse yt-dlp output'));
-      }
-    });
-  });
+// One setting says where yt-dlp is, for the route and the plug-in alike —
+// and one resolver decides which copy runs (src/util/yt-dlp-bootstrap.js:
+// the server's own while it is current, else mStream's managed copy,
+// fetched on first use and kept current). null when there is none.
+async function binary() {
+  const cfg = config.program.discoveryPlugins && config.program.discoveryPlugins.youtube;
+  const found = await ytDlpBootstrap.locate(cfg && cfg.binary);
+  if (found.bin) { ytDlpBootstrap.startAutoUpdate(); }
+  return found.bin;
 }
 
+const exists = (p) => fs.stat(p).then(() => true, () => false);
+
 export function setup(mstream) {
+  // A jukebox session holds the owner's account id (auth.js
+  // buildJukeboxUser): the job list would show a remote-control guest the
+  // owner's links and folders. The POST is refused for it anyway (no
+  // upload right); the guest is refused at the door, as on the discovery
+  // plug-in routes.
+  mstream.use('/api/v1/ytdl', refuseJukebox);
+
   mstream.post("/api/v1/ytdl/", async (req, res) => {
     if (config.program.noUpload === true) { throw new WebError('Uploading Disabled', 403); }
     if (req.user.allow_upload === false || req.user.allow_upload === 0) { throw new WebError('Uploading Disabled', 403); }
@@ -92,641 +132,160 @@ export function setup(mstream) {
     });
     const { value } = joiValidate(schema, req.body);
 
-    // verify path exists
+    // The folder: the caller's library (404 for one they lack, before any
+    // yt-dlp call), and a folder that is there.
     const pathInfo = vpath.getVPathInfo(value.directory, req.user);
-    if (!(await fs.stat(pathInfo.fullPath)).isDirectory()) { throw new WebError('Not A Directory', 400); }
+    const folderStat = await fs.stat(pathInfo.fullPath).catch(() => null);
+    if (!folderStat) { throw new WebError('Folder not found', 404); }
+    if (!folderStat.isDirectory()) { throw new WebError('Not A Directory', 400); }
+    // The folder as the caller may see it named (never its place on disk).
+    const folder = pathInfo.relativePath ? `${pathInfo.vpath}/${pathInfo.relativePath}` : pathInfo.vpath;
 
     value.url = sanitizeYoutubeUrl(value.url);
 
-    // Pass in ffmpeg directory
     const ffmpegPath = ffmpegBin();
-
-    try {
-      const exists = await commandExists('yt-dlp')
-      if (!exists) {
-        winston.error('yt-dlp is not installed');
-        return res.status(500).json({ error: 'yt-dlp is not installed' });
-      }
-    } catch (err) {
-      winston.error('Error in ytdl API', err);
-      res.status(500).json({ error: 'Error - failed to find yt-dlp' });
+    const bin = await binary();
+    if (!bin) {
+      winston.error('yt-dlp is not installed');
+      return res.status(500).json({ error: 'yt-dlp is not installed' });
     }
 
-    // `--restrict-filenames` keeps yt-dlp's filename ASCII-only and
-    // strips chars that need shell escaping; `--no-overwrites` blocks
-    // a hostile title from clobbering an existing file in the target
-    // directory if it happens to collide post-restriction.
-    const downloadDir = path.join(pathInfo.fullPath, `%(title)s.%(ext)s`);
-    const formatMap = { 'ogg': 'vorbis', 'm4b': 'm4a' };
-    const ytdlAudioFormat = formatMap[value.outputCodec] || value.outputCodec;
-    const ytdlArgs = ['-f', "ba", "-x", value.url, '-o', downloadDir,
-      "--restrict-filenames", "--no-overwrites",
-      "--audio-format", ytdlAudioFormat, "--embed-metadata"];
-    // yt-dlp's --ffmpeg-location takes a filesystem path/dir, NOT a PATH-
-    // resolved command name. Only pass it when we manage an on-disk binary;
-    // for the system-PATH fallback (bare 'ffmpeg', e.g. musl/Alpine) omit it
-    // and let yt-dlp find ffmpeg itself — passing 'ffmpeg' makes it look in cwd.
-    if (ffmpegPath && path.isAbsolute(ffmpegPath)) {
-      ytdlArgs.push("--ffmpeg-location", ffmpegPath);
-    }
-    const noEmbedThumbnail = ['wav', 'opus', 'ogg'];
-    if (!noEmbedThumbnail.includes(value.outputCodec)) {
-      ytdlArgs.push("--embed-thumbnail", "--convert-thumbnails", "jpg");
-    }
-    const ytdl = spawn('yt-dlp', ytdlArgs);
-    
-    downloadTracker.set(ytdl.pid, {
-      process: ytdl,
-      url: value.url,
-      directory: value.directory,
-      outputCodec: value.outputCodec,
-      metadata: value.metadata,
-      status: 'downloading',
-      startTime: Date.now(),
-    });
+    const codec = value.outputCodec;
+    const expectedExt = ytdlp.outputExtension(codec);
+    const userMeta = value.metadata || {};
+    const requester = req.user ? req.user.id : null;   // the request is gone by the time the file lands
 
-    ytdl.stdout.on('data', (data) => {
-      winston.info(`yt-dlp output: ${data}`);
-    });
-
-    ytdl.stderr.on('data', (data) => {
-      winston.error(`yt-dlp error: failed to download file - ${value.url}`);
-      winston.error(`yt-dlp error: ${data.toString()}`);
-    });
-
-    ytdl.on('close', async (code) => {
-      const entry = downloadTracker.get(ytdl.pid);
-
-      if (code !== 0) {
-        winston.warn(`yt-dlp process exited with code ${code}, checking for downloaded file anyway`);
-      }
-
+    // The name check, before anything is fetched. A probe that fails never
+    // refuses the add: the download speaks for itself, and its failure
+    // lands on the job — only a name the folder already has is refused here.
+    let probed = cachedProbe(value.url);
+    if (!probed) {
       try {
-        // Find the downloaded file by scanning for new files matching the output codec
-        // Some formats produce a different file extension than the codec name
-        const extMap = { 'aac': 'm4a' };
-        const expectedExt = extMap[value.outputCodec] || value.outputCodec;
-        const dirFiles = await fs.readdir(pathInfo.fullPath);
-        let downloadedFile = null;
-        let downloadedStat = null;
-        for (const file of dirFiles) {
-          if (!file.endsWith('.' + expectedExt)) continue;
-          const filePath = path.join(pathInfo.fullPath, file);
-          const stat = await fs.stat(filePath);
-          if (stat.mtime.getTime() >= entry.startTime) {
-            downloadedFile = filePath;
-            downloadedStat = stat;
-            break;
-          }
-        }
-
-        if (!downloadedFile) {
-          if (entry) {
-            entry.status = 'error';
-            setTimeout(() => downloadTracker.delete(ytdl.pid), 30000);
-          }
-          winston.error('yt-dlp: could not find downloaded file in ' + pathInfo.fullPath);
-          return;
-        }
-
-        // For FLAC/Opus/OGG files, yt-dlp often fails to embed the thumbnail.
-        // Download it separately and embed via ffmpeg.
-        if (value.outputCodec === 'flac' || value.outputCodec === 'opus' || value.outputCodec === 'ogg') {
-          try {
-            // Check if the file already has an embedded picture
-            const checkMeta = await parseFile(downloadedFile, { skipCovers: false });
-            if (!checkMeta.common.picture || checkMeta.common.picture.length === 0) {
-              // Fetch thumbnail URL from yt-dlp metadata
-              const metaInfo = await lookupMetadata(value.url);
-              if (metaInfo.thumbnail) {
-                // Download thumbnail to a temp file
-                const thumbPath = downloadedFile + '.thumb.jpg';
-                const rawThumbPath = thumbPath + '.tmp';
-                const thumbResponse = await fetch(metaInfo.thumbnail);
-                if (!thumbResponse.ok) throw new Error('thumbnail download failed');
-                await fs.writeFile(rawThumbPath, Buffer.from(await thumbResponse.arrayBuffer()));
-                await new Promise((resolve, reject) => {
-                  const proc = spawn(ffmpegPath, ['-y', '-i', rawThumbPath, thumbPath]);
-                  proc.on('close', (c) => c === 0 ? resolve() : reject(new Error('thumbnail conversion failed')));
-                  proc.on('error', reject);
-                });
-                try { await fs.unlink(rawThumbPath); } catch { /* ignore */ }
-
-                try {
-                  await fs.access(thumbPath);
-                  const tmpEmbed = downloadedFile + '.tmp.' + expectedExt;
-
-                  if (value.outputCodec === 'flac') {
-                    // FLAC supports attached_pic via ffmpeg directly
-                    await new Promise((resolve, reject) => {
-                      const proc = spawn(ffmpegPath, [
-                        '-i', downloadedFile, '-i', thumbPath,
-                        '-map', '0:a', '-map', '1:0',
-                        '-c', 'copy', '-disposition:v', 'attached_pic',
-                        '-y', tmpEmbed
-                      ]);
-                      proc.on('close', (c) => c === 0 ? resolve() : reject(new Error('ffmpeg thumbnail embed failed')));
-                      proc.on('error', reject);
-                    });
-                  } else {
-                    // OGG/Opus need METADATA_BLOCK_PICTURE encoded in Vorbis comments
-                    const imgData = await fs.readFile(thumbPath);
-                    const mimeStr = 'image/jpeg';
-                    // Build METADATA_BLOCK_PICTURE binary: type(4) + mime_len(4) + mime + desc_len(4) + desc + width(4) + height(4) + depth(4) + colors(4) + data_len(4) + data
-                    const header = Buffer.alloc(32 + mimeStr.length);
-                    let offset = 0;
-                    header.writeUInt32BE(3, offset); offset += 4;              // picture type: front cover
-                    header.writeUInt32BE(mimeStr.length, offset); offset += 4; // MIME length
-                    header.write(mimeStr, offset); offset += mimeStr.length;   // MIME string
-                    header.writeUInt32BE(0, offset); offset += 4;              // description length
-                    header.writeUInt32BE(0, offset); offset += 4;              // width (0 = unknown)
-                    header.writeUInt32BE(0, offset); offset += 4;              // height (0 = unknown)
-                    header.writeUInt32BE(0, offset); offset += 4;              // color depth
-                    header.writeUInt32BE(0, offset); offset += 4;              // indexed colors
-                    header.writeUInt32BE(imgData.length, offset);              // data length
-                    const pictureBlock = Buffer.concat([header, imgData]);
-                    const b64 = pictureBlock.toString('base64');
-
-                    // Write to temp file to avoid OS command-line length limits
-                    const metaFilePath = downloadedFile + '.ffmeta';
-                    await new Promise((resolve, reject) => {
-                      const proc = spawn(ffmpegPath, [
-                        '-y', '-i', downloadedFile,
-                        '-f', 'ffmetadata', metaFilePath
-                      ]);
-                      proc.on('close', (c) => c === 0 ? resolve() : reject(new Error('metadata extraction failed')));
-                      proc.on('error', reject);
-                    });
-                    await fs.appendFile(metaFilePath, `METADATA_BLOCK_PICTURE=${b64}\n`);
-                    await new Promise((resolve, reject) => {
-                      const proc = spawn(ffmpegPath, [
-                        '-y', '-i', downloadedFile,
-                        '-f', 'ffmetadata', '-i', metaFilePath,
-                        '-map', '0:a', '-map_metadata', '1',
-                        '-c:a', 'copy', tmpEmbed
-                      ]);
-                      proc.on('close', (c) => c === 0 ? resolve() : reject(new Error('ffmpeg thumbnail embed failed')));
-                      proc.on('error', reject);
-                    });
-                    try { await fs.unlink(metaFilePath); } catch { /* ignore */ }
-                  }
-
-                  await fs.rename(tmpEmbed, downloadedFile);
-                  downloadedStat = await fs.stat(downloadedFile);
-                  winston.info('yt-dlp: embedded thumbnail into ' + value.outputCodec + ' file');
-                } finally {
-                  try { await fs.unlink(thumbPath); } catch { /* ignore */ }
-                  try { await fs.unlink(thumbPath + '.tmp'); } catch { /* ignore */ }
-                  try { await fs.unlink(downloadedFile + '.tmp.' + expectedExt); } catch { /* ignore */ }
-                }
-              }
-            }
-          } catch (thumbErr) {
-            winston.warn('yt-dlp: failed to embed thumbnail into ' + value.outputCodec, { stack: thumbErr });
-          }
-        }
-
-        // Write user-submitted metadata + the MSTREAM_SOURCE provenance
-        // marker to the file's audio tags via ffmpeg. MSTREAM_SOURCE is
-        // written unconditionally so the provenance signal travels with
-        // the file (across copies, moves, re-scans on another machine);
-        // user metadata is added only when supplied. Per-container ffmpeg
-        // emits the metadata key as:
-        //   - MP3 / WAV (ID3v2): TXXX frame, description='MSTREAM_SOURCE'
-        //   - FLAC / OGG / Opus (Vorbis comments): MSTREAM_SOURCE=ytdl
-        //   - M4A / M4B / AAC: ffmpeg's MP4 muxer silently drops
-        //     non-standard `-metadata` keys on write. The tag does NOT
-        //     land in the file. yt-dlp itself faces the same limitation,
-        //     and `purl` is dropped too. The scanners READ freeform
-        //     iTunes atoms fine (lofty + music-metadata both handle
-        //     them) — files tagged externally via mutagen or
-        //     AtomicParsley work. But ytdl-downloaded M4As won't carry
-        //     a recoverable marker. The DB-side INSERT below still
-        //     attributes the row (source='ytdl'), and the scanner's
-        //     mtime fast-path preserves that across normal rescans. The
-        //     gap is the re-extract-after-mtime-drift case for M4A
-        //     specifically — accepted limitation.
-        // The scanner's tag-readback (src/db/scanner.mjs + rust-parser/src/main.rs)
-        // recognises all working encodings and translates to tracks.source.
-        const userMeta = entry.metadata || {};
-        try {
-          const tmpFile = downloadedFile + '.tmp.' + expectedExt;
-          const ffmpegArgs = ['-i', downloadedFile, '-c', 'copy'];
-          if (userMeta.title) { ffmpegArgs.push('-metadata', `title=${userMeta.title}`); }
-          if (userMeta.artist) { ffmpegArgs.push('-metadata', `artist=${userMeta.artist}`); }
-          if (userMeta.album) { ffmpegArgs.push('-metadata', `album=${userMeta.album}`); }
-          if (userMeta.year) { ffmpegArgs.push('-metadata', `date=${userMeta.year}`); }
-          ffmpegArgs.push('-metadata', 'MSTREAM_SOURCE=ytdl');
-          ffmpegArgs.push('-y', tmpFile);
-
-          await new Promise((resolve, reject) => {
-            const proc = spawn(ffmpegPath, ffmpegArgs);
-            proc.on('close', (ffCode) => {
-              if (ffCode !== 0) { return reject(new Error(`ffmpeg exited with code ${ffCode}`)); }
-              resolve();
-            });
-            proc.on('error', reject);
-          });
-
-          await fs.rename(tmpFile, downloadedFile);
-          downloadedStat = await fs.stat(downloadedFile);
-          winston.info('yt-dlp: wrote metadata tags + MSTREAM_SOURCE marker to file');
-        } catch (tagErr) {
-          winston.error('yt-dlp: failed to write metadata tags', { stack: tagErr });
-          try { await fs.unlink(downloadedFile + '.tmp.' + expectedExt); } catch { /* ignore */ }
-        }
-
-        // Parse metadata from the downloaded file (include covers for album art)
-        const skipImg = config.program.scanOptions.skipImg === true;
-        let metadata;
-        try {
-          metadata = (await parseFile(downloadedFile, { skipCovers: skipImg })).common;
-        } catch (err) {
-          winston.error('yt-dlp: metadata parse error', { stack: err });
-          metadata = { track: { no: null, of: null }, disk: { no: null, of: null } };
-        }
-
-        // Compute both whole-file and audio-region hashes. The scanner uses
-        // the same helper so ytdl-inserted rows are identity-compatible with
-        // scanned rows — which since V60 includes stamping hash_v with the
-        // helper's HASH_GENERATION: a row left at the column default (1)
-        // would re-arm the boot convergence epoch (a full re-key pass of
-        // the stale-generation rows) after every download.
-        const audioHashLib = await import('../db/audio-hash.js');
-        const { fileHash: hash, audioHash } = await audioHashLib.computeHashes(downloadedFile);
-        const hashV = audioHashLib.HASH_GENERATION;
-
-        // Build DB record matching the scanner schema
-        // User-submitted metadata overrides take priority over parsed file metadata
-        const relativePath = path.relative(pathInfo.basePath, downloadedFile);
-        const data = {
-          title: userMeta.title || (metadata.title ? String(metadata.title) : null),
-          artist: userMeta.artist || (metadata.artist ? String(metadata.artist) : null),
-          year: userMeta.year ? Number(userMeta.year) : (metadata.year || null),
-          album: userMeta.album || (metadata.album ? String(metadata.album) : null),
-          filepath: relativePath,
-          format: expectedExt,
-          track: metadata.track?.no || null,
-          disk: metadata.disk?.no || null,
-          modified: downloadedStat.mtime.getTime(),
-          hash: hash,
-          audioHash: audioHash,
-          aaFile: null,
-          vpath: pathInfo.vpath,
-          ts: Math.floor(Date.now() / 1000),
-          // Leave scan_id NULL: the scanner stamps it only when it
-          // rewrites a row, and the first scan that walks this file
-          // claims the row normally (the stale sweep keys on the
-          // scanner's in-memory seen tracking, not this column). The
-          // 'ytdl' provenance signal lives in tracks.source (V36).
-          sID: null,
-          replaygainTrackDb: metadata.replaygain_track_gain ? metadata.replaygain_track_gain.dB : null,
-        };
-
-        // Extract and save album art from embedded thumbnail
-        if (!skipImg && metadata.picture && metadata.picture[0]) {
-          try {
-            const picData = metadata.picture[0].data;
-            const picHashString = crypto.createHash('md5').update(picData.toString('utf-8')).digest('hex');
-            const extension = mime.extension(metadata.picture[0].format) || 'jpg';
-            data.aaFile = picHashString + '.' + extension;
-
-            const aaDir = config.program.storage.albumArtDirectory;
-            const aaFilePath = path.join(aaDir, data.aaFile);
-
-            // Save original if it doesn't already exist in the cache
-            let isNewFile = false;
-            try {
-              await fs.access(aaFilePath);
-            } catch {
-              await fs.writeFile(aaFilePath, picData);
-              isNewFile = true;
-            }
-
-            // Create compressed versions for thumbnails. Off the event loop
-            // + pixel-count guarded (util/image-thumbs.js): embedded covers
-            // come from downloaded media, so their dimensions are not ours to
-            // trust, and a pure-JS decode here stalls every other request.
-            if (isNewFile && config.program.scanOptions.compressImage) {
-              await generateThumbnails(picData, aaFilePath, aaDir, data.aaFile);
-            }
-          } catch (err) {
-            winston.error('yt-dlp: failed to extract album art', { stack: err });
-          }
-        }
-
-        // Insert into SQLite. V34 dropped tracks.genre — genre data flows
-        // through the track_genres M2M instead (the scanner populates it
-        // via setTrackGenres; ytdl downloads commonly have no embedded
-        // genre tag from YouTube anyway, so we don't write the M2M here —
-        // the next scan picks it up if the file ends up with one).
-        // V36: tracks.source = 'ytdl' records provenance.
-        const d = db.getDB();
-        const lib = db.getLibraryByName(data.vpath);
-        if (d && lib) {
-          const artistId = db.findOrCreateArtist(data.artist);
-          const albumId = db.findOrCreateAlbum(data.album, artistId, data.year);
-          d.prepare(
-            `INSERT OR REPLACE INTO tracks (filepath, library_id, title, artist_id, album_id, track_number,
-             disc_number, year, format, file_hash, audio_hash, album_art_file, replaygain_track_db,
-             modified, scan_id, source, hash_v)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).run(
-            data.filepath, lib.id, data.title || null, artistId, albumId,
-            data.track, data.disk, data.year, data.format, data.hash, data.audioHash || null,
-            data.aaFile, data.replaygainTrackDb, data.modified, data.sID, 'ytdl', hashV
-          );
-        }
-        winston.info(`yt-dlp: added ${relativePath} to database`);
-
-        if (entry) {
-          entry.status = 'complete';
-          setTimeout(() => downloadTracker.delete(ytdl.pid), 30000);
-        }
+        probed = await ytdlp.probe(value.url, { bin, timeoutMs: PROBE_TIMEOUT_MS });
+        rememberProbe(value.url, probed);
       } catch (err) {
-        winston.error('yt-dlp: failed to add file to database', { stack: err });
-        if (entry) {
-          entry.status = 'error';
-          setTimeout(() => downloadTracker.delete(ytdl.pid), 30000);
-        }
+        winston.warn(`yt-dlp: could not read ${value.url} before downloading (${err.message}) — downloading without the name check`);
       }
+    }
+    const fileName = probed ? ytdlp.fileNameFor(probed.fileStem, codec) : null;
+    if (fileName && await exists(path.join(pathInfo.fullPath, fileName))) {
+      winston.info(`yt-dlp: ${value.url} would land as ${fileName}, which ${folder} already has — not started`);
+      return res.status(409).json({ error: `“${fileName}” is already in this folder, so nothing was added.`, reason: 'exists', fileName });
+    }
+
+    // Into a staging folder of its own, never straight into the library
+    // folder: what yt-dlp writes on the way (a thumbnail, fragments, a
+    // .part) would be taken for songs and art, and a "<title>.<ext>" already
+    // there would be adopted as this download — under --no-overwrites yt-dlp
+    // skips the fetch and prints the existing file's path, which the route
+    // then re-tagged, re-inserted and recorded as the caller's. The finished
+    // file moves into the folder the caller named, never over an existing one.
+    const dir = await staging.scratchStagingDir('ytdl');
+    const handle = ytdlp.startDownload({
+      bin, url: value.url, dir, codec, ffmpegPath, maxFilesizeMb: MAX_FILESIZE_MB, maxSeconds: MAX_SECONDS,
+      onLog: (line) => winston.info(`yt-dlp output: ${line}`),
+    });
+    const job = jobs.create({
+      userId: requester, pid: handle.pid, url: value.url, directory: value.directory, outputCodec: codec, fileName,
     });
 
-    res.json({ message: 'Download started' });
+    handle.done.then(async ({ filePath: staged, warning }) => {
+      if (warning) { winston.warn(`yt-dlp exited unhappily but left a file (${warning}) — carrying on with ${staged}`); }
+      // User-submitted metadata + the MSTREAM_SOURCE provenance marker, then
+      // the cover yt-dlp could not embed (writeTagsAndCover says why in that
+      // order), then the row the way a scan would write it. V36: source = 'ytdl'.
+      // The probe already named the cover; without it, one more lookup for
+      // the codecs whose cover is ours to embed.
+      let thumbnailUrl = probed ? probed.thumbnail : null;
+      if (!probed && ytdlp.FFMPEG_THUMBNAIL_CODECS.includes(codec)) {
+        thumbnailUrl = (await ytdlp.lookupMetadata(value.url, { bin }).catch(() => ({}))).thumbnail;
+      }
+      await ytdlp.writeTagsAndCover(staged, { codec, meta: userMeta, source: 'ytdl', thumbnailUrl, ffmpegPath });
+      const base = path.basename(staged);
+      const filePath = path.join(pathInfo.fullPath, base);
+      if (await exists(filePath)) {
+        throw Object.assign(new Error(`a file named ${base} already exists in ${folder} — nothing was replaced`), { reason: 'exists' });
+      }
+      await staging.moveIntoPlace(staged, filePath);
+      const inserted = await insertDownloadedTrack({
+        filePath,
+        vpath: pathInfo.vpath,
+        basePath: pathInfo.basePath,
+        source: 'ytdl',
+        format: expectedExt,
+        userMeta,
+        log: 'yt-dlp',
+      });
+      // The same record the discovery plug-ins keep of what they bring in
+      // (src/db/plugin-downloads.js), so the Downloads view is complete —
+      // and the job names it, so a client links the two without matching.
+      const stat = await fs.stat(filePath).catch(() => null);
+      const recorded = downloadsDb.recordQuietly({
+        plugin: 'ytdl', userId: requester, vpath: pathInfo.vpath, relativePath: inserted.relativePath,
+        fileHash: inserted.hash, origin: value.url, title: inserted.title, artist: inserted.artist, album: inserted.album,
+        bytes: stat ? stat.size : null,
+      });
+      jobs.complete(job, {
+        filePath: `${pathInfo.vpath}/${inserted.relativePath}`,
+        fileName: base,
+        downloadId: recorded ? recorded.id : null,
+      });
+    }).catch((err) => {
+      const raw = err && err.message ? err.message : String(err);
+      // A failure with a reason is an answer (a name taken, a stream, a
+      // cap, a video YouTube refused), not a fault. startDownload reads
+      // the reason from yt-dlp's own words; the rest of the messages that
+      // land here (a move, the row insert) can carry the video's title,
+      // which is never read for one.
+      const reason = (err && err.reason)
+        || (probed && probed.isLive && /no output file/.test(raw) ? 'live' : null);
+      if (reason) {
+        winston.warn(`yt-dlp: did not download ${value.url} (${reason}): ${raw}`);
+      } else {
+        winston.error(`yt-dlp: failed to download ${value.url}: ${raw}`, { stack: err });
+      }
+      // The words go to the caller, so the server's own folders come out.
+      const error = jobs.publicMessage(err, [
+        [dir, ''],
+        [pathInfo.fullPath, folder],
+        [pathInfo.basePath, pathInfo.vpath],
+        [ffmpegPath && path.isAbsolute(ffmpegPath) ? ffmpegPath : null, 'ffmpeg'],
+        [bin.script || null, 'yt-dlp'],
+        [bin.cmd && path.isAbsolute(bin.cmd) ? bin.cmd : null, 'yt-dlp'],
+      ]);
+      jobs.fail(job, { error, reason });
+    }).finally(() => staging.discardStaging(dir));
+
+    // `message` for the clients that read only that; `id` follows the job.
+    res.json({ message: 'Download started', id: job.id, fileName });
   });
 
   mstream.get("/api/v1/ytdl/metadata", async (req, res) => {
     const schema = Joi.object({ url: youtubeUrlSchema });
     const { value } = joiValidate(schema, req.query);
 
-    try {
-      await commandExists('yt-dlp');
-    } catch (err) {
+    const bin = await binary();
+    if (!bin) {
       return res.status(500).json({ error: 'yt-dlp is not installed' });
     }
 
     const url = sanitizeYoutubeUrl(value.url);
-    const metadata = await lookupMetadata(url);
-    res.json(metadata);
+    let probed = cachedProbe(url);
+    if (!probed) {
+      try {
+        probed = await ytdlp.probe(url, { bin, timeoutMs: LOOKUP_TIMEOUT_MS });
+      } catch (err) {
+        // A plain error, so the answer stays the bare 500 clients read as
+        // "could not look it up".
+        winston.error(`yt-dlp metadata lookup failed: ${err.message}`);
+        throw new Error('Failed to lookup metadata', { cause: err });
+      }
+      rememberProbe(url, probed);
+    }
+    res.json(ytdlp.metadataOf(probed));
   });
 
   mstream.get("/api/v1/ytdl/downloads", (req, res) => {
-    const downloads = [];
-    for (const [pid, entry] of downloadTracker) {
-      downloads.push({
-        pid,
-        url: entry.url,
-        directory: entry.directory,
-        outputCodec: entry.outputCodec,
-        status: entry.status,
-        startTime: entry.startTime,
-      });
-    }
-    res.json({ downloads });
-  });
-
-  // ══════════════════════════════════════════════════════════════
-  // VELVET UI ONLY — adapter endpoints
-  // The Velvet frontend calls different paths/formats than our
-  // original API. These adapters translate between the two.
-  // TODO: standardize with the original endpoints so both UIs
-  // use the same routes and response shapes.
-  // ══════════════════════════════════════════════════════════════
-
-  // VELVET: GET /api/v1/ytdl/info?url=...
-  // Wraps our GET /api/v1/ytdl/metadata but returns { thumb } instead of { thumbnail }
-  mstream.get("/api/v1/ytdl/info", async (req, res) => {
-    const schema = Joi.object({ url: youtubeUrlSchema });
-    const { value } = joiValidate(schema, req.query);
-
-    try {
-      await commandExists('yt-dlp');
-    } catch (err) {
-      return res.status(500).json({ error: 'yt-dlp is not installed' });
-    }
-
-    const url = sanitizeYoutubeUrl(value.url);
-    const metadata = await lookupMetadata(url);
-    res.json({
-      title: metadata.title,
-      artist: metadata.artist,
-      album: metadata.album,
-      thumb: metadata.thumbnail,
-    });
-  });
-
-  // VELVET: POST /api/v1/ytdl/download
-  // Accepts { url, title, artist, album, format } and waits for completion,
-  // returning { filePath, vpath }. Our original POST /api/v1/ytdl/ starts
-  // async and returns immediately. TODO: unify into one endpoint.
-  mstream.post("/api/v1/ytdl/download", async (req, res) => {
-    if (config.program.noUpload === true) {
-      return res.status(403).json({ error: 'Uploading Disabled' });
-    }
-    if (req.user.allow_upload === false || req.user.allow_upload === 0) {
-      return res.status(403).json({ error: 'Uploading Disabled' });
-    }
-    if (!transcode.isDownloaded()) {
-      return res.status(500).json({ error: 'FFmpeg is not available yet' });
-    }
-
-    try {
-      await commandExists('yt-dlp');
-    } catch (err) {
-      return res.status(500).json({ error: 'yt-dlp is not installed' });
-    }
-
-    const { url, title, artist, album, format } = req.body;
-    if (!url) return res.status(400).json({ error: 'url required' });
-
-    // Map format names: Velvet uses 'opus'/'mp3', our backend uses outputCodec
-    const outputCodec = format || 'opus';
-
-    // Find a download directory — use the first vpath the user has access to
-    const userVpaths = req.user.vpaths || [];
-    if (!userVpaths.length) {
-      return res.status(400).json({ error: 'No library folder available' });
-    }
-
-    // Use the first vpath as download target
-    const targetVpath = userVpaths[0];
-    const directory = targetVpath;
-
-    // Verify path exists
-    let pathInfo;
-    try {
-      pathInfo = vpath.getVPathInfo(directory, req.user);
-    } catch (e) {
-      return res.status(400).json({ error: 'Invalid directory' });
-    }
-
-    let sanitizedUrl;
-    try {
-      sanitizedUrl = sanitizeYoutubeUrl(url);
-    } catch (e) {
-      return res.status(400).json({ error: 'Invalid YouTube URL' });
-    }
-
-    const ffmpegPath = ffmpegBin();
-    const downloadDir = path.join(pathInfo.fullPath, `%(title)s.%(ext)s`);
-    const formatMap = { 'ogg': 'vorbis', 'm4b': 'm4a' };
-    const ytdlAudioFormat = formatMap[outputCodec] || outputCodec;
-    const ytdlArgs = ['-f', 'ba', '-x', sanitizedUrl, '-o', downloadDir,
-      '--audio-format', ytdlAudioFormat, '--embed-metadata'];
-    // See POST /ytdl/ above: only pass --ffmpeg-location for an on-disk binary;
-    // a bare 'ffmpeg' (system PATH) must be left to yt-dlp's own lookup.
-    if (ffmpegPath && path.isAbsolute(ffmpegPath)) {
-      ytdlArgs.push('--ffmpeg-location', ffmpegPath);
-    }
-    const noEmbedThumbnail = ['wav', 'opus', 'ogg'];
-    if (!noEmbedThumbnail.includes(outputCodec)) {
-      ytdlArgs.push('--embed-thumbnail', '--convert-thumbnails', 'jpg');
-    }
-
-    const startTime = Date.now();
-    const extMap = { 'aac': 'm4a' };
-    const expectedExt = extMap[outputCodec] || outputCodec;
-
-    // Run yt-dlp and wait for completion
-    try {
-      await new Promise((resolve, reject) => {
-        const ytdl = spawn('yt-dlp', ytdlArgs);
-        let stderr = '';
-
-        ytdl.stderr.on('data', (data) => { stderr += data.toString(); });
-
-        const timer = setTimeout(() => {
-          ytdl.kill('SIGTERM');
-          reject(new Error('Download timed out'));
-        }, 300000);
-
-        ytdl.on('close', (code) => {
-          clearTimeout(timer);
-          if (code !== 0) {
-            winston.warn(`yt-dlp exited with code ${code}`);
-          }
-          resolve();
-        });
-        ytdl.on('error', (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
-      });
-    } catch (e) {
-      return res.status(500).json({ error: e.message || 'Download failed' });
-    }
-
-    // Find the downloaded file
-    let downloadedFile = null;
-    try {
-      const dirFiles = await fs.readdir(pathInfo.fullPath);
-      for (const file of dirFiles) {
-        if (!file.endsWith('.' + expectedExt)) continue;
-        const filePath = path.join(pathInfo.fullPath, file);
-        const stat = await fs.stat(filePath);
-        if (stat.mtime.getTime() >= startTime) {
-          downloadedFile = filePath;
-          break;
-        }
-      }
-    } catch (e) { /* ignore */ }
-
-    if (!downloadedFile) {
-      return res.status(500).json({ error: 'Download completed but file not found' });
-    }
-
-    // Write user metadata tags + MSTREAM_SOURCE provenance marker. Same
-    // mechanism + container mapping as the original POST handler above —
-    // see that block for the per-codec encoding details.
-    const userMeta = {};
-    if (title) userMeta.title = title;
-    if (artist) userMeta.artist = artist;
-    if (album) userMeta.album = album;
-
-    try {
-      const tmpFile = downloadedFile + '.tmp.' + expectedExt;
-      const ffmpegArgs = ['-i', downloadedFile, '-c', 'copy'];
-      if (userMeta.title) ffmpegArgs.push('-metadata', `title=${userMeta.title}`);
-      if (userMeta.artist) ffmpegArgs.push('-metadata', `artist=${userMeta.artist}`);
-      if (userMeta.album) ffmpegArgs.push('-metadata', `album=${userMeta.album}`);
-      ffmpegArgs.push('-metadata', 'MSTREAM_SOURCE=ytdl');
-      ffmpegArgs.push('-y', tmpFile);
-
-      await new Promise((resolve, reject) => {
-        const proc = spawn(ffmpegPath, ffmpegArgs);
-        proc.on('close', (c) => c === 0 ? resolve() : reject(new Error('ffmpeg metadata failed')));
-        proc.on('error', reject);
-      });
-      await fs.rename(tmpFile, downloadedFile);
-    } catch (tagErr) {
-      winston.warn('ytdl/download: failed to write metadata tags', { stack: tagErr });
-      try { await fs.unlink(downloadedFile + '.tmp.' + expectedExt); } catch { /* ignore */ }
-    }
-
-    // Parse metadata and add to DB
-    const skipImg = config.program.scanOptions.skipImg === true;
-    let metadata;
-    try {
-      metadata = (await parseFile(downloadedFile, { skipCovers: skipImg })).common;
-    } catch (err) {
-      metadata = { track: { no: null, of: null }, disk: { no: null, of: null } };
-    }
-
-    // Dual-hash: file_hash (whole file) + audio_hash (audio region only,
-    // stable across tag edits). See src/db/audio-hash.js. hash_v stamps
-    // the helper's generation — see the POST handler above.
-    const audioHashLib = await import('../db/audio-hash.js');
-    const { fileHash: hash, audioHash } = await audioHashLib.computeHashes(downloadedFile);
-    const hashV = audioHashLib.HASH_GENERATION;
-    const relativePath = path.relative(pathInfo.basePath, downloadedFile).replace(/\\/g, '/');
-
-    // Extract album art
-    let aaFile = null;
-    if (!skipImg && metadata.picture && metadata.picture[0]) {
-      try {
-        const picData = metadata.picture[0].data;
-        const picHash = crypto.createHash('md5').update(picData.toString('utf-8')).digest('hex');
-        const extension = mime.extension(metadata.picture[0].format) || 'jpg';
-        aaFile = picHash + '.' + extension;
-
-        const aaDir = config.program.storage.albumArtDirectory;
-        const aaFilePath = path.join(aaDir, aaFile);
-        try { await fs.access(aaFilePath); } catch {
-          await fs.writeFile(aaFilePath, picData);
-          if (config.program.scanOptions.compressImage) {
-            await generateThumbnails(picData, aaFilePath, aaDir, aaFile);
-          }
-        }
-      } catch (err) { /* ignore */ }
-    }
-
-    // Insert into DB. Same column / value shape as the original POST
-    // handler above — see that block for the rationale on V34 (genre
-    // dropped → track_genres M2M), scan_id NULL (let scans claim it),
-    // and source='ytdl' (V36 provenance).
-    const d = db.getDB();
-    const lib = db.getLibraryByName(targetVpath);
-    if (d && lib) {
-      const artistId = db.findOrCreateArtist(userMeta.artist || metadata.artist || null);
-      const albumId = db.findOrCreateAlbum(userMeta.album || metadata.album || null, artistId, metadata.year || null);
-      d.prepare(
-        `INSERT OR REPLACE INTO tracks (filepath, library_id, title, artist_id, album_id, track_number,
-         disc_number, year, format, file_hash, audio_hash, album_art_file, replaygain_track_db,
-         modified, scan_id, source, hash_v)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        relativePath, lib.id,
-        userMeta.title || metadata.title || null, artistId, albumId,
-        metadata.track?.no || null, metadata.disk?.no || null,
-        metadata.year || null, expectedExt, hash, audioHash || null,
-        aaFile, null,
-        Date.now(), null, 'ytdl', hashV
-      );
-    }
-
-    res.json({
-      filePath: relativePath,
-      vpath: targetVpath,
-    });
+    res.json({ downloads: jobs.listFor(req.user ? req.user.id : null) });
   });
 }

@@ -36,11 +36,16 @@ const ADMINDATA = (() => {
   // lyrics backfill settings (config.lyrics)
   module.lyricsParams = {};
   module.lyricsParamsUpdated = { ts: 0 };
+  // listening-history settings + log facts (GET /api/v1/admin/stats). Keys
+  // are declared up front so the card's bindings are reactive from the
+  // first render (a key added later would not be).
+  module.statsParams = { retentionMonths: null, playThresholdMs: null, playThresholdFraction: null, log: null, retention: null, enrichment: null };
+  module.statsParamsUpdated = { ts: 0 };
   // server settings
   module.serverParams = {};
   module.serverParamsUpdated = { ts: 0 };
-  // server audio backend (rust vs CLI fallback)
-  module.serverAudioInfo = { backend: null, player: null, detectedCliPlayers: [] };
+  // server audio: whether the mstream-player engine is running
+  module.serverAudioInfo = { backend: null, player: null };
   module.serverAudioInfoUpdated = { ts: 0 };
   // transcoding
   module.transcodeParams = {};
@@ -52,9 +57,6 @@ const ADMINDATA = (() => {
   // dlna
   module.dlnaParams = {};
   module.dlnaParamsUpdated = { ts: 0 };
-  // subsonic
-  module.subsonicParams = {};
-  module.subsonicParamsUpdated = { ts: 0 };
 
   module.irohParams = {};
   module.irohParamsUpdated = { ts: 0 };
@@ -66,6 +68,12 @@ const ADMINDATA = (() => {
   // The key row the edit-limits modal is acting on (modals are global
   // components, so per-row context rides shared state, not props).
   module.federationLimitsTarget = { key: null };
+  // Federation requests (in-network pairing over discovery DMs, V67).
+  // Shared between the Federation tab's Requests card and the discovery
+  // catalog's relationship chips.
+  module.federationRequests = { list: [], acceptRequests: false };
+  module.federationRequestTarget = { row: null }; // accept modal context
+  module.federationComposeTarget = { peer: null }; // compose modal context
   // torrent (UX-layer settings — client + whitelist gating)
   module.torrentParams = {
     client:       'disabled',
@@ -102,14 +110,6 @@ const ADMINDATA = (() => {
     sampleMetadata:    {},
   };
   module.torrentPathTemplatesUpdated = { ts: 0 };
-  // subsonic — API keys for the currently-authenticated user. Keys are
-  // returned in full only at creation; subsequent listings are metadata-only.
-  module.apiKeys = [];
-  module.apiKeysUpdated = { ts: 0 };
-  // Holds the most recently minted key so the UI can render a one-time
-  // "copy this now" panel. Cleared as soon as the user dismisses it.
-  module.lastMintedKey = { val: null, name: null };
-
   module.getSharedPlaylists = async () => {
     const res = await API.axios({
       method: 'GET',
@@ -223,6 +223,17 @@ const ADMINDATA = (() => {
     module.lyricsParamsUpdated.ts = Date.now();
   }
 
+  module.getStatsParams = async () => {
+    const res = await API.axios({
+      method: 'GET',
+      url: `${API.url()}/api/v1/admin/stats`
+    });
+    Object.keys(res.data).forEach(key => {
+      module.statsParams[key] = res.data[key];
+    });
+    module.statsParamsUpdated.ts = Date.now();
+  }
+
   module.getServerParams = async () => {
     try {
       const res = await API.axios({
@@ -247,36 +258,58 @@ const ADMINDATA = (() => {
       });
       module.serverAudioInfo.backend = res.data.backend;
       module.serverAudioInfo.player = res.data.player;
-      module.serverAudioInfo.detectedCliPlayers = res.data.detectedCliPlayers || [];
       module.serverAudioInfoUpdated.ts = Date.now();
     } catch (_err) {}
   }
 
-  // Force a fresh detection probe server-side, then pull the updated info.
-  module.redetectCliPlayers = async () => {
-    try {
-      await API.axios({
-        method: 'POST',
-        url: `${API.url()}/api/v1/admin/server-audio/detect`
-      });
-      await module.getServerAudioInfo();
-    } catch (_err) {}
-  }
+  // While the server is still resolving ffmpeg (`resolving`: a probe, or a
+  // download into a directory with no ffmpeg in it, which takes minutes) the
+  // card re-reads every 2 s, so it shows the outcome without a reload. One
+  // timer at a time, however many callers. A read that fails says nothing
+  // about the resolution, so it is followed by another, a little later.
+  let transcodePoll = null;
+  // Told once, with the settled state, when `resolving` clears.
+  let transcodeSettled = null;
+  const followTranscode = (ms) => {
+    if (transcodePoll) { return; }
+    transcodePoll = setTimeout(() => { transcodePoll = null; module.getTranscodeParams(); }, ms);
+  };
+  module.applyTranscodeParams = (data) => {
+    Object.keys(data).forEach(key => {
+      Vue.set(module.transcodeParams, key, data[key]);
+    });
+    module.transcodeParamsUpdated.ts = Date.now();
+    if (data.resolving === true) {
+      followTranscode(2000);
+      return;
+    }
+    const settled = transcodeSettled;
+    transcodeSettled = null;
+    if (settled) { settled(module.transcodeParams); }
+  };
+  module.whenTranscodeSettles = (callback) => {
+    if (module.transcodeParams.resolving === true) {
+      transcodeSettled = callback;
+    } else {
+      callback(module.transcodeParams);
+    }
+  };
 
+  // Resolves true once the card holds the server's current state.
   module.getTranscodeParams = async () => {
     try {
       const res = await API.axios({
         method: 'GET',
         url: `${API.url()}/api/v1/admin/transcode`
       });
-
-      Object.keys(res.data).forEach(key=>{
-        module.transcodeParams[key] = res.data[key];
-      });
+      module.applyTranscodeParams(res.data);
+      return true;
     } catch (err) {
       console.error('failed to load transcode params', err);
+      module.transcodeParamsUpdated.ts = Date.now();
+      if (module.transcodeParams.resolving === true) { followTranscode(5000); }
+      return false;
     }
-    module.transcodeParamsUpdated.ts = Date.now();
   }
 
   module.getDlnaParams = async () => {
@@ -288,17 +321,6 @@ const ADMINDATA = (() => {
       Object.keys(res.data).forEach(key => { module.dlnaParams[key] = res.data[key]; });
     } catch (err) {}
     module.dlnaParamsUpdated.ts = Date.now();
-  }
-
-  module.getSubsonicParams = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET',
-        url: `${API.url()}/api/v1/admin/subsonic`
-      });
-      Object.keys(res.data).forEach(key => { module.subsonicParams[key] = res.data[key]; });
-    } catch (err) {}
-    module.subsonicParamsUpdated.ts = Date.now();
   }
 
   module.getIroh = async () => {
@@ -323,6 +345,17 @@ const ADMINDATA = (() => {
     module.federationParamsUpdated.ts = Date.now();
   }
 
+  // An endpoint probes its bridge a moment after it starts, and longer when
+  // the probe retries, so a status fetched right after a start says neither
+  // way yet: fetch it again until it does.
+  module.untilBridgeChecked = async (fetchStatus, params) => {
+    for (const ms of [1000, 2000, 4000, 8000, 16000]) {
+      if (!(params.running && params.bridgeOk === null)) { return; }
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      await fetchStatus();
+    }
+  }
+
   module.getFederationKeys = async () => {
     try {
       const res = await API.axios({
@@ -340,6 +373,17 @@ const ADMINDATA = (() => {
         url: `${API.url()}/api/v1/admin/federation/peers`
       });
       module.federationPeers.list = res.data;
+    } catch (err) {}
+  }
+
+  module.getFederationRequests = async () => {
+    try {
+      const res = await API.axios({
+        method: 'GET',
+        url: `${API.url()}/api/v1/admin/federation/requests`
+      });
+      module.federationRequests.list = res.data.requests;
+      module.federationRequests.acceptRequests = res.data.acceptRequests === true;
     } catch (err) {}
   }
 
@@ -415,114 +459,6 @@ const ADMINDATA = (() => {
     module.torrentStatusUpdated.ts = Date.now();
   }
 
-  // ── Subsonic API key management ───────────────────────────────────────
-  // All three helpers operate on the currently-authenticated user's keys
-  // via /api/v1/user/api-keys.
-  module.getApiKeys = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET',
-        url: `${API.url()}/api/v1/user/api-keys`
-      });
-      module.apiKeys.length = 0;
-      res.data.forEach(k => module.apiKeys.push(k));
-    } catch (err) { /* not fatal for panel load */ }
-    module.apiKeysUpdated.ts = Date.now();
-  }
-
-  module.createApiKey = async (name) => {
-    const res = await API.axios({
-      method: 'POST',
-      url: `${API.url()}/api/v1/user/api-keys`,
-      data: { name }
-    });
-    // Stash the plaintext key for the one-time display card.
-    module.lastMintedKey.val = res.data.key;
-    module.lastMintedKey.name = res.data.name;
-    await module.getApiKeys();
-    return res.data.key;
-  }
-
-  module.revokeApiKey = async (id) => {
-    await API.axios({
-      method: 'DELETE',
-      url: `${API.url()}/api/v1/user/api-keys/${id}`
-    });
-    await module.getApiKeys();
-  }
-
-  // ── Subsonic admin-panel polish data ────────────────────────────────
-  module.subsonicStats = { methodsImplemented: 0, methods: [], nowPlaying: [] };
-  module.subsonicStatsUpdated = { ts: 0 };
-  module.getSubsonicStats = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET', url: `${API.url()}/api/v1/admin/subsonic/stats`,
-      });
-      Object.assign(module.subsonicStats, res.data);
-    } catch (err) { /* UI shows placeholder */ }
-    module.subsonicStatsUpdated.ts = Date.now();
-  }
-
-  // Jukebox status card. `available: false` means autoBootServerAudio is
-  // disabled or the rust-server-audio binary isn't reachable — the UI
-  // hides the whole card in that case.
-  module.jukeboxStatus = { available: false };
-  module.jukeboxStatusUpdated = { ts: 0 };
-  module.getJukeboxStatus = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET', url: `${API.url()}/api/v1/admin/subsonic/jukebox`,
-      });
-      module.jukeboxStatus = res.data;
-    } catch (err) { module.jukeboxStatus = { available: false, reason: err.message }; }
-    module.jukeboxStatusUpdated.ts = Date.now();
-  }
-
-  // Recent token-auth rejections. Each entry is { username, client, at, ua }.
-  module.tokenAuthAttempts = [];
-  module.tokenAuthAttemptsUpdated = { ts: 0 };
-  module.getTokenAuthAttempts = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET', url: `${API.url()}/api/v1/admin/subsonic/token-auth-attempts`,
-      });
-      module.tokenAuthAttempts.length = 0;
-      (res.data.attempts || []).forEach(a => module.tokenAuthAttempts.push(a));
-    } catch (err) { /* empty list */ }
-    module.tokenAuthAttemptsUpdated.ts = Date.now();
-  }
-
-  module.clearTokenAuthAttempts = async () => {
-    await API.axios({
-      method: 'DELETE', url: `${API.url()}/api/v1/admin/subsonic/token-auth-attempts`,
-    });
-    await module.getTokenAuthAttempts();
-  }
-
-  // Admin mints a key on behalf of a specific user. Returns the plaintext
-  // key once so the admin can relay it to the affected client.
-  module.mintKeyFor = async (username, name) => {
-    const res = await API.axios({
-      method: 'POST',
-      url: `${API.url()}/api/v1/admin/subsonic/mint-key`,
-      data: { username, name },
-    });
-    return res.data;
-  }
-
-  // Hit the Subsonic API as a real client would and return { ok, latencyMs, ... }.
-  module.testSubsonicConnection = async () => {
-    try {
-      const res = await API.axios({
-        method: 'GET', url: `${API.url()}/api/v1/admin/subsonic/test`,
-      });
-      return res.data;
-    } catch (err) {
-      return { ok: false, reason: err.message };
-    }
-  }
-
   module.getVersion = async () => {
     try {
       const res = await API.axios({
@@ -530,7 +466,20 @@ const ADMINDATA = (() => {
         url: `${API.url()}/api`
       });
       module.version.val = res.data.server;
-    }catch (err) {} 
+    }catch (err) {}
+  }
+
+  // Release-update state (GET /api/v1/admin/update). `s` is the whole status
+  // object; the About view polls it while a download is in flight.
+  module.updateStatus = { s: null };
+  module.getUpdateStatus = async () => {
+    try {
+      const res = await API.axios({
+        method: 'GET',
+        url: `${API.url()}/api/v1/admin/update`
+      });
+      module.updateStatus.s = res.data;
+    }catch (err) {}
   }
 
   module.getWinDrives = async () => {
@@ -604,6 +553,25 @@ const ADMINDATA = (() => {
     } catch (_err) {}
   };
 
+  // Discovery Plugins view (GET /api/v1/admin/discovery-plugins/status). The
+  // keys are declared up front so the view's bindings are reactive from the
+  // first render; `editing` / `editingNumber` hand the clicked row to its modal.
+  module.discoveryPlugins = { loaded: false, status: null, editing: null, editingNumber: null };
+  module.getDiscoveryPlugins = async () => {
+    try {
+      const res = await API.axios({
+        method: 'GET',
+        url: `${API.url()}/api/v1/admin/discovery-plugins/status`
+      });
+      module.discoveryPlugins.status = res.data;
+    } catch (err) {
+      // A failed refresh keeps what was on screen; a failed first load shows
+      // the view's retry.
+      console.error('failed to load discovery plug-ins', err);
+    }
+    module.discoveryPlugins.loaded = true;
+  };
+
   return module;
 })();
 
@@ -615,17 +583,12 @@ ADMINDATA.getDbParams();
 ADMINDATA.getServerParams();
 ADMINDATA.getServerAudioInfo();
 ADMINDATA.getDlnaParams();
-ADMINDATA.getSubsonicParams();
 ADMINDATA.getIroh();
 ADMINDATA.getTorrentParams();
 ADMINDATA.getTorrentStatus();
 ADMINDATA.getTorrentList();
 ADMINDATA.getTorrentVpathAccess();
 ADMINDATA.getTorrentPathTemplates();
-ADMINDATA.getApiKeys();
-ADMINDATA.getSubsonicStats();
-ADMINDATA.getJukeboxStatus();
-ADMINDATA.getTokenAuthAttempts();
 ADMINDATA.getVersion();
 ADMINDATA.getWinDrives();
 ADMINDATA.getBackupDestinations();
@@ -768,17 +731,26 @@ const P2PIDENTITY = { serverName: '', serverDescription: '' };
 // Same shared-object pattern (and the same must-be-hoisted TDZ rule) for
 // the editable p2p settings: the Discovery card fills it from the status
 // route, the max-storage modal edits it.
-const P2PSETTINGS = { maxPeerDbStorageMb: 500, autoFetchCount: 6, rotationDays: 7, peerRetentionDays: 30 };
+const P2PSETTINGS = { maxPeerDbStorageMb: 500, autoFetchCount: 6, rotationDays: 7, peerRetentionDays: 30, sidecarMaxRssMb: 256 };
 
 const foldersView = Vue.component('folders-view', {
   data() {
     return {
       componentKey: false, // Flip this value to force re-render
       dirName: '',
-      folder: ADMINDATA.sharedSelect,
       foldersTS: ADMINDATA.foldersUpdated,
       folders: ADMINDATA.folders,
-      submitPending: false
+      submitPending: false,
+      // The inline folder browser: the picker lives on the page (left
+      // pane) with a live summary of what will be added (right pane),
+      // instead of routing through the file-explorer modal. The modal
+      // component itself stays — other views still use it.
+      browse: { path: null, dirs: [], pending: false },
+      winDrives: ADMINDATA.winDrives,
+      selected: '',
+      autoAccess: true,
+      newFollowSymlinks: false,
+      renaming: false
     };
   },
   template: `
@@ -789,37 +761,84 @@ const foldersView = Vue.component('folders-view', {
             <div class="card">
               <div class="card-content">
                 <span class="card-title">{{ t('admin.folders.title') }}</span>
-                <form id="choose-directory-form" @submit.prevent="submitForm">
-                  <div class="row">
-                    <div class="input-field col s12">
-                      <input v-on:click="addFolderDialog()" @blur="maybeResetForm()" v-model="folder.value" id="folder-name" required type="text" class="validate">
-                      <label for="folder-name">{{ t('admin.folders.selectDirectory') }}</label>
-                      <span class="helper-text">{{ t('admin.folders.selectDirectoryHint') }}</span>
+                <div style="display: flex; flex-wrap: wrap; border: 1px solid #e0e0e0; border-radius: 2px; overflow: hidden; margin-top: 8px;">
+                  <div style="flex: 1.5 1 300px; min-width: 0; height: 400px; border-right: 1px solid #e0e0e0; display: flex; flex-direction: column;">
+                    <div style="padding: 9px 14px; background: #f5f5f5; border-bottom: 1px solid #e0e0e0; font-size: 0.85em; color: #616161; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                      <select v-if="winDrives.length > 0" @change="browseTo($event.target.value)" class="browser-default"
+                        style="width: auto; height: 26px; font-size: 12px; padding: 0 4px; display: inline-block;">
+                        <option v-for="value in winDrives" :selected="browse.path && browse.path.startsWith(value)" :value="value">{{ value }}</option>
+                      </select>
+                      <span style="display: flex; gap: 5px; align-items: center; flex-wrap: wrap; min-width: 0;">
+                        <span v-for="(crumb, i) in breadcrumbs" :key="crumb.target" style="display: inline-flex; gap: 5px; align-items: center;">
+                          <span v-if="i > 0" style="color: #bdbdbd;">›</span>
+                          <b v-if="i === breadcrumbs.length - 1" style="color: #212121;">{{ crumb.label }}</b>
+                          <a v-else v-on:click="browseTo(crumb.target)">{{ crumb.label }}</a>
+                        </span>
+                      </span>
+                      <span style="margin-left: auto; white-space: nowrap;">[<a v-on:click="browseTo('~')">{{ t('admin.fileExplorer.home') }}</a>]
+                        [<a v-on:click="browseTo(browse.path)">{{ t('admin.fileExplorer.refresh') }}</a>]</span>
+                    </div>
+                    <div v-if="browse.path === null || browse.pending" style="padding: 30px; text-align: center;">
+                      <svg class="spinner" width="40px" height="40px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
+                    </div>
+                    <div v-else style="flex: 1 1 auto; min-height: 0; overflow-y: auto;">
+                      <div v-if="breadcrumbs.length > 1" v-on:click="browseTo(browse.path, '..')" style="padding: 8px 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid #f0f0f0; color: #616161; cursor: pointer; font-size: 0.9em;">
+                        <svg width="18" height="15" viewBox="0 0 48 48" style="flex-shrink: 0;"><path fill="#bdbdbd" d="M38 12H22l-4-4H8c-2.2 0-4 1.8-4 4v24c0 2.2 1.8 4 4 4h31c1.7 0 3-1.3 3-3V16c0-2.2-1.8-4-4-4z"/></svg>
+                        .. up one level
+                      </div>
+                      <div v-for="dir in browse.dirs" :key="dir.name" v-on:click="selectDir(dir.name)" v-on:dblclick="browseTo(browse.path, dir.name)"
+                        :style="'padding: 8px 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid #f0f0f0; cursor: pointer; font-size: 0.9em;' + (isSelected(dir.name) ? ' background: #e8f5e9;' : '')">
+                        <svg width="18" height="15" viewBox="0 0 48 48" style="flex-shrink: 0;"><path fill="#FFA000" d="M38 12H22l-4-4H8c-2.2 0-4 1.8-4 4v24c0 2.2 1.8 4 4 4h31c1.7 0 3-1.3 3-3V16c0-2.2-1.8-4-4-4z"/><path fill="#FFCA28" d="M42.2 18H15.3c-1.9 0-3.6 1.4-3.9 3.3L8 40h31.7c1.9 0 3.6-1.4 3.9-3.3l2.5-14c.5-2.4-1.4-4.7-3.9-4.7z"/></svg>
+                        <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" :title="dir.name">{{ dir.name }}</span>
+                        <span v-if="isSelected(dir.name)" style="margin-left: auto; font-size: 0.85em; color: #2e7d32; font-weight: 600; flex-shrink: 0;">selected</span>
+                        <a v-on:click.stop="browseTo(browse.path, dir.name)"
+                          :style="'font-size: 0.85em; flex-shrink: 0;' + (isSelected(dir.name) ? '' : ' margin-left: auto;')">open</a>
+                      </div>
+                      <div v-if="browse.dirs.length === 0" style="padding: 14px; color: #9e9e9e; font-size: 0.85em;">No subfolders here.</div>
+                    </div>
+                    <div style="padding: 7px 14px; border-top: 1px solid #f0f0f0; font-size: 0.8em; color: #9e9e9e; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; margin-top: auto;">
+                      <span>{{ browse.dirs.length }} folder{{ browse.dirs.length === 1 ? '' : 's' }} · double click to open</span>
+                      <span style="white-space: nowrap;">[<a v-on:click="selectCurrent()">select this folder</a>]</span>
                     </div>
                   </div>
-                  <div class="row">
-                    <div class="input-field col s12">
-                      <input @blur="maybeResetForm()" pattern="[a-zA-Z0-9-]+" v-model="dirName" id="add-directory-name" required type="text" class="validate">
-                      <label for="add-directory-name">{{ t('admin.folders.vPathLabel') }}</label>
-                      <span class="helper-text">{{ t('admin.folders.vPathHint') }}</span>
+                  <div style="flex: 1 1 240px; min-width: 0; min-height: 400px; padding: 16px 18px; display: flex; flex-direction: column; gap: 18px; background: #fafafa; box-sizing: border-box;">
+                    <div>
+                      <div style="font-size: 0.75em; letter-spacing: 0.8px; color: #757575; margin-bottom: 4px;">ADDING</div>
+                      <div v-if="selected" style="font-family: monospace; font-size: 0.85em; color: #212121; word-break: break-all;">{{ selected }}</div>
+                      <div v-else style="font-size: 0.85em; color: #9e9e9e;">Pick a folder on the left.</div>
                     </div>
-                  </div>
-                  <div class="row">
-                    <div class="col m6 s12">
+                    <div v-if="selected">
+                      <div style="font-size: 0.75em; letter-spacing: 0.8px; color: #757575; margin-bottom: 4px;">SHOWN IN THE APP AS</div>
+                      <div v-if="!renaming" style="display: flex; align-items: center; gap: 8px;">
+                        <span style="background: #ececf2; color: #505061; padding: 3px 10px; border-radius: 10px; font-size: 0.85em; font-weight: 600;">{{ dirName || '?' }}</span>
+                        <a style="font-size: 0.85em;" v-on:click="renaming = true">rename</a>
+                      </div>
+                      <div v-else style="display: flex; align-items: center; gap: 8px;">
+                        <input v-model="dirName" pattern="[a-zA-Z0-9-]+" type="text"
+                          style="flex: 1; min-width: 0; margin: 0; height: 28px; font-size: 13px;" v-on:keyup.enter="renaming = false">
+                        <a style="font-size: 0.85em; flex-shrink: 0;" v-on:click="renaming = false">done</a>
+                      </div>
+                      <div v-if="!vpathOk" style="font-size: 0.8em; color: #b71c1c; margin-top: 4px;">Letters, numbers and dashes only.</div>
+                      <div v-else-if="folders[dirName]" style="font-size: 0.8em; color: #b71c1c; margin-top: 4px;">That name is already in use.</div>
+                    </div>
+                    <div style="display: flex; flex-direction: column; gap: 10px;">
                       <div class="pad-checkbox"><label>
-                        <input id="folder-auto-access" type="checkbox" checked/>
+                        <input type="checkbox" v-model="autoAccess"/>
                         <span>{{ t('admin.folders.giveAccessToAll') }}</span>
                       </label></div>
-                      <div class="pad-checkbox"><label>
-                        <input id="folder-is-audiobooks" type="checkbox"/>
-                        <span>{{ t('admin.folders.audiobooks') }}</span>
+                      <div class="pad-checkbox"><label title="When on, the scanner follows symlinks inside this library. Off keeps scanned content strictly within the library's physical tree.">
+                        <input type="checkbox" v-model="newFollowSymlinks"/>
+                        <span>Follow symlinks</span>
                       </label></div>
                     </div>
-                    <button class="btn green waves-effect waves-light col m6 s12" type="submit" :disabled="submitPending === true">
-                      {{ submitPending === false ? t('admin.folders.addButton') : t('admin.folders.adding') }}
-                    </button>
+                    <div style="margin-top: auto;">
+                      <a v-on:click="submitForm()" class="btn green waves-effect waves-light" style="width: 100%;"
+                        :class="{disabled: submitPending || !selected || !vpathOk || !!folders[dirName]}">
+                        {{ submitPending === false ? t('admin.folders.addButton') : t('admin.folders.adding') }}
+                      </a>
+                    </div>
                   </div>
-                </form>
+                </div>
               </div>
             </div>
           </div>
@@ -859,15 +878,72 @@ const foldersView = Vue.component('folders-view', {
         </div>
       </div>
     </div>`,
-    created: function() {
-      ADMINDATA.sharedSelect.value = '';
+    computed: {
+      // The browse path split into clickable crumbs. Separator-preserving:
+      // windows paths rebuild with backslashes (and 'C:' alone gets its
+      // trailing one back), unix paths with slashes rooted at '/'.
+      breadcrumbs: function() {
+        if (!this.browse.path) { return []; }
+        const win = this.browse.path.includes('\\');
+        const parts = this.browse.path.split(/[\\\/]/).filter((p) => p !== '');
+        const crumbs = win ? [] : [{ label: '/', target: '/' }];
+        for (let i = 0; i < parts.length; i++) {
+          const target = win
+            ? parts.slice(0, i + 1).join('\\') + (i === 0 ? '\\' : '')
+            : '/' + parts.slice(0, i + 1).join('/');
+          crumbs.push({ label: parts[i], target });
+        }
+        return crumbs;
+      },
+      vpathOk: function() {
+        return /^[a-zA-Z0-9-]+$/.test(this.dirName);
+      },
     },
-    watch: {
-      'folder.value': function (newVal, oldVal) {
-        this.makeVPath(newVal);
-      }
+    created: function() {
+      this.browseTo('~');
     },
     methods: {
+      joinPath: function(name) {
+        const p = this.browse.path;
+        const sep = p.includes('\\') ? '\\' : '/';
+        return p.endsWith(sep) ? p + name : p + sep + name;
+      },
+      browseTo: async function(dir, joinDir) {
+        this.browse.pending = true;
+        try {
+          const params = { directory: dir };
+          if (joinDir) { params.joinDirectory = joinDir; }
+          const res = await API.axios({
+            method: 'POST',
+            url: `${API.url()}/api/v1/admin/file-explorer`,
+            data: params
+          });
+          this.browse.path = res.data.path;
+          this.browse.dirs = res.data.directories;
+        } catch (err) {
+          iziToast.error({
+            title: t('admin.fileExplorer.contentsFailed'),
+            position: 'topCenter',
+            timeout: 3500
+          });
+        } finally {
+          this.browse.pending = false;
+        }
+      },
+      selectDir: function(name) {
+        this.selected = this.joinPath(name);
+        this.renaming = false;
+        this.makeVPath(this.selected);
+      },
+      selectCurrent: function() {
+        if (!this.browse.path) { return; }
+        this.selected = this.browse.path;
+        this.renaming = false;
+        this.makeVPath(this.selected);
+      },
+      isSelected: function(name) {
+        return this.selected !== '' && this.selected === this.joinPath(name);
+      },
       // iziToast renders title/message as HTML (its internal helper does
       // div.innerHTML = value), and the i18n t() helper interpolates
       // params into translation strings WITHOUT escaping (some strings
@@ -916,16 +992,8 @@ const foldersView = Vue.component('folders-view', {
           M.updateTextFields();
         });
       },
-      maybeResetForm: function() {
-        if (this.dirName === '' && this.folder.value === '') {
-          document.getElementById("choose-directory-form").reset();
-        }
-      },
-      addFolderDialog: function (event) {
-        modVM.currentViewModal = 'file-explorer-modal';
-        M.Modal.getInstance(document.getElementById('admin-modal')).open();
-      },
       submitForm: async function () {
+        if (this.submitPending || !this.selected || !this.vpathOk) { return; }
         if (ADMINDATA.folders[this.dirName]) {
           iziToast.warn({
             title: t('admin.folders.pathInUse'),
@@ -942,25 +1010,24 @@ const foldersView = Vue.component('folders-view', {
             method: 'PUT',
             url: `${API.url()}/api/v1/admin/directory`,
             data: {
-              directory: this.folder.value,
+              directory: this.selected,
               vpath: this.dirName,
-              autoAccess: document.getElementById('folder-auto-access').checked,
-              isAudioBooks: document.getElementById('folder-is-audiobooks').checked
+              autoAccess: this.autoAccess,
+              followSymlinks: this.newFollowSymlinks
             }
           });
 
-          if (document.getElementById('folder-auto-access').checked) {
+          if (this.autoAccess) {
             Object.values(ADMINDATA.users).forEach(user => {
               user.vpaths.push(this.dirName);
             });
           }
 
-          Vue.set(ADMINDATA.folders, this.dirName, { root: this.folder.value });
+          Vue.set(ADMINDATA.folders, this.dirName, { root: this.selected, followSymlinks: this.newFollowSymlinks });
           this.dirName = '';
-          this.folder.value = '';
-          this.$nextTick(() => {
-            M.updateTextFields();
-          });
+          this.selected = '';
+          this.newFollowSymlinks = false;
+          this.renaming = false;
         }catch(err) {
           iziToast.error({
             title: t('admin.folders.addFailed'),
@@ -1031,16 +1098,8 @@ const usersView = Vue.component('users-view', {
       directories: ADMINDATA.folders,
       users: ADMINDATA.users,
       usersTS: ADMINDATA.usersUpdated,
-      // Used to gate the optional Subsonic-password field on the
-      // user-create form — only shown if Subsonic is enabled.
-      subsonicParams: ADMINDATA.subsonicParams,
       newUsername: '',
       newPassword: '',
-      // Optional opt-in Subsonic-specific password (V35). When set,
-      // the new user can immediately use token-auth Subsonic clients
-      // (Symfonium, DSub, etc); otherwise the user has to set one
-      // themselves later via the mobile-clients panel.
-      newSubsonicPassword: '',
       makeAdmin: Object.keys(ADMINDATA.users).length === 0 ? true : false,
       allowMkdir: true,
       allowUpload: true,
@@ -1049,7 +1108,15 @@ const usersView = Vue.component('users-view', {
       // when the operator ticks the box explicitly.
       allowServerAudio: false,
       submitPending: false,
-      selectInstance: null
+      selectInstance: null,
+      // Master-detail state: which user the detail panel shows ('' =
+      // the add-user form), and the library editor's lock. Libraries
+      // are read-only until [edit] unlocks them; toggles accumulate in
+      // libsDraft and nothing is sent until [save] locks again.
+      selectedUser: '',
+      libsUnlocked: false,
+      libsDraft: [],
+      libsSaving: false
     };
   },
   template: `
@@ -1059,7 +1126,87 @@ const usersView = Vue.component('users-view', {
           <div class="col s12">
             <div class="card">
               <div class="card-content">
-              <span class="card-title">{{ t('admin.users.title') }}</span>
+              <span class="card-title">{{ t('admin.users.heading') }}</span>
+                <div v-if="usersTS.ts === 0" style="padding: 24px; text-align: center;">
+                  <svg class="spinner" width="50px" height="50px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
+                </div>
+                <div v-else>
+                  <div v-if="Object.keys(users).length === 0" style="margin: 4px 0 12px 0;">
+                    <p style="margin: 0 0 4px 0;"><b>{{ t('admin.users.noUsers') }}</b></p>
+                    <p style="margin: 0; color: #757575;">{{ t('admin.users.addWarning') }}</p>
+                  </div>
+                  <div style="display: flex; flex-wrap: wrap; border: 1px solid #e0e0e0; border-radius: 2px; overflow: hidden; margin-top: 8px;">
+                    <div style="flex: 1 1 210px; min-width: 0; max-height: 660px; border-right: 1px solid #e0e0e0; display: flex; flex-direction: column;">
+                      <div style="flex: 1 1 auto; min-height: 0; overflow-y: auto;">
+                      <div v-for="(v, k) in users" :key="k" v-on:click="selectUser(k)"
+                        :style="'padding: 10px 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid #f0f0f0; cursor: pointer;' + (selectedUser === k ? ' background: #e8f5e9;' : '')">
+                        <span :style="'width: 30px; height: 30px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; flex-shrink: 0;' + (v.admin === true ? ' background: #505061; color: #fff;' : ' background: #ececf2; color: #505061;')">{{ initialOf(k) }}</span>
+                        <span style="min-width: 0;">
+                          <b style="display: block; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" :title="k">{{ k }}</b>
+                          <span v-if="v.admin === true" style="font-size: 11px; color: #2e7d32; font-weight: 600;">admin</span>
+                          <span v-else style="font-size: 11px; color: #9e9e9e;">{{ v.vpaths.length }} librar{{ v.vpaths.length === 1 ? 'y' : 'ies' }}</span>
+                        </span>
+                      </div>
+                      </div>
+                      <div style="padding: 12px 14px; margin-top: auto; border-top: 1px solid #f0f0f0;">
+                        <div v-on:click="selectUser('')"
+                          :style="'border: 1px dashed #bdbdbd; border-radius: 2px; padding: 8px 0; text-align: center; font-size: 12px; font-weight: 600; cursor: pointer;' + (selectedUser === '' ? ' background: #e8f5e9; color: #2e7d32; border-color: #a5d6a7;' : ' color: #616161;')">+ {{ t('admin.users.title').toUpperCase() }}</div>
+                      </div>
+                    </div>
+                    <div style="flex: 3 1 300px; min-width: 0; height: 660px; overflow-y: auto; box-sizing: border-box; padding: 16px 20px; background: #fafafa; display: flex; flex-direction: column; gap: 16px;">
+                    <template v-if="selectedUser !== '' && users[selectedUser]">
+                      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                        <span :style="'width: 40px; height: 40px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 17px; flex-shrink: 0;' + (users[selectedUser].admin === true ? ' background: #505061; color: #fff;' : ' background: #ececf2; color: #505061;')">{{ initialOf(selectedUser) }}</span>
+                        <span style="min-width: 0;">
+                          <b style="display: block; font-size: 16px; overflow: hidden; text-overflow: ellipsis;">{{ selectedUser }}</b>
+                          <span v-if="users[selectedUser].admin === true" style="font-size: 12px; color: #2e7d32; font-weight: 600;">admin</span>
+                        </span>
+                        <span style="margin-left: auto; font-size: 12px; white-space: nowrap;">[<a v-on:click="changePassword(selectedUser)">{{ t('admin.users.changePass') }}</a>]</span>
+                      </div>
+                      <div>
+                        <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 8px;">
+                          <span style="font-size: 11px; letter-spacing: 0.8px; color: #757575;">LIBRARIES</span>
+                          <span style="font-size: 12px;">
+                            <span v-if="!libsUnlocked">[<a v-on:click="unlockLibs()">{{ t('admin.settings.edit') }}</a>]</span>
+                            <span v-else>[<a v-on:click="saveLibs()">{{ libsSaving ? 'saving…' : 'save' }}</a>]</span>
+                          </span>
+                        </div>
+                        <div v-if="Object.keys(directories).length === 0" style="font-size: 12px; color: #9e9e9e;">{{ t('admin.users.noDirsWarning') }}</div>
+                        <div v-else style="display: flex; gap: 8px; flex-wrap: wrap;">
+                          <span v-for="(dv, dirName) in directories" :key="dirName" v-on:click="toggleLib(dirName)"
+                            :style="'padding: 4px 12px; border-radius: 12px; font-size: 12px; font-weight: 600;' + (userHasLib(dirName) ? ' background: #e8f5e9; color: #2e7d32; border: 1px solid #a5d6a7;' : ' background: #fff; color: #9e9e9e; border: 1px dashed #bdbdbd;') + (libsUnlocked ? ' cursor: pointer;' : '')">{{ dirName }}</span>
+                        </div>
+                        <div style="font-size: 11px; color: #9e9e9e; margin-top: 6px;">{{ libsUnlocked
+                          ? 'click a library to grant or remove it, then save'
+                          : 'locked — click edit to change which libraries this user sees' }}</div>
+                      </div>
+                      <div>
+                        <div style="font-size: 11px; letter-spacing: 0.8px; color: #757575; margin-bottom: 8px;">PERMISSIONS</div>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px 20px;">
+                          <div class="pad-checkbox"><label>
+                            <input type="checkbox" :checked="users[selectedUser].admin === true" v-on:change="saveAccess('admin', $event.target.checked)"/>
+                            <span>{{ t('admin.modal.admin') }}</span>
+                          </label></div>
+                          <div class="pad-checkbox"><label>
+                            <input type="checkbox" :checked="users[selectedUser].allowMkdir !== false" v-on:change="saveAccess('allowMkdir', $event.target.checked)"/>
+                            <span>{{ t('admin.modal.createFolders') }}</span>
+                          </label></div>
+                          <div class="pad-checkbox"><label>
+                            <input type="checkbox" :checked="users[selectedUser].allowUpload !== false" v-on:change="saveAccess('allowUpload', $event.target.checked)"/>
+                            <span>{{ t('admin.modal.uploadFiles') }}</span>
+                          </label></div>
+                          <div class="pad-checkbox"><label>
+                            <input type="checkbox" :checked="users[selectedUser].allowServerAudio !== false" v-on:change="saveAccess('allowServerAudio', $event.target.checked)"/>
+                            <span>Allow Server Audio</span>
+                          </label></div>
+                        </div>
+                      </div>
+                      <div style="margin-top: auto; border-top: 1px solid #e0e0e0; padding-top: 12px; font-size: 12px;">
+                        [<a v-on:click="deleteUser(selectedUser)" style="color: #b71c1c;">delete user</a>]
+                      </div>
+                    </template>
+                    <template v-else>
+                      <div style="font-size: 16px; font-weight: 700; color: #212121;">{{ t('admin.users.title') }}</div>
                 <form id="add-user-form" @submit.prevent="addUser">
                   <div class="row">
                     <div class="input-field directory-name-field col s12 m6">
@@ -1069,17 +1216,6 @@ const usersView = Vue.component('users-view', {
                     <div class="input-field directory-name-field col s12 m6">
                       <input @blur="maybeResetForm()" v-model="newPassword" id="new-password" required type="password" class="validate">
                       <label for="new-password">{{ t('admin.users.passwordLabel') }}</label>
-                    </div>
-                  </div>
-                  <div class="row" v-if="subsonicParams.mode && subsonicParams.mode !== 'disabled'">
-                    <div class="input-field directory-name-field col s12 m6">
-                      <input v-model="newSubsonicPassword" id="new-subsonic-password" type="password" class="validate">
-                      <label for="new-subsonic-password">Subsonic password (optional)</label>
-                    </div>
-                    <div class="col s12 m6" style="font-size: 0.85em; opacity: 0.85; padding-top: 1.5em;">
-                      Optional separate password for token-auth Subsonic clients.
-                      Stored encrypted (recoverable) — intentionally less secure than the main password.
-                      Leave blank to let the user set one themselves via the mobile-clients panel.
                     </div>
                   </div>
                   <div class="row">
@@ -1120,84 +1256,138 @@ const usersView = Vue.component('users-view', {
                     </button>
                   </div>
                 </form>
+                    </template>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
         </div>
       </div>
-      <div v-if="usersTS.ts === 0" class="row">
-        <svg class="spinner" width="65px" height="65px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
-      </div>
-      <div v-else-if="Object.keys(users).length === 0" class="container">
-        <h5>
-          {{ t('admin.users.noUsers') }}
-        </h5>
-        <h5>
-          {{ t('admin.users.addWarning') }}
-        </h5>
-      </div>
-      <div v-else="usersTS.ts > 0" class="row">
-        <div class="col s12">
-          <h5>{{ t('admin.users.heading') }}</h5>
-          <table>
-            <thead>
-              <tr>
-                <th>{{ t('admin.users.userHeader') }}</th>
-                <th>{{ t('admin.users.dirsHeader') }}</th>
-                <th>{{ t('admin.users.adminHeader') }}</th>
-                <th>{{ t('admin.users.foldersHeader') }}</th>
-                <th>{{ t('admin.users.uploadHeader') }}</th>
-                <th>{{ t('admin.users.modifyHeader') }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(v, k) in users">
-                <td>{{k}}</td>
-                <td>{{v.vpaths.join(', ')}}</td>
-                <td>
-                  <svg v-if="v.admin === true" height="24px" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 117.72 117.72"><path d="M58.86 0c9.13 0 17.77 2.08 25.49 5.79-3.16 2.5-6.09 4.9-8.82 7.21a48.673 48.673 0 00-16.66-2.92c-13.47 0-25.67 5.46-34.49 14.29-8.83 8.83-14.29 21.02-14.29 34.49 0 13.47 5.46 25.66 14.29 34.49 8.83 8.83 21.02 14.29 34.49 14.29s25.67-5.46 34.49-14.29c8.83-8.83 14.29-21.02 14.29-34.49 0-3.2-.31-6.34-.9-9.37 2.53-3.3 5.12-6.59 7.77-9.85a58.762 58.762 0 013.21 19.22c0 16.25-6.59 30.97-17.24 41.62-10.65 10.65-25.37 17.24-41.62 17.24-16.25 0-30.97-6.59-41.62-17.24C6.59 89.83 0 75.11 0 58.86c0-16.25 6.59-30.97 17.24-41.62S42.61 0 58.86 0zM31.44 49.19L45.8 49l1.07.28c2.9 1.67 5.63 3.58 8.18 5.74a56.18 56.18 0 015.27 5.1c5.15-8.29 10.64-15.9 16.44-22.9a196.16 196.16 0 0120.17-20.98l1.4-.54H114l-3.16 3.51C101.13 30 92.32 41.15 84.36 52.65a325.966 325.966 0 00-21.41 35.62l-1.97 3.8-1.81-3.87c-3.34-7.17-7.34-13.75-12.11-19.63-4.77-5.88-10.32-11.1-16.79-15.54l1.17-3.84z" fill="#01a601"/></svg>
-                </td>
-                <td>
-                  <svg v-if="v.allowMkdir !== false" height="24px" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 117.72 117.72"><path d="M58.86 0c9.13 0 17.77 2.08 25.49 5.79-3.16 2.5-6.09 4.9-8.82 7.21a48.673 48.673 0 00-16.66-2.92c-13.47 0-25.67 5.46-34.49 14.29-8.83 8.83-14.29 21.02-14.29 34.49 0 13.47 5.46 25.66 14.29 34.49 8.83 8.83 21.02 14.29 34.49 14.29s25.67-5.46 34.49-14.29c8.83-8.83 14.29-21.02 14.29-34.49 0-3.2-.31-6.34-.9-9.37 2.53-3.3 5.12-6.59 7.77-9.85a58.762 58.762 0 013.21 19.22c0 16.25-6.59 30.97-17.24 41.62-10.65 10.65-25.37 17.24-41.62 17.24-16.25 0-30.97-6.59-41.62-17.24C6.59 89.83 0 75.11 0 58.86c0-16.25 6.59-30.97 17.24-41.62S42.61 0 58.86 0zM31.44 49.19L45.8 49l1.07.28c2.9 1.67 5.63 3.58 8.18 5.74a56.18 56.18 0 015.27 5.1c5.15-8.29 10.64-15.9 16.44-22.9a196.16 196.16 0 0120.17-20.98l1.4-.54H114l-3.16 3.51C101.13 30 92.32 41.15 84.36 52.65a325.966 325.966 0 00-21.41 35.62l-1.97 3.8-1.81-3.87c-3.34-7.17-7.34-13.75-12.11-19.63-4.77-5.88-10.32-11.1-16.79-15.54l1.17-3.84z" fill="#01a601"/></svg>
-                </td>
-                <td>
-                  <svg v-if="v.allowUpload !== false" height="24px" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 117.72 117.72"><path d="M58.86 0c9.13 0 17.77 2.08 25.49 5.79-3.16 2.5-6.09 4.9-8.82 7.21a48.673 48.673 0 00-16.66-2.92c-13.47 0-25.67 5.46-34.49 14.29-8.83 8.83-14.29 21.02-14.29 34.49 0 13.47 5.46 25.66 14.29 34.49 8.83 8.83 21.02 14.29 34.49 14.29s25.67-5.46 34.49-14.29c8.83-8.83 14.29-21.02 14.29-34.49 0-3.2-.31-6.34-.9-9.37 2.53-3.3 5.12-6.59 7.77-9.85a58.762 58.762 0 013.21 19.22c0 16.25-6.59 30.97-17.24 41.62-10.65 10.65-25.37 17.24-41.62 17.24-16.25 0-30.97-6.59-41.62-17.24C6.59 89.83 0 75.11 0 58.86c0-16.25 6.59-30.97 17.24-41.62S42.61 0 58.86 0zM31.44 49.19L45.8 49l1.07.28c2.9 1.67 5.63 3.58 8.18 5.74a56.18 56.18 0 015.27 5.1c5.15-8.29 10.64-15.9 16.44-22.9a196.16 196.16 0 0120.17-20.98l1.4-.54H114l-3.16 3.51C101.13 30 92.32 41.15 84.36 52.65a325.966 325.966 0 00-21.41 35.62l-1.97 3.8-1.81-3.87c-3.34-7.17-7.34-13.75-12.11-19.63-4.77-5.88-10.32-11.1-16.79-15.54l1.17-3.84z" fill="#01a601"/></svg>
-                </td>
-                <td>
-                  [<a v-on:click="changePassword(k)">{{ t('admin.users.changePass') }}</a>]
-                  [<a v-on:click="changeVPaths(k)">{{ t('admin.users.changeFolders') }}</a>]
-                  [<a v-on:click="changeAccess(k)">{{ t('admin.users.changeAccess') }}</a>]
-                  [<a v-on:click="deleteUser(k)">{{ t('admin.users.delete') }}</a>]
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
     </div>`,
     mounted: function () {
-      this.selectInstance = M.FormSelect.init(document.querySelectorAll(".material-select"));
+      // Land on the first user when some exist; otherwise the detail
+      // panel is the add form and its directories multiselect needs
+      // Materialize's init.
+      const names = Object.keys(this.users);
+      if (names.length > 0) {
+        this.selectUser(names[0]);
+      } else {
+        this.$nextTick(() => this.initDirsSelect());
+      }
     },
     beforeDestroy: function() {
-      this.selectInstance[0].destroy();
+      this.destroyDirsSelect();
+    },
+    watch: {
+      // Users load async at app boot; if the view mounted before they
+      // arrived, pick the first one once they do (unless the operator
+      // has started typing a new user).
+      'usersTS.ts': function (nv, ov) {
+        if (ov === 0 && nv > 0 && this.selectedUser === ''
+          && Object.keys(this.users).length > 0 && this.newUsername === '') {
+          this.selectUser(Object.keys(this.users)[0]);
+        }
+      }
     },
     methods: {
-      openLastFmModal: function() {
-        modVM.currentViewModal = 'lastfm-modal';
-        M.Modal.getInstance(document.getElementById('admin-modal')).open();
-      },
       maybeResetForm: function() {
 
       },
-      changeVPaths: function(username) {
-        ADMINDATA.selectedUser.value = username;
-        modVM.currentViewModal = 'user-vpaths-modal';
-        M.Modal.getInstance(document.getElementById('admin-modal')).open();
+      initialOf: function(name) {
+        return String(name || '?').slice(0, 1).toUpperCase();
       },
-      changeAccess: function(username) {
-        ADMINDATA.selectedUser.value = username;
-        modVM.currentViewModal = 'user-access-modal';
-        M.Modal.getInstance(document.getElementById('admin-modal')).open();
+      initDirsSelect: function() {
+        this.destroyDirsSelect();
+        const els = document.querySelectorAll('.material-select');
+        if (els.length > 0) { this.selectInstance = M.FormSelect.init(els); }
+      },
+      destroyDirsSelect: function() {
+        if (this.selectInstance && this.selectInstance[0]) { this.selectInstance[0].destroy(); }
+        this.selectInstance = null;
+      },
+      selectUser: function(k) {
+        this.selectedUser = k;
+        this.libsUnlocked = false;
+        this.libsDraft = [];
+        if (k === '') {
+          this.$nextTick(() => this.initDirsSelect());
+        } else {
+          this.destroyDirsSelect();
+        }
+      },
+      userHasLib: function(dirName) {
+        if (this.libsUnlocked) { return this.libsDraft.includes(dirName); }
+        const u = this.users[this.selectedUser];
+        return !!(u && u.vpaths && u.vpaths.includes(dirName));
+      },
+      unlockLibs: function() {
+        const u = this.users[this.selectedUser];
+        this.libsDraft = u && u.vpaths ? [...u.vpaths] : [];
+        this.libsUnlocked = true;
+      },
+      toggleLib: function(dirName) {
+        if (!this.libsUnlocked) { return; }
+        const i = this.libsDraft.indexOf(dirName);
+        if (i === -1) { this.libsDraft.push(dirName); } else { this.libsDraft.splice(i, 1); }
+      },
+      saveLibs: async function() {
+        if (this.libsSaving) { return; }
+        try {
+          this.libsSaving = true;
+          await API.axios({
+            method: 'POST',
+            url: `${API.url()}/api/v1/admin/users/vpaths`,
+            data: { username: this.selectedUser, vpaths: [...this.libsDraft] }
+          });
+          Vue.set(ADMINDATA.users[this.selectedUser], 'vpaths', [...this.libsDraft]);
+          this.libsUnlocked = false;
+          iziToast.success({ title: t('admin.settings.updated'), position: 'topCenter', timeout: 2500 });
+        } catch (err) {
+          // Stay unlocked so the draft isn't lost — the operator can
+          // retry save or adjust.
+          iziToast.error({
+            title: t('admin.modal.updateFailed'),
+            message: escHtml(err.response?.data?.error || ''),
+            position: 'topCenter', timeout: 3500
+          });
+        } finally {
+          this.libsSaving = false;
+        }
+      },
+      // One checkbox flip saves the whole access set (the API takes all
+      // four together, same as the old access modal). Mirrors the
+      // modal's defaults: a missing allow* field means true.
+      saveAccess: async function(field, value) {
+        const u = this.users[this.selectedUser];
+        const payload = {
+          username: this.selectedUser,
+          admin: u.admin === true,
+          allowMkdir: u.allowMkdir !== false,
+          allowUpload: u.allowUpload !== false,
+          allowServerAudio: u.allowServerAudio !== false
+        };
+        payload[field] = value;
+        try {
+          await API.axios({
+            method: 'POST',
+            url: `${API.url()}/api/v1/admin/users/access`,
+            data: payload
+          });
+          Vue.set(u, 'admin', payload.admin);
+          Vue.set(u, 'allowMkdir', payload.allowMkdir);
+          Vue.set(u, 'allowUpload', payload.allowUpload);
+          Vue.set(u, 'allowServerAudio', payload.allowServerAudio);
+        } catch (err) {
+          iziToast.error({
+            title: t('admin.modal.updateFailed'),
+            message: escHtml(err.response?.data?.error || ''),
+            position: 'topCenter', timeout: 3500
+          });
+          // Snap the checkbox back to the stored value.
+          this.$forceUpdate();
+        }
       },
       changePassword: function(username) {
         ADMINDATA.selectedUser.value = username;
@@ -1228,6 +1418,12 @@ const usersView = Vue.component('users-view', {
                   data: { username: username }
                 });
                 Vue.delete(ADMINDATA.users, username);
+                // Don't leave the detail panel pointed at a ghost —
+                // hop to the first remaining user (or the add form).
+                if (this.selectedUser === username) {
+                  const rest = Object.keys(ADMINDATA.users);
+                  this.selectUser(rest.length > 0 ? rest[0] : '');
+                }
               } catch (err) {
                 iziToast.error({
                   title: t('admin.users.deleteFailed'),
@@ -1257,13 +1453,6 @@ const usersView = Vue.component('users-view', {
             allowUpload: this.allowUpload,
             allowServerAudio: this.allowServerAudio
           };
-          // V35: only include the field when the admin actually filled
-          // it in. Empty string would round-trip through Joi as
-          // "missing" anyway, but be explicit.
-          if (this.newSubsonicPassword) {
-            data.subsonicPassword = this.newSubsonicPassword;
-          }
-
           await API.axios({
             method: 'PUT',
             url: `${API.url()}/api/v1/admin/users`,
@@ -1271,9 +1460,10 @@ const usersView = Vue.component('users-view', {
           });
 
           Vue.set(ADMINDATA.users, this.newUsername, { vpaths: data.vpaths, admin: data.admin, allowMkdir: data.allowMkdir, allowUpload: data.allowUpload, allowServerAudio: data.allowServerAudio });
+          const addedName = this.newUsername;
           this.newUsername = '';
           this.newPassword = '';
-          this.newSubsonicPassword = '';
+          this.selectUser(addedName);
 
           // if this is the first user, prompt user and take them to login page
           if (Object.keys(ADMINDATA.users).length === 1) {
@@ -1322,13 +1512,8 @@ const advancedView = Vue.component('advanced-view', {
   computed: {
     activePlayerLabel: function() {
       if (!this.audioInfo.backend) { return 'None'; }
-      if (this.audioInfo.backend === 'rust') { return 'rust-server-audio (native)'; }
-      if (this.audioInfo.backend === 'cli') { return (this.audioInfo.player || 'cli') + ' (CLI fallback)'; }
+      if (this.audioInfo.backend === 'rust') { return 'mstream-player'; }
       return this.audioInfo.player || 'Unknown';
-    },
-    detectedCliPlayersLabel: function() {
-      const d = this.audioInfo.detectedCliPlayers || [];
-      return d.length ? d.join(', ') : 'None';
     }
   },
   template: `
@@ -1409,12 +1594,6 @@ const advancedView = Vue.component('advanced-view', {
                         [<a v-on:click="toggleTrustProxy()">{{ t('admin.settings.edit') }}</a>]
                       </td>
                     </tr>
-                    <tr>
-                      <td><b>{{ t('admin.settings.frontend') }}</b> {{uiLabel(params.ui)}}</td>
-                      <td>
-                        [<a v-on:click="switchUI()">switch to {{uiLabel(nextUI(params.ui))}}</a>]
-                      </td>
-                    </tr>
                   </tbody>
                 </table>
               </div>
@@ -1443,10 +1622,6 @@ const advancedView = Vue.component('advanced-view', {
                       <td>
                         [<a v-on:click="refreshServerAudioInfo()">refresh</a>]
                       </td>
-                    </tr>
-                    <tr>
-                      <td><b>Detected CLI players:</b> {{ detectedCliPlayersLabel }}</td>
-                      <td></td>
                     </tr>
                   </tbody>
                 </table>
@@ -1521,70 +1696,6 @@ const advancedView = Vue.component('advanced-view', {
     openModal: function(modalView) {
       modVM.currentViewModal = modalView;
       M.Modal.getInstance(document.getElementById('admin-modal')).open();
-    },
-    // Lookup: internal UI id → user-visible label. The `subsonic`
-    // value (Airsonic Refix — webapp/subsonic/) is still valid in
-    // the Joi validator and can be set by hand-editing config.json,
-    // but it is intentionally NOT listed in the switcher rotation
-    // below. The admin panel + shared pages don't yet render cleanly
-    // under the Subsonic UI; until that's sorted out we don't want
-    // to let operators trap themselves in a broken state by flipping
-    // to it from here. `uiLabel` still knows the Subsonic label so
-    // an operator who set it via config.json sees the correct name
-    // rendered instead of a raw 'subsonic' string.
-    uiLabel: function(id) {
-      return ({ default: 'Default', velvet: 'Velvet', subsonic: 'Subsonic UI' })[id] || id;
-    },
-    // Rotate through the switcher-exposed UIs on each click.
-    // Subsonic is deliberately omitted — see uiLabel comment.
-    nextUI: function(id) {
-      const order = ['default', 'velvet'];
-      const i = order.indexOf(id);
-      return order[(i < 0 ? 0 : i + 1) % order.length];
-    },
-    switchUI: function() {
-      const newUI = this.nextUI(this.params.ui);
-      const label = this.uiLabel(newUI);
-      iziToast.question({
-        timeout: 20000,
-        close: false,
-        overlayClose: true,
-        overlay: true,
-        displayMode: 'once',
-        id: 'question',
-        zindex: 99999,
-        layout: 2,
-        maxWidth: 600,
-        title: `<b>${t('admin.settings.switchFrontend', { label: label })}</b>`,
-        message: t('admin.settings.switchRestart'),
-        position: 'center',
-        buttons: [
-          [`<button><b>${t('admin.settings.switchingTo', { label: label })}</b></button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-            API.axios({
-              method: 'POST',
-              url: `${API.url()}/api/v1/admin/config/ui`,
-              data: { ui: newUI }
-            }).then(() => {
-              iziToast.success({
-                title: t('admin.settings.switchingTo', { label: label }),
-                message: t('admin.settings.serverRestarting'),
-                position: 'topCenter',
-                timeout: 3500
-              });
-            }).catch(() => {
-              iziToast.error({
-                title: t('admin.settings.failed'),
-                position: 'topCenter',
-                timeout: 3500
-              });
-            });
-          }, true],
-          [`<button>${t('admin.settings.cancel')}</button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-          }],
-        ]
-      });
     },
     removeSSL: function() {
       iziToast.question({
@@ -1787,7 +1898,7 @@ const advancedView = Vue.component('advanced-view', {
       });
     },
     refreshServerAudioInfo: function() {
-      ADMINDATA.redetectCliPlayers();
+      ADMINDATA.getServerAudioInfo();
     },
     toggleDbSynchronous: async function() {
       const next = (this.params.dbSynchronous === 'NORMAL') ? 'FULL' : 'NORMAL';
@@ -1956,6 +2067,9 @@ const dbView = Vue.component('db-view', {
   data() {
     return {
       dbParams: ADMINDATA.dbParams,
+      statsParams: ADMINDATA.statsParams,
+      statsParamsTS: ADMINDATA.statsParamsUpdated,
+      statsBusy: '',
       sharedPlaylists: ADMINDATA.sharedPlaylists,
       sharedPlaylistsTS: ADMINDATA.sharedPlaylistUpdated,
       isPullingShared: false,
@@ -2116,6 +2230,12 @@ const dbView = Vue.component('db-view', {
                         [<a v-on:click="openModal('edit-album-art-services-modal')">{{ t('admin.settings.edit') }}</a>]
                       </td>
                     </tr>
+                    <tr>
+                      <td><b>{{ t('admin.db.artistSplitExceptions') }}</b> {{ dbParams.artistSplitExceptions && dbParams.artistSplitExceptions.length ? dbParams.artistSplitExceptions.join(', ') : t('admin.db.artistSplitExceptionsNone') }}</td>
+                      <td>
+                        [<a v-on:click="openModal('edit-artist-split-exceptions-modal')">{{ t('admin.settings.edit') }}</a>]
+                      </td>
+                    </tr>
                   </tbody>
                 </table>
               </div>
@@ -2201,6 +2321,7 @@ const dbView = Vue.component('db-view', {
                               <div class="enrich-bar-fill" v-bind:style="{ width: pctOf(p.coverage.done, p.coverage.done + p.coverage.remaining) + '%' }"></div>
                             </div>
                             {{ p.coverage.done.toLocaleString() }} / {{ (p.coverage.done + p.coverage.remaining).toLocaleString() }} {{ p.coverage.unit }}<span class="enrich-muted">{{ outcomesSummary(p.coverage.outcomes) }}</span>
+                            <div v-if="p.coverage.moods && p.coverage.moods.remaining > 0" class="enrich-muted">moods {{ p.coverage.moods.done.toLocaleString() }} / {{ (p.coverage.moods.done + p.coverage.moods.remaining).toLocaleString() }}</div>
                           </template>
                           <span v-else class="enrich-muted">—</span>
                         </td>
@@ -2208,6 +2329,55 @@ const dbView = Vue.component('db-view', {
                     </tbody>
                   </table>
                 </template>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="col s12">
+            <div class="card">
+              <div class="card-content">
+                <span class="card-title">Listening History</span>
+                <p>Every play the apps report lands in the listening log behind the Stats page. Play counts on tracks are kept for good; the per-play log is pruned once it is older than the retention period. Settings apply live — no restart.</p>
+                <table>
+                  <tbody>
+                    <tr>
+                      <td><b>Plays on file:</b>
+                        <template v-if="statsParams.log">{{ statsParams.log.total.toLocaleString() }}<span v-if="statsParams.log.oldest" class="enrich-muted"> since {{ fmtStatsDate(statsParams.log.oldest) }}, {{ statsParams.log.users }} account{{ statsParams.log.users === 1 ? '' : 's' }}</span></template>
+                        <span v-else class="enrich-muted">loading…</span>
+                      </td>
+                      <td></td>
+                    </tr>
+                    <tr>
+                      <td><b>Keep the log for:</b> {{ retentionLabel }}<span v-if="statsParams.retention && statsParams.retention.floor" class="enrich-muted"> — plays before {{ fmtStatsDate(statsParams.retention.floor) }} are pruned</span></td>
+                      <td>[<a v-on:click="openModal('edit-stats-retention-modal')">{{ t('admin.settings.edit') }}</a>]</td>
+                    </tr>
+                    <tr>
+                      <td><b>A play counts after:</b> {{ thresholdLabel }}</td>
+                      <td>[<a v-on:click="openModal('edit-stats-thresholds-modal')">{{ t('admin.settings.edit') }}</a>]</td>
+                    </tr>
+                    <tr>
+                      <td><b>Last prune:</b>
+                        <template v-if="statsParams.retention && statsParams.retention.lastSweep">{{ fmtStatsDate(statsParams.retention.lastSweep.at) }} — {{ statsParams.retention.lastSweep.deleted.toLocaleString() }} play{{ statsParams.retention.lastSweep.deleted === 1 ? '' : 's' }} removed</template>
+                        <span v-else class="enrich-muted">not yet this session (runs a minute after boot, then daily)</span>
+                      </td>
+                      <td></td>
+                    </tr>
+                    <tr>
+                      <td><b>Federated plays:</b>
+                        <template v-if="statsParams.log">{{ statsParams.log.peerEvents.toLocaleString() }} on file<span v-if="statsParams.log.thinPeerEvents > 0">, {{ statsParams.log.thinPeerEvents.toLocaleString() }} still waiting on the peer's metadata</span><span v-if="statsParams.enrichment && statsParams.enrichment.lastError" class="enrich-muted"> — last error: {{ statsParams.enrichment.lastError }}</span></template>
+                        <span v-else class="enrich-muted">loading…</span>
+                      </td>
+                      <td></td>
+                    </tr>
+                  </tbody>
+                </table>
+                <br>
+                <a class="waves-effect waves-light btn" v-bind:class="{ disabled: statsBusy !== '' }" v-on:click="statsAction('sweep')">{{ statsBusy === 'sweep' ? 'Pruning…' : 'Prune now' }}</a>
+                &nbsp;
+                <a class="waves-effect waves-light btn" v-bind:class="{ disabled: statsBusy !== '' }" v-on:click="statsAction('enrich')">{{ statsBusy === 'enrich' ? 'Asking peers…' : 'Ask peers for metadata' }}</a>
+                &nbsp;
+                <a class="waves-effect waves-light btn" v-bind:class="{ disabled: statsBusy !== '' }" v-on:click="statsAction('rebuild')">{{ statsBusy === 'rebuild' ? 'Rebuilding…' : 'Rebuild hourly totals' }}</a>
               </div>
             </div>
           </div>
@@ -2898,6 +3068,28 @@ const dbView = Vue.component('db-view', {
       modVM.currentViewModal = modalView;
       M.Modal.getInstance(document.getElementById('admin-modal')).open();
     },
+    fmtStatsDate: function(iso) {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) { return '—'; }
+      return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+    },
+    statsAction: async function(kind) {
+      if (this.statsBusy) { return; }
+      this.statsBusy = kind;
+      try {
+        const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/stats/${kind}`, data: {} });
+        const d = res.data || {};
+        const message = kind === 'sweep' ? `${(d.deleted || 0).toLocaleString()} play${d.deleted === 1 ? '' : 's'} pruned`
+          : kind === 'enrich' ? `${(d.queued || 0).toLocaleString()} queued · ${(d.enriched || 0).toLocaleString()} completed · ${(d.unknown || 0).toLocaleString()} unknown to the peer · ${(d.failed || 0).toLocaleString()} unanswered`
+          : `${(d.hours || 0).toLocaleString()} hour${d.hours === 1 ? '' : 's'} recomputed`;
+        iziToast.success({ title: t('admin.settings.updated'), message: escHtml(message), position: 'topCenter', timeout: 4000 });
+        await ADMINDATA.getStatsParams();
+      } catch (err) {
+        iziToast.error({ title: t('admin.modal.updateFailed'), message: escHtml(err.response?.data?.error || ''), position: 'topCenter', timeout: 3500 });
+      } finally {
+        this.statsBusy = '';
+      }
+    },
     fetchEnrichStatus: async function() {
       // Two GETs per tick: /scan/status (queue + passes + coverage) and
       // /scan/progress (live per-library rows, empty between scans).
@@ -3008,7 +3200,7 @@ const dbView = Vue.component('db-view', {
     countsSummary: function(counts) {
       const labels = {
         generated: 'generated', updated: 'fetched', deduped: 'already had',
-        analyzed: 'analysed', embedded: 'embedded', matched: 'identified',
+        analyzed: 'analysed', refilled: 'restored', embedded: 'embedded', matched: 'identified',
         found: 'found', hit: 'found',
         notFound: 'not found', notfound: 'not found', nomatch: 'no match',
         lowconf: 'low-confidence', undecodable: 'undecodable',
@@ -3039,8 +3231,24 @@ const dbView = Vue.component('db-view', {
       return `${Math.round(s / 86400)}d ago`;
     }
   },
+  computed: {
+    retentionLabel: function() {
+      const m = this.statsParams.retentionMonths;
+      if (m === null || m === undefined) { return '…'; }
+      if (m === 0) { return 'forever'; }
+      if (m % 12 === 0) { const y = m / 12; return `${y} year${y === 1 ? '' : 's'}`; }
+      return `${m} month${m === 1 ? '' : 's'}`;
+    },
+    thresholdLabel: function() {
+      const ms = this.statsParams.playThresholdMs; const f = this.statsParams.playThresholdFraction;
+      if (ms === null || ms === undefined) { return '…'; }
+      const secs = Math.round(ms / 1000);
+      return `${secs} second${secs === 1 ? '' : 's'}, or ${Math.round((f || 0) * 100)}% of the track when its length is known`;
+    }
+  },
   created: function() {
     this.fetchEnrichStatus();
+    ADMINDATA.getStatsParams().catch(() => { /* the card keeps showing loading…; the call is admin-only */ });
     // 4s keeps the running pass's progress feeling live without leaning
     // on the server: the endpoint's coverage counts are memoised
     // server-side, so a poll between passes is two cheap map reads.
@@ -3067,6 +3275,10 @@ const lyricsView = Vue.component('lyrics-view', {
       // in the Database view's Enrichment Status card.
       writeSidecar: false,
       providers: { lrclib: true, netease: false, kugou: false },
+      // Read-only lyrics_cache ledger counters (hit / miss / error /
+      // pending / total) + a transient message next to the purge buttons.
+      cache: null,
+      cachePurgeMsg: null,
     };
   },
   template: `
@@ -3104,6 +3316,34 @@ const lyricsView = Vue.component('lyrics-view', {
               </div>
             </div>
           </div>
+          <div class="col s12">
+            <div class="card">
+              <div class="card-content">
+                <span class="card-title">Lyrics Cache</span>
+                <p>The backfill worker keeps a cache / cooldown ledger of every lookup it has made, so tracks with no lyrics are not re-queried on every pass. The counters are read-only; the purge buttons make the worker try again.</p>
+                <table v-if="loaded && cache" style="max-width:400px">
+                  <tbody>
+                    <tr><td><b>Cached hits</b></td>  <td>{{cache.hit}}</td></tr>
+                    <tr><td><b>Cached misses</b></td><td>{{cache.miss}}</td></tr>
+                    <tr><td><b>Errors</b></td>       <td>{{cache.error}}</td></tr>
+                    <tr><td><b>Pending</b></td>      <td>{{cache.pending}}</td></tr>
+                    <tr><td><b>Total rows</b></td>   <td>{{cache.total}}</td></tr>
+                  </tbody>
+                </table>
+                <p style="margin-top:12px">
+                  <a v-on:click="purgeLyricsCache('retry')" class="btn-flat waves-effect" style="padding:0 8px">
+                    Retry errors
+                  </a>
+                  <a v-on:click="purgeLyricsCache('full')" class="btn-flat waves-effect red-text" style="padding:0 8px">
+                    Purge all
+                  </a>
+                  <span v-if="cachePurgeMsg" style="margin-left:12px;color:#5cb85c">
+                    {{cachePurgeMsg}}
+                  </span>
+                </p>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>`,
@@ -3111,6 +3351,7 @@ const lyricsView = Vue.component('lyrics-view', {
     try {
       await ADMINDATA.getLyricsParams();
       this.writeSidecar = !!ADMINDATA.lyricsParams.writeSidecar;
+      this.cache = ADMINDATA.lyricsParams.cache || null;
       const list = Array.isArray(ADMINDATA.lyricsParams.providers) ? ADMINDATA.lyricsParams.providers : ['lrclib'];
       this.providers = {
         lrclib: list.includes('lrclib'),
@@ -3156,6 +3397,23 @@ const lyricsView = Vue.component('lyrics-view', {
       }).catch(() => {
         iziToast.error({ title: 'Update failed', position: 'topCenter', timeout: 3000 });
       });
+    },
+    // Lyrics cache ledger purge. mode='full' wipes all rows, 'retry'
+    // clears error/pending; each call refreshes the counters.
+    purgeLyricsCache: async function (mode) {
+      try {
+        const r = await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/lyrics/cache/purge`,
+          data: { mode },
+        });
+        this.cachePurgeMsg = `Removed ${r.data.removed} row(s).`;
+        setTimeout(() => { this.cachePurgeMsg = null; }, 4000);
+        await ADMINDATA.getLyricsParams();
+        this.cache = ADMINDATA.lyricsParams.cache || null;
+      } catch (err) {
+        iziToast.error({ title: `Purge failed: ${escHtml(err.message || '?')}`, position: 'topCenter', timeout: 3000 });
+      }
     },
   },
 });
@@ -3295,7 +3553,9 @@ const rpnView = Vue.component('rpn-view', {
 const infoView = Vue.component('info-view', {
   data() {
     return {
-      version: ADMINDATA.version
+      version: ADMINDATA.version,
+      update: ADMINDATA.updateStatus,
+      updateBusy: false,
     };
   },
   template: `
@@ -3324,8 +3584,193 @@ const infoView = Vue.component('info-view', {
           </div>
         </div>
       </div>
-    </div>`
+      <div class="row">
+        <div class="col s12">
+          <div class="card">
+            <div class="card-content">
+              <span class="card-title">Software Updates</span>
+              <div v-if="!update.s">checking...</div>
+              <table v-else>
+                <tbody>
+                  <tr>
+                    <td><b>Installed:</b> v{{update.s.current}}<span v-if="!update.s.available && update.s.lastCheckAt"> &mdash; up to date</span></td>
+                    <td>[<a v-on:click="updCheckNow()">check now</a>]</td>
+                  </tr>
+                  <tr v-if="update.s.available">
+                    <td><b>Available:</b> v{{update.s.latest}} &mdash; {{updLine()}}</td>
+                    <td>
+                      <span v-if="updAction()">[<a v-on:click="updDoAction()">{{updAction()}}</a>] </span>
+                      <a v-else-if="!update.s.skipped && !update.s.held && update.s.downloadUrl" v-bind:href="update.s.downloadUrl" target="_blank" rel="noopener">[downloads page] </a>
+                      <span v-if="update.s.held" title="This version was rolled back after it failed to start. Clearing the hold lets the next check download and try it again.">[<a v-on:click="updClearHold()">clear hold &amp; retry</a>]</span>
+                      <span v-else-if="update.s.skipped">[<a v-on:click="updSetSkip('')">unskip</a>]</span>
+                      <span v-else title="Hold this version back: never download or restart into it (e.g. after rolling back). Cleared by unskip or the next release.">[<a v-on:click="updSetSkip(update.s.latest)">skip</a>]</span>
+                    </td>
+                  </tr>
+                  <tr v-if="update.s.error">
+                    <td colspan="2" style="color:#c62828;">{{update.s.error}}</td>
+                  </tr>
+                  <tr>
+                    <td><b title="notify: report only. stage: download updates in the background; applying still takes a restart or a click. auto (default): additionally restart into the update once the server is idle - nothing streaming, no scan, and a quiet stretch since the last request. Headless installs self-apply only when a supervisor that restarts mStream is detected; otherwise auto downloads and waits for the next restart.">Mode:</b> {{update.s.mode}}</td>
+                    <td>[<a v-on:click="updCycleMode()">change</a>]</td>
+                  </tr>
+                  <tr>
+                    <td><b title="One request a day to the release feed on GitHub. Off = never phones home; 'check now' still works.">Daily check:</b> {{update.s.check ? 'on' : 'off'}}</td>
+                    <td>[<a v-on:click="updToggleCheck()">{{update.s.check ? 'disable' : 'enable'}}</a>]</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`,
+  mounted: function() {
+    ADMINDATA.getUpdateStatus();
+    this.updPoll = setInterval(() => { ADMINDATA.getUpdateStatus(); }, 5000);
+  },
+  beforeDestroy: function() {
+    clearInterval(this.updPoll);
+  },
+  methods: {
+    updLine: function() {
+      const s = this.update.s;
+      if (s.notifyOnly) { return 'this build is too old to self-update; re-run the install command'; }
+      if (s.skipped) { return 'held back (skipped) - it will not be downloaded or applied'; }
+      if (s.held) { return 'held back - it failed to start after a previous update and was rolled back; a newer release clears this automatically'; }
+      if (s.downloading) { return 'downloading...'; }
+      const stagedIsLatest = s.staged && s.stagedVersion === s.latest;
+      if (stagedIsLatest && s.method === 'managed') {
+        // auto on a headless install with no restart-on-exit supervisor:
+        // the server deliberately does not self-exit (that would be an
+        // outage, not an apply) - the truth is "next restart", plus why.
+        if (s.mode === 'auto' && s.headlessSupervisor === 'none') {
+          return 'downloaded and staged; auto found no supervisor to restart under, so it takes over on the next restart';
+        }
+        return 'downloaded and staged; it takes over on the next restart';
+      }
+      if (stagedIsLatest && s.method === 'inno') { return 'installer downloaded and verified'; }
+      // The pkg's postinstall restarts the running app into what it just
+      // installed (build/pkg-postinstall.sh), so nothing is left to restart.
+      if (stagedIsLatest && s.method === 'pkg') { return 'installer downloaded and verified - open it to install; mStream restarts into the new version when the install finishes'; }
+      if (s.method === 'managed' || s.method === 'inno') { return 'not downloaded yet'; }
+      if (s.method === 'pkg') { return 'download the installer, then run it'; }
+      if (s.method === 'deb-rpm') { return 'installed from a deb/rpm package; update it with your package manager'; }
+      if (s.method === 'docker') { return 'running in Docker; pull the updated image'; }
+      if (s.method === 'npm-source') { return 'running from npm/source; update with npm or git'; }
+      return 'this copy was extracted by hand; download the new bundle or use the one-line installer';
+    },
+    updAction: function() {
+      const s = this.update.s;
+      if (s.notifyOnly || s.downloading || s.skipped || s.held) { return null; }
+      // Act only on a staged copy of the CURRENT latest: with an older
+      // version staged and a newer one advertised, the click must never
+      // apply the old one while the line names the new one.
+      if (s.staged && s.stagedVersion === s.latest) {
+        if (s.method === 'managed') { return 'restart into it'; }
+        if (s.method === 'inno') { return 'install now'; }
+        if (s.method === 'pkg') { return 'open installer'; }
+        return null;
+      }
+      if (s.method === 'managed' || s.method === 'inno' || s.method === 'pkg') { return 'download'; }
+      return null;
+    },
+    updDoAction: async function() {
+      if (this.updateBusy) { return; }
+      this.updateBusy = true;
+      const s = this.update.s;
+      try {
+        // Same predicate as updAction(): with an OLDER version staged and a
+        // newer latest advertised, the visible action is "download" — the
+        // click must never fall into the apply branch and restart into the
+        // stale one.
+        if (s.staged && s.stagedVersion === s.latest) {
+          const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/apply` });
+          iziToast.success({
+            title: res.data.exiting ? 'mStream is restarting into the update'
+              : res.data.opened ? 'Installer opened'
+              : 'Requested - the tray app applies it within a minute',
+            position: 'topCenter', timeout: 4000
+          });
+        } else {
+          await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/download` });
+          iziToast.success({ title: 'Download started', position: 'topCenter', timeout: 2500 });
+        }
+        await ADMINDATA.getUpdateStatus();
+      } catch (err) {
+        iziToast.error({ title: 'Update action failed', position: 'topCenter', timeout: 3500 });
+      } finally {
+        this.updateBusy = false;
+      }
+    },
+    updCheckNow: async function() {
+      try {
+        const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/check` });
+        ADMINDATA.updateStatus.s = res.data;
+        if (res.data.error && !res.data.available) {
+          // Covers both failure classes: transport ('Update check failed:
+          // ...') and validation ('Release feed rejected: ...').
+          iziToast.warning({ title: 'Update check failed', message: String(res.data.error).slice(0, 120), position: 'topCenter', timeout: 4000 });
+        } else {
+          iziToast.success({
+            title: res.data.available ? `mStream v${res.data.latest} is available` : 'You are up to date',
+            position: 'topCenter', timeout: 3000
+          });
+        }
+      } catch (err) {
+        iziToast.error({ title: 'Update check failed', position: 'topCenter', timeout: 3500 });
+      }
+    },
+    updSetSkip: async function(ver) {
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/settings`, data: { skipVersion: ver } });
+        await ADMINDATA.getUpdateStatus();
+        iziToast.success({ title: ver ? `v${ver} will be skipped` : 'Version skip cleared', position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        iziToast.error({ title: 'Failed to change skip setting', position: 'topCenter', timeout: 3500 });
+      }
+    },
+    updClearHold: async function() {
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/settings`, data: { clearHold: true } });
+        await ADMINDATA.getUpdateStatus();
+        iziToast.success({ title: 'Hold cleared - the next check may download it again', position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        iziToast.error({ title: 'Failed to clear the hold', position: 'topCenter', timeout: 3500 });
+      }
+    },
+    updCycleMode: async function() {
+      const order = ['notify', 'stage', 'auto'];
+      const next = order[(order.indexOf(this.update.s.mode) + 1) % order.length];
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/settings`, data: { mode: next } });
+        Vue.set(ADMINDATA.updateStatus.s, 'mode', next);
+        iziToast.success({ title: `Update mode: ${next}`, position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        iziToast.error({ title: 'Failed to change update mode', position: 'topCenter', timeout: 3500 });
+      }
+    },
+    updToggleCheck: async function() {
+      const next = !this.update.s.check;
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/update/settings`, data: { check: next } });
+        Vue.set(ADMINDATA.updateStatus.s, 'check', next);
+        iziToast.success({ title: next ? 'Daily update check enabled' : 'Daily update check disabled', position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        iziToast.error({ title: 'Failed to change update check', position: 'topCenter', timeout: 3500 });
+      }
+    },
+  }
 });
+
+// True when the ffmpeg in use is a binary in a folder other than the one
+// configured: the default folder standing in (GET /api/v1/admin/transcode).
+// The server builds ffmpegPath by joining the configured folder and the
+// binary's name, so the folder part compares as written.
+function ffmpegStandsIn(params) {
+  if (params.ffmpegSource !== 'bundled' || !params.ffmpegPath || !params.ffmpegDirectory) { return false; }
+  const folder = params.ffmpegPath.replace(/[\\/][^\\/]*$/, '');
+  return folder !== params.ffmpegDirectory.replace(/[\\/]+$/, '');
+}
 
 const transcodeView = Vue.component('transcode-view', {
   data() {
@@ -3389,15 +3834,22 @@ const transcodeView = Vue.component('transcode-view', {
               <table>
                 <tbody>
                   <tr>
-                    <td><b>FFmpeg Directory:</b> {{params.ffmpegDirectory}}</td>
+                    <td><b>FFmpeg Directory:</b> <span style="word-break: break-all;">{{params.ffmpegDirectory}}</span></td>
                     <td>
                       [<a v-on:click="changeFolder()">{{ t('admin.settings.edit') }}</a>]
                     </td>
                   </tr>
                   <tr>
-                    <td><b>FFmpeg Downloaded:</b> {{downloadPending.val === true ? 'pending...' : params.downloaded}}</td>
+                    <td><b>FFmpeg Downloaded:</b> {{downloadPending.val === true || params.resolving === true ? 'pending...' : params.downloaded}}</td>
                     <td>
                       [<a v-on:click="downloadFFMpeg()">download</a>]
+                    </td>
+                  </tr>
+                  <tr v-if="params.ffmpegPath && params.resolving !== true">
+                    <td colspan="2">
+                      <b>{{ t('admin.transcode.inUse') }}</b> <span style="word-break: break-all;">{{params.ffmpegPath}}</span>
+                      <span v-if="params.ffmpegSource === 'system'" class="grey-text">({{ t('admin.transcode.systemPath') }})</span>
+                      <span v-else-if="standingIn" class="grey-text">({{ t('admin.transcode.standingIn') }})</span>
                     </td>
                   </tr>
                   <tr>
@@ -3425,6 +3877,13 @@ const transcodeView = Vue.component('transcode-view', {
         </div>
       </div>
     </div>`,
+  computed: {
+    // mStream's own build in its default folder, standing in for a
+    // configured folder it could not use or could not download into.
+    standingIn: function() {
+      return ffmpegStandsIn(this.params);
+    }
+  },
   methods: {
     changeCodec: function() {
       modVM.currentViewModal = 'edit-transcode-codec-modal';
@@ -3467,7 +3926,10 @@ const transcodeView = Vue.component('transcode-view', {
           method: 'POST',
           url: `${API.url()}/api/v1/admin/transcode/download`,
         });
-        Vue.set(ADMINDATA.transcodeParams, 'downloaded', true);
+        // The POST answers 200 whether or not ffmpeg came out of it (the
+        // server log has why not), so ask what the server has now.
+        const current = await ADMINDATA.getTranscodeParams();
+        if (!current || ADMINDATA.transcodeParams.downloaded !== true) { throw new Error('ffmpeg still unavailable'); }
         iziToast.success({
           title: t('admin.transcode.ffmpegDownloaded'),
           position: 'topCenter',
@@ -3484,11 +3946,8 @@ const transcodeView = Vue.component('transcode-view', {
       }
     },
     changeFolder: function() {
-      iziToast.warning({
-        title: t('admin.transcode.comingSoon'),
-        position: 'topCenter',
-        timeout: 3500
-      });
+      modVM.currentViewModal = 'edit-ffmpeg-directory-modal';
+      M.Modal.getInstance(document.getElementById('admin-modal')).open();
     }
   }
 });
@@ -3506,7 +3965,10 @@ const federationView = Vue.component('federation-view', {
       fed: ADMINDATA.federationParams,
       keys: ADMINDATA.federationKeys,
       peers: ADMINDATA.federationPeers,
+      requests: ADMINDATA.federationRequests,
       togglePending: false,
+      inboxPending: false,
+      reqPollTimer: null,
       // Add-peer form state
       peerTicket: '',
       peerName: '',
@@ -3516,6 +3978,10 @@ const federationView = Vue.component('federation-view', {
     };
   },
   computed: {
+    // Rows waiting on a human here — what the Requests card badge counts.
+    pendingInbound() {
+      return this.requests.list.filter((r) => r.direction === 'in' && r.state === 'received').length;
+    },
     // Client-side preview of a pasted ticket: decode mstrfed1:<base64url(JSON)>
     // just enough to show who/what before the admin commits. Parse errors
     // return null and the UI shows a gentle "doesn't look right" hint.
@@ -3541,9 +4007,10 @@ const federationView = Vue.component('federation-view', {
   },
   methods: {
     refresh() {
-      ADMINDATA.getFederation();
+      ADMINDATA.getFederation().then(() => ADMINDATA.untilBridgeChecked(ADMINDATA.getFederation, this.fed));
       ADMINDATA.getFederationKeys();
       ADMINDATA.getFederationPeers();
+      ADMINDATA.getFederationRequests();
     },
     setRowPending(id, val) { Vue.set(this.rowPending, id, val); },
     async toggle() {
@@ -3551,6 +4018,7 @@ const federationView = Vue.component('federation-view', {
       try {
         await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/federation`, data: { enabled: !this.fed.enabled } });
         await ADMINDATA.getFederation();
+        ADMINDATA.untilBridgeChecked(ADMINDATA.getFederation, this.fed);
         await ADMINDATA.getFederationKeys(); // tickets appear/disappear with the endpoint
         if (this.fed.enabled && this.fed.available === false) {
           iziToast.warning({ title: 'Unavailable', message: 'Iroh has no prebuilt binary for this server’s platform; the federation endpoint could not start.' });
@@ -3574,6 +4042,7 @@ const federationView = Vue.component('federation-view', {
       if (k.stream_kbps > 0) { parts.push(k.stream_kbps >= 1000 ? `${+(k.stream_kbps / 1000).toFixed(1)} Mbps` : `${k.stream_kbps} kbps`); }
       if (k.daily_mb > 0) { parts.push(k.daily_mb >= 1024 ? `${+(k.daily_mb / 1024).toFixed(1)} GB/day` : `${k.daily_mb} MB/day`); }
       if (k.max_streams > 0) { parts.push(`${k.max_streams} stream${k.max_streams === 1 ? '' : 's'}`); }
+      if (k.allow_copies === 0) { parts.push('no copies'); }
       return parts.length ? parts.join(' · ') : 'unlimited';
     },
     fmtBytes(n) {
@@ -3677,9 +4146,154 @@ const federationView = Vue.component('federation-view', {
       if (peer.last_status) { return '#c62828'; }
       return '#9e9e9e';
     },
+    // ── Federation requests (the Requests card) ──────────────────────
+    // One chip vocabulary for every state: the pair is [family, label],
+    // family picks the pastel. Kept as data so the state→UI matrix in the
+    // design doc stays checkable against one table here.
+    reqChip(r) {
+      const map = {
+        'out:pending-delivery': ['wait', 'sending…'],
+        'out:delivered': ['wait', 'waiting on them'],
+        'out:granting': ['wait', 'sharing back…'],
+        'in:received': ['theirs', 'needs your answer'],
+        'in:accepted': ['wait', 'sending your ticket…'],
+        'in:granting': ['wait', 'waiting on their share'],
+        'out:rejected': ['dead', 'declined'],
+        'in:rejected': ['dead', 'you declined'],
+        'out:refused': ['dead', 'their inbox is closed'],
+      };
+      const any = { completed: ['good', 'federated'], cancelled: ['mute', 'withdrawn'], expired: ['mute', 'expired'] };
+      return map[`${r.direction}:${r.state}`] || any[r.state] || ['mute', r.state];
+    },
+    reqChipStyle(fam) {
+      const pal = {
+        wait: '#fff8e1;color:#8d6e00', theirs: '#e8eaf6;color:#3949ab',
+        good: '#e8f5e9;color:#2e7d32', dead: '#fdecea;color:#b71c1c',
+        mute: '#f5f5f5;color:#757575',
+      };
+      return `display:inline-block;padding:2px 9px;border-radius:10px;font-size:0.78em;font-weight:600;white-space:nowrap;background:${pal[fam] || pal.mute}`;
+    },
+    // Retry info replaces a retry button: rendered straight off the
+    // engine's ladder state, never re-implemented client-side.
+    reqRetryLine(r) {
+      const sending = (r.direction === 'out' && ['pending-delivery', 'granting'].includes(r.state))
+        || (r.direction === 'in' && r.state === 'accepted');
+      if (!sending || !r.fail_count || !r.next_attempt_at) { return null; }
+      const ms = new Date(r.next_attempt_at.replace(' ', 'T') + 'Z').getTime() - Date.now();
+      let eta = 'any moment now';
+      if (Number.isFinite(ms) && ms > 45000) {
+        const min = Math.round(ms / 60000);
+        eta = min < 90 ? `in ~${min} min` : `in ~${Math.round(min / 60)} h`;
+      }
+      return `retry #${r.fail_count + 1} ${eta}`;
+    },
+    reqAge(r) {
+      const ms = Date.now() - new Date(String(r.created_at).replace(' ', 'T') + 'Z').getTime();
+      if (!Number.isFinite(ms) || ms < 90000) { return 'now'; }
+      const min = Math.round(ms / 60000);
+      if (min < 90) { return `${min} min`; }
+      const h = Math.round(min / 60);
+      if (h < 36) { return `${h} h`; }
+      return `${Math.round(h / 24)} d`;
+    },
+    fp(id) { return String(id || '').slice(0, 12) + '…'; },
+    reqPeerFor(r) {
+      return r.created_peer_id ? this.peers.list.find((p) => p.id === r.created_peer_id) : null;
+    },
+    async toggleInbox() {
+      this.inboxPending = true;
+      try {
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/federation/accept-requests`,
+          data: { enabled: !this.requests.acceptRequests },
+        });
+      } catch (e) {
+        iziToast.error({ title: 'Error', message: 'Failed to update the request inbox setting.' });
+      }
+      await ADMINDATA.getFederationRequests(); // mirror the server's truth
+      this.inboxPending = false;
+    },
+    openAcceptModal(r) {
+      ADMINDATA.federationRequestTarget.row = r;
+      modVM.currentViewModal = 'federation-request-accept-modal';
+      M.Modal.getInstance(document.getElementById('admin-modal')).open();
+    },
+    rejectRequest(r) {
+      // peer_name is self-asserted by the remote server — it only ever
+      // reaches toast HTML through escHtml (R1).
+      const who = escHtml(r.peer_name || this.fp(r.peer_endpoint_id));
+      iziToast.question({
+        timeout: 30000, close: false, overlayClose: true, overlay: true,
+        displayMode: 'once', id: 'question', zindex: 99999, layout: 2, maxWidth: 600,
+        title: `<b>Reject the request from ${who}?</b>`
+          + `<div style="margin:10px 0 2px"><input id="fedreq-reject-reason" type="text" maxlength="200" placeholder="Reason (optional, sent to them)" style="width:100%"></div>`
+          + `<div style="font-size:0.85em;color:#616161;margin-top:6px">Further requests from this server are ignored for 7 days.</div>`,
+        position: 'center',
+        buttons: [
+          [`<button><b>Reject</b></button>`, async (instance, toast) => {
+            const reason = (document.getElementById('fedreq-reject-reason')?.value || '').trim();
+            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
+            this.setRowPending(r.id, true);
+            try {
+              await API.axios({
+                method: 'POST',
+                url: `${API.url()}/api/v1/admin/federation/requests/${r.id}/reject`,
+                data: reason ? { reason } : {},
+              });
+              iziToast.success({ title: 'Rejected', message: `${who} was told no${reason ? '' : ' (no reason given)'}.`, position: 'topCenter', timeout: 3500 });
+            } catch (e) {
+              iziToast.error({ title: 'Error', message: escHtml(e.response?.data?.error || 'Failed to reject the request.'), position: 'topCenter', timeout: 4000 });
+            }
+            await ADMINDATA.getFederationRequests();
+            this.setRowPending(r.id, false);
+          }, true],
+          [`<button>Go Back</button>`, (instance, toast) => {
+            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
+          }],
+        ],
+      });
+    },
+    async cancelRequest(r) {
+      this.setRowPending(r.id, true);
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/federation/requests/${r.id}/cancel` });
+      } catch (e) {
+        iziToast.error({ title: 'Error', message: escHtml(e.response?.data?.error || 'Failed to withdraw the request.'), position: 'topCenter', timeout: 4000 });
+      }
+      await ADMINDATA.getFederationRequests();
+      this.setRowPending(r.id, false);
+    },
+    async dismissRequest(r) {
+      this.setRowPending(r.id, true);
+      try {
+        await API.axios({ method: 'DELETE', url: `${API.url()}/api/v1/admin/federation/requests/${r.id}` });
+      } catch (e) {
+        iziToast.error({ title: 'Error', message: escHtml(e.response?.data?.error || 'Failed to dismiss the request.'), position: 'topCenter', timeout: 4000 });
+      }
+      await ADMINDATA.getFederationRequests();
+      this.setRowPending(r.id, false);
+    },
+    scrollToPeers() {
+      document.getElementById('fed-peers-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
     fmtDate(s) { return s ? s.replace('T', ' ').slice(0, 16) : '—'; },
   },
-  mounted() { this.refresh(); },
+  mounted() {
+    this.refresh();
+    // Inbound requests and DM-driven state advances land without a user
+    // action here — poll quietly while the tab is on screen so they appear
+    // without a manual reload (same guard as the discovery card's poll).
+    this.reqPollTimer = setInterval(() => {
+      if (document.hidden) { return; }
+      if (this.fed.enabled !== true) { return; }
+      ADMINDATA.getFederationRequests();
+      ADMINDATA.getFederationPeers();
+    }, 30000);
+  },
+  beforeDestroy() {
+    if (this.reqPollTimer) { clearInterval(this.reqPollTimer); this.reqPollTimer = null; }
+  },
   template: `
     <div v-if="fedTS.ts === 0" class="row">
       <svg class="spinner" width="65px" height="65px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
@@ -3694,6 +4308,12 @@ const federationView = Vue.component('federation-view', {
               <div v-if="fed.available === false" class="card-panel orange lighten-4" style="margin-top:16px">
                 <p><b>Not available on this platform.</b> The Iroh native component has no prebuilt binary for this server’s OS/CPU, so the federation endpoint can’t run here.</p>
               </div>
+              <div v-if="fed.bridgeOk === false" class="card-panel orange lighten-4" style="margin-top:16px">
+                <p><b>Endpoint is up but cannot reach the web server:</b> {{ fed.bridgeError }}. Paired servers will connect, then fail every request.</p>
+              </div>
+              <div v-if="fed.bridgeVia === 'local-socket'" class="card-panel blue lighten-5" style="margin-top:16px">
+                <p><b>Loopback connections are blocked on this machine</b> (security software or a VPN kill switch resets them), so the endpoint hands requests to the web server over a local socket instead. Paired servers work normally.</p>
+              </div>
               <p><b>Tickets are credentials.</b> Anyone holding an unredeemed ticket can read the libraries it grants — send tickets over a private channel. The first server to use a ticket claims it; revoke a ticket at any time to cut access.</p>
               <p style="margin-top:8px" v-if="fed.enabled && fed.running"><b>Status:</b>
                 <span style="color:#2e7d32">On{{ fed.online ? ' · connected to relay' : ' · connecting…' }}</span>
@@ -3704,6 +4324,65 @@ const federationView = Vue.component('federation-view', {
               <a v-on:click="toggle()" :class="{disabled: togglePending}" class="waves-effect waves-light btn right">
                 {{ fed.enabled ? 'Turn Off' : 'Turn On' }}
               </a>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="fed.enabled" class="row">
+        <div class="col s12">
+          <div class="card">
+            <div class="card-content">
+              <span class="card-title">Federation Requests
+                <span v-if="pendingInbound > 0" style="display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;border-radius:11px;background:#ef5350;color:#fff;font-size:0.55em;font-weight:700;padding:0 7px;vertical-align:4px">{{ pendingInbound }}</span>
+              </span>
+              <p style="font-size:0.9em;color:#777">Servers on the discovery network can ask to pair with you here — and this is where your own asks live. No access changes hands until a request is accepted.</p>
+              <div style="display:flex;align-items:center;gap:14px;margin:6px 0 14px;flex-wrap:wrap">
+                <div class="switch"><label>
+                  <input type="checkbox" :checked="requests.acceptRequests" :disabled="inboxPending" v-on:change="toggleInbox()"/>
+                  <span class="lever"></span>
+                </label></div>
+                <span>Accept requests from the discovery network</span>
+                <span style="font-size:0.85em;color:#777">— off by default; when off, new requests are refused at the transport, but answers to <i>your</i> requests still arrive.</span>
+              </div>
+              <p v-if="requests.acceptRequests && pendingInbound >= 50" style="font-size:0.9em;color:#8d6e00">Inbox is full — new requests are refused until you act on these.</p>
+              <div v-if="requests.list.length > 0" style="overflow-x:auto">
+              <table class="striped">
+                <thead><tr><th>Server</th><th>Message / Offer</th><th>Status</th><th style="width:90px">Age</th><th style="width:220px"></th></tr></thead>
+                <tbody>
+                  <tr v-for="r in requests.list" :key="r.id">
+                    <td>
+                      <b>{{ r.peer_name || '(unnamed server)' }}</b>
+                      <div style="font-family:monospace;font-size:0.78em;color:#757575">{{ fp(r.peer_endpoint_id) }}</div>
+                    </td>
+                    <td style="max-width:290px;font-size:0.9em">
+                      <div v-if="r.message" style="color:#424242">“{{ r.message }}”</div>
+                      <div v-if="r.direction === 'in'" style="color:#777">{{ r.offered_libraries.length ? 'offers: ' + r.offered_libraries.join(', ') : 'offers nothing' }}</div>
+                      <div v-else style="color:#777">{{ r.offered_libraries.length ? 'you offered: ' + r.offered_libraries.join(', ') : 'you offered nothing' }}</div>
+                    </td>
+                    <td style="font-size:0.95em">
+                      <span :style="reqChipStyle(reqChip(r)[0])">{{ reqChip(r)[1] }}</span>
+                      <div v-if="reqRetryLine(r)" style="font-size:0.8em;color:#8d6e00;margin-top:3px">{{ reqRetryLine(r) }}</div>
+                      <div v-if="r.direction === 'out' && r.state === 'rejected' && r.reject_reason" style="font-size:0.85em;color:#757575;margin-top:3px">“{{ r.reject_reason }}”</div>
+                      <div v-if="r.direction === 'in' && r.state === 'rejected'" style="font-size:0.8em;color:#757575;margin-top:3px">requests from this server are ignored for 7 days</div>
+                      <div v-if="r.state === 'completed' && reqPeerFor(r)" style="font-size:0.85em;margin-top:3px"><a v-on:click="scrollToPeers()" style="cursor:pointer">view peer</a></div>
+                    </td>
+                    <td style="font-size:0.9em">{{ reqAge(r) }}</td>
+                    <td class="right-align">
+                      <template v-if="r.direction === 'in' && r.state === 'received'">
+                        <a class="btn-small green waves-effect" :class="{disabled: rowPending[r.id]}" v-on:click="openAcceptModal(r)">Accept…</a>
+                        <a class="btn-flat btn-small waves-effect" :class="{disabled: rowPending[r.id]}" v-on:click="rejectRequest(r)">Reject</a>
+                      </template>
+                      <a v-else-if="r.direction === 'out' && ['pending-delivery', 'delivered'].includes(r.state)"
+                        class="btn-flat btn-small waves-effect" :class="{disabled: rowPending[r.id]}" v-on:click="cancelRequest(r)">Cancel</a>
+                      <a v-else-if="['completed', 'rejected', 'refused', 'cancelled', 'expired'].includes(r.state)"
+                        class="btn-flat btn-small waves-effect" :class="{disabled: rowPending[r.id]}" v-on:click="dismissRequest(r)">Dismiss</a>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              </div>
+              <p v-else-if="requests.acceptRequests" style="color:#777">No requests yet — servers on the discovery network can find you here.</p>
             </div>
           </div>
         </div>
@@ -3751,7 +4430,7 @@ const federationView = Vue.component('federation-view', {
 
       <div v-if="fed.enabled" class="row">
         <div class="col s12">
-          <div class="card">
+          <div class="card" id="fed-peers-card">
             <div class="card-content">
               <span class="card-title">Peers — Servers You Can Read</span>
               <table v-if="peers.list.length > 0" class="striped">
@@ -4482,567 +5161,6 @@ const dlnaView = Vue.component('dlna-view', {
   }
 });
 
-const subsonicView = Vue.component('subsonic-view', {
-  data() {
-    return {
-      paramsTS: ADMINDATA.subsonicParamsUpdated,
-      params: ADMINDATA.subsonicParams,
-      selectedMode: 'disabled',
-      selectedPort: 3012,
-      applyPending: false,
-      // API keys — the state lives in ADMINDATA so every view sees a fresh
-      // list, but we reach in locally for the inputs driving this form.
-      apiKeysTS:  ADMINDATA.apiKeysUpdated,
-      apiKeys:    ADMINDATA.apiKeys,
-      newKeyName: '',
-      mintPending: false,
-      lastMintedKey: ADMINDATA.lastMintedKey,
-      // Polish widgets — stats / now-playing / jukebox / token-auth log.
-      statsTS:            ADMINDATA.subsonicStatsUpdated,
-      stats:              ADMINDATA.subsonicStats,
-      jukeboxTS:          ADMINDATA.jukeboxStatusUpdated,
-      jukebox:            ADMINDATA.jukeboxStatus,
-      tokenAttemptsTS:    ADMINDATA.tokenAuthAttemptsUpdated,
-      tokenAttempts:      ADMINDATA.tokenAuthAttempts,
-      testResult:         null,
-      testPending:        false,
-      showMethodList:     false,
-      // Transient success message shown next to the purge buttons.
-      lyricsCachePurgeMsg: null,
-      // One-time display for admin-minted-on-behalf-of keys. Mirrors
-      // `lastMintedKey` but carries the target username too.
-      adminMintedForUser: { val: null, name: null, username: null },
-      pollTimer:          null,
-    };
-  },
-
-  mounted() {
-    // Refresh the live widgets every 5s so now-playing / jukebox state
-    // stays fresh without the admin reloading the page. Stopped on unmount.
-    this.pollTimer = setInterval(() => {
-      ADMINDATA.getSubsonicStats();
-      ADMINDATA.getJukeboxStatus();
-      ADMINDATA.getTokenAuthAttempts();
-    }, 5000);
-  },
-  beforeDestroy() {
-    if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
-  },
-  watch: {
-    'paramsTS.ts': {
-      immediate: true,
-      handler: function() {
-        this.selectedMode = this.params.mode || 'disabled';
-        this.selectedPort = this.params.port || 3012;
-      }
-    }
-  },
-  template: `
-    <div v-if="paramsTS.ts === 0" class="row">
-      <svg class="spinner" width="65px" height="65px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
-    </div>
-    <div v-else class="container">
-      <div class="row" style="margin-top:24px">
-        <div class="col s12">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">Subsonic REST API</span>
-              <div class="card-panel amber lighten-4" style="margin-top:12px">
-                <p><b>Deprecated:</b> the Subsonic API will be removed in a future release once the first-party mStream apps are available. Development focus is on the first-party apps and their iroh-based Quick Connect, which no third-party client can offer. The Subsonic surface is frozen &mdash; crash and security fixes only, no new endpoints.</p>
-                <p style="margin-top:8px">If you rely on the Subsonic API, please say so on <a href="https://github.com/IrosTheBeggar/mStream/issues" target="_blank" rel="noopener">GitHub</a> or Discord &mdash; real usage reports are what decide the removal timeline.</p>
-              </div>
-              <p>The Subsonic API lets you use third-party music apps &mdash; DSub, Symfonium, Substreamer, play:Sub, Feishin, Sonixd, and many others &mdash; as clients for your mStream library. Each user signs in with their mStream username and password (or an API key they generate on their profile) from inside the client app.</p>
-              <div style="margin-top:16px">
-                <p><b>Current mode:</b> {{params.mode || 'disabled'}}</p>
-                <p v-if="params.mode === 'separate-port'"><b>Subsonic port:</b> {{params.port}}</p>
-              </div>
-              <div style="margin-top:20px">
-                <p><b>Change mode:</b></p>
-                <p>
-                  <label style="margin-right:20px">
-                    <input type="radio" v-model="selectedMode" value="disabled" />
-                    <span>Disabled</span>
-                  </label>
-                  <label style="margin-right:20px">
-                    <input type="radio" v-model="selectedMode" value="same-port" />
-                    <span>Same port as mStream</span>
-                  </label>
-                  <label>
-                    <input type="radio" v-model="selectedMode" value="separate-port" />
-                    <span>Separate port</span>
-                  </label>
-                </p>
-                <div v-if="selectedMode === 'separate-port'" style="margin-top:12px">
-                  <div class="input-field" style="max-width:200px">
-                    <input id="subsonic-port" type="number" v-model.number="selectedPort" min="1" max="65535" />
-                    <label for="subsonic-port" class="active">Subsonic Port</label>
-                  </div>
-                </div>
-              </div>
-              <div v-if="selectedMode !== 'disabled'" class="card-panel orange lighten-4" style="margin-top:16px">
-                <p><b>Security notice:</b> Subsonic clients authenticate with your mStream user credentials. For best security, enable HTTPS before exposing the Subsonic API to untrusted networks, and use an API key in each client instead of sharing your password.</p>
-                <p style="margin-top:8px">Mint and revoke API keys in the section below. Token-style auth (<code>t=</code>, <code>s=</code>) is not supported &mdash; use plaintext over HTTPS, or an API key.</p>
-              </div>
-            </div>
-            <div class="card-action flow-root">
-              <a v-on:click="applyMode()" :disabled="applyPending"
-                 class="waves-effect waves-light btn right">
-                Apply
-              </a>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Methods implemented + test connection -->
-      <div v-if="params.mode !== 'disabled'" class="row">
-        <div class="col s12 m6">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">API Surface</span>
-              <p style="font-size:32px;font-weight:300;margin:8px 0">
-                {{stats.methodsImplemented || '—'}}
-                <span style="font-size:14px;color:#777;font-weight:400">
-                  Subsonic methods implemented
-                </span>
-              </p>
-              <p v-if="stats.fullCount != null" style="color:#777;margin:0 0 4px">
-                <small>{{stats.fullCount}} fully implemented &middot; {{stats.stubCount}} stubbed (empty response — real feature not backed)</small>
-              </p>
-              <p style="color:#777"><small>Subsonic 1.16.1 + OpenSubsonic defines roughly 70 methods. The ones this server does not implement at all return a "method not found" error — see the decline list in docs/subsonic-phase3.md.</small></p>
-              <a v-on:click="showMethodList = !showMethodList" class="btn-flat waves-effect" style="padding:0 8px">
-                {{showMethodList ? 'Hide' : 'Show'}} method list
-              </a>
-              <div v-if="showMethodList" style="margin-top:12px;max-height:220px;overflow-y:auto;background:#f5f5f5;padding:8px;border-radius:4px;font-family:monospace;font-size:12px">
-                <!-- New shape: per-method {name, status}. Fall back to the
-                     plain list on older server builds that don't emit it. -->
-                <div v-if="stats.methodStatuses && stats.methodStatuses.length">
-                  <div v-for="m in stats.methodStatuses" :key="m.name">
-                    <span v-if="m.status === 'stub'"
-                          style="display:inline-block;min-width:42px;background:#f0ad4e;color:#fff;padding:0 4px;border-radius:2px;margin-right:6px;font-size:10px;text-align:center;vertical-align:1px">STUB</span>
-                    <span v-else
-                          style="display:inline-block;min-width:42px;background:#5cb85c;color:#fff;padding:0 4px;border-radius:2px;margin-right:6px;font-size:10px;text-align:center;vertical-align:1px">FULL</span>
-                    {{m.name}}
-                  </div>
-                </div>
-                <div v-else>
-                  <div v-for="m in stats.methods" :key="m">{{m}}</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="col s12 m6">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">Test Connection</span>
-              <p>Make a ping request against the running Subsonic endpoint as if a client were connecting. Useful for verifying a mode change took effect.</p>
-              <a v-on:click="runTest()" :disabled="testPending"
-                 class="waves-effect waves-light btn" style="margin-top:8px">
-                {{testPending ? 'Testing…' : 'Test Connection'}}
-              </a>
-              <div v-if="testResult" style="margin-top:16px" :class="testResult.ok ? 'card-panel green lighten-4' : 'card-panel red lighten-4'">
-                <p><b>{{testResult.ok ? 'OK' : 'Failed'}}</b>
-                  <span v-if="testResult.ok"> — {{testResult.latencyMs}}ms, server v{{testResult.serverVersion}}</span>
-                  <span v-else> — {{testResult.reason || testResult.status || 'unknown error'}}</span>
-                </p>
-                <p v-if="testResult.url" style="margin-top:6px"><small><code>{{testResult.url}}</code></small></p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Now-playing strip -->
-      <div v-if="params.mode !== 'disabled'" class="row">
-        <div class="col s12">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">Now Playing</span>
-              <p v-if="stats.nowPlaying.length === 0" style="color:#777"><i>Nobody is streaming right now.</i></p>
-              <table v-else class="striped">
-                <thead>
-                  <tr><th>User</th><th>Track</th><th>Artist</th><th>Album</th><th>Since</th></tr>
-                </thead>
-                <tbody>
-                  <tr v-for="p in stats.nowPlaying" :key="p.username + ':' + p.trackId">
-                    <td><b>{{p.username}}</b></td>
-                    <td>{{p.title || '(unknown title)'}}</td>
-                    <td>{{p.artist || '—'}}</td>
-                    <td>{{p.album || '—'}}</td>
-                    <td><small>{{formatSince(p.sinceMs)}}</small></td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Lyrics cache ledger (read-only). Lyrics are filled by the proactive
-           backfill worker now, configured in the dedicated "Lyrics" admin
-           section — this card only surfaces the cache / cooldown ledger and a
-           purge control. Visible regardless of Subsonic mode because the
-           ledger is shared by every lyrics path. -->
-      <div v-if="stats.lyrics" class="row">
-        <div class="col s12">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">Lyrics Cache</span>
-              <p>
-                Lyrics are fetched ahead of time by the proactive backfill worker.
-                Enable it, choose providers, and toggle sidecar writing in the
-                <b>Lyrics</b> admin section. This card just shows the read-only
-                cache / cooldown ledger that the worker keeps.
-              </p>
-              <table v-if="stats.lyrics.cache" style="max-width:400px">
-                <tbody>
-                  <tr><td><b>Cached hits</b></td>  <td>{{stats.lyrics.cache.hit}}</td></tr>
-                  <tr><td><b>Cached misses</b></td><td>{{stats.lyrics.cache.miss}}</td></tr>
-                  <tr><td><b>Errors</b></td>       <td>{{stats.lyrics.cache.error}}</td></tr>
-                  <tr><td><b>Pending</b></td>      <td>{{stats.lyrics.cache.pending}}</td></tr>
-                  <tr><td><b>Total rows</b></td>   <td>{{stats.lyrics.cache.total}}</td></tr>
-                </tbody>
-              </table>
-              <p style="margin-top:12px">
-                <a v-on:click="purgeLyricsCache('retry')" class="btn-flat waves-effect" style="padding:0 8px">
-                  Retry errors
-                </a>
-                <a v-on:click="purgeLyricsCache('full')" class="btn-flat waves-effect red-text" style="padding:0 8px">
-                  Purge all
-                </a>
-                <span v-if="lyricsCachePurgeMsg" style="margin-left:12px;color:#5cb85c">
-                  {{lyricsCachePurgeMsg}}
-                </span>
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Jukebox live status -->
-      <div v-if="params.mode !== 'disabled' && jukebox.available" class="row">
-        <div class="col s12">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">Jukebox (Server Audio)</span>
-              <p>
-                <span v-if="jukebox.playing" class="chip green lighten-4" style="font-size:12px">Playing</span>
-                <span v-else-if="jukebox.paused" class="chip orange lighten-4" style="font-size:12px">Paused</span>
-                <span v-else class="chip grey lighten-3" style="font-size:12px">Idle</span>
-                <span v-if="jukebox.queueLength > 0" style="margin-left:12px">
-                  Track {{jukebox.queueIndex + 1}} of {{jukebox.queueLength}}
-                </span>
-              </p>
-              <p v-if="jukebox.currentFile"><b>Current file:</b> <code>{{jukebox.currentFile}}</code></p>
-              <p v-if="jukebox.duration > 0">
-                <b>Position:</b> {{formatSeconds(jukebox.position)}} / {{formatSeconds(jukebox.duration)}}
-              </p>
-              <p>
-                <b>Volume:</b> {{Math.round(jukebox.volume * 100)}}% &middot;
-                <b>Loop:</b> {{jukebox.loopMode}} &middot;
-                <b>Shuffle:</b> {{jukebox.shuffle ? 'on' : 'off'}}
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Token-auth warning log -->
-      <div v-if="params.mode !== 'disabled' && tokenAttempts.length > 0" class="row">
-        <div class="col s12">
-          <div class="card orange lighten-5">
-            <div class="card-content">
-              <span class="card-title" style="color:#bf5700">Token-auth attempts — clients stuck in a login loop</span>
-              <p>mStream cannot support Subsonic's legacy token auth (the server would need the plaintext password to compute the MD5 digest — it only keeps PBKDF2 hashes). Clients that default to token auth get rejected with error 41 and usually loop. Mint an API key for the affected user below and hand it to them.</p>
-              <table class="striped" style="margin-top:12px">
-                <thead>
-                  <tr><th>User</th><th>Client</th><th>When</th><th></th></tr>
-                </thead>
-                <tbody>
-                  <tr v-for="(a, i) in tokenAttempts" :key="i">
-                    <td><b>{{a.username || '(anonymous)'}}</b></td>
-                    <td>{{a.client || '—'}}</td>
-                    <td><small>{{formatSince(Date.now() - a.at)}} ago</small></td>
-                    <td>
-                      <a v-if="a.username" v-on:click="mintForUser(a.username)"
-                         class="btn-small waves-effect waves-light blue">Generate key for {{a.username}}</a>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <div class="card-action flow-root">
-              <a v-on:click="clearTokenLog()" class="btn-flat waves-effect right">Clear log</a>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Admin-minted-key one-time display -->
-      <div v-if="adminMintedForUser.val" class="row">
-        <div class="col s12">
-          <div class="card-panel green lighten-4">
-            <p><b>Key created for user "{{adminMintedForUser.username}}":</b> {{adminMintedForUser.name}}</p>
-            <p style="margin-top:8px">
-              <code style="user-select:all;word-break:break-all;background:#fff;padding:4px 8px;border-radius:4px;display:inline-block">{{adminMintedForUser.val}}</code>
-            </p>
-            <p style="margin-top:8px"><small>Relay this to the user. They paste it as their API key in their Subsonic client.</small></p>
-            <a v-on:click="dismissAdminMintedKey()" class="waves-effect btn-flat">Dismiss</a>
-          </div>
-        </div>
-      </div>
-
-      <div class="row">
-        <div class="col s12">
-          <div class="card">
-            <div class="card-content">
-              <span class="card-title">Your Subsonic API Keys</span>
-              <p>API keys are per-user. Each key authenticates Subsonic clients without exposing your mStream password. The full key value is only shown at creation &mdash; copy it into your client immediately, or revoke it and mint a new one.</p>
-
-              <div v-if="lastMintedKey.val" class="card-panel green lighten-4" style="margin-top:16px">
-                <p><b>New key created:</b> {{lastMintedKey.name}}</p>
-                <p style="margin-top:8px">
-                  <code style="user-select:all;word-break:break-all;background:#fff;padding:4px 8px;border-radius:4px;display:inline-block">{{lastMintedKey.val}}</code>
-                </p>
-                <p style="margin-top:8px"><small>This is the only time the full key will be shown. Paste it into your Subsonic client now.</small></p>
-                <a v-on:click="dismissMintedKey()" class="waves-effect btn-flat">Dismiss</a>
-              </div>
-
-              <div style="margin-top:16px">
-                <div class="row" style="margin-bottom:0">
-                  <div class="input-field col s12 m8">
-                    <input id="api-key-name" type="text" v-model="newKeyName" maxlength="100" placeholder="e.g. phone-dsub, laptop-feishin" />
-                    <label for="api-key-name" class="active">New key name</label>
-                  </div>
-                  <div class="col s12 m4" style="padding-top:20px">
-                    <a v-on:click="mintKey()" :disabled="mintPending || !newKeyName.trim()"
-                       class="waves-effect waves-light btn">Generate key</a>
-                  </div>
-                </div>
-              </div>
-
-              <div v-if="apiKeysTS.ts > 0" style="margin-top:16px">
-                <p v-if="apiKeys.length === 0"><i>No API keys yet.</i></p>
-                <table v-else class="striped">
-                  <thead>
-                    <tr><th>Name</th><th>Created</th><th>Last used</th><th></th></tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="k in apiKeys" :key="k.id">
-                      <td>{{k.name || '(unnamed)'}}</td>
-                      <td><small>{{formatTs(k.created_at)}}</small></td>
-                      <td><small>{{formatTs(k.last_used) || '—'}}</small></td>
-                      <td>
-                        <a v-on:click="revokeKey(k)" class="waves-effect waves-red btn-small red lighten-1">Revoke</a>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>`,
-  methods: {
-    formatTs: function(s) {
-      if (!s) { return null; }
-      // SQLite stores as "YYYY-MM-DD HH:MM:SS" in UTC.
-      const d = new Date(s.replace(' ', 'T') + 'Z');
-      return isNaN(d.getTime()) ? s : d.toLocaleString();
-    },
-    // "12.3 seconds ago" → "12s", "123s" → "2m", "4000s" → "1h". Tight
-    // formatting for the inline-table durations.
-    formatSince: function(ms) {
-      if (!Number.isFinite(ms) || ms < 0) { return '—'; }
-      const s = Math.floor(ms / 1000);
-      if (s < 60)   { return `${s}s`; }
-      if (s < 3600) { return `${Math.floor(s / 60)}m`; }
-      return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-    },
-    // "1:23" / "62:15" position/duration formatting.
-    formatSeconds: function(s) {
-      if (!Number.isFinite(s) || s < 0) { return '0:00'; }
-      const m = Math.floor(s / 60);
-      const ss = String(Math.floor(s) % 60).padStart(2, '0');
-      return `${m}:${ss}`;
-    },
-    dismissMintedKey: function() {
-      ADMINDATA.lastMintedKey.val = null;
-      ADMINDATA.lastMintedKey.name = null;
-    },
-    dismissAdminMintedKey: function() {
-      this.adminMintedForUser = { val: null, name: null, username: null };
-    },
-    runTest: async function() {
-      this.testPending = true;
-      this.testResult = null;
-      try {
-        this.testResult = await ADMINDATA.testSubsonicConnection();
-      } catch (err) {
-        this.testResult = { ok: false, reason: err.message };
-      } finally {
-        this.testPending = false;
-      }
-    },
-    // Lyrics cache ledger purge (the enable / sidecar-write toggles moved to
-    // the dedicated Lyrics admin view). mode='full' wipes all rows, 'retry'
-    // clears error/pending; each call refreshes the stats counters.
-    purgeLyricsCache: async function(mode) {
-      try {
-        const r = await API.axios({
-          method: 'POST',
-          url: `${API.url()}/api/v1/admin/subsonic/lyrics-cache/purge`,
-          data: { mode },
-        });
-        this.lyricsCachePurgeMsg = `Removed ${r.data.removed} row(s).`;
-        setTimeout(() => { this.lyricsCachePurgeMsg = null; }, 4000);
-        await ADMINDATA.getSubsonicStats();
-      } catch (err) {
-        iziToast.error({ title: `Purge failed: ${escHtml(err.message || '?')}`,
-          position: 'topCenter', timeout: 3000 });
-      }
-    },
-    mintForUser: async function(username) {
-      // Same prompt shape as iziToast's question so it feels consistent
-      // with the rest of the admin panel's confirm dialogs.
-      const name = `admin-minted-${new Date().toISOString().slice(0, 10)}`;
-      iziToast.question({
-        timeout: 20000, close: false, overlayClose: true, overlay: true,
-        displayMode: 'once', id: 'admin-mint-key', zindex: 99999, layout: 2,
-        // Usernames have no server-side character validation — escape
-        // them at every toast sink in this flow.
-        title: `Create a Subsonic API key for "${escHtml(username)}"?`,
-        message: `The key will be labelled "${name}". You will see the key value once and must relay it to the user yourself.`,
-        position: 'center',
-        buttons: [
-          [`<button><b>Create key</b></button>`, async (instance, toast) => {
-            try {
-              const data = await ADMINDATA.mintKeyFor(username, name);
-              this.adminMintedForUser = { val: data.key, name: data.name, username: data.username };
-              iziToast.success({ title: `Key created for ${escHtml(username)}`, position: 'topCenter', timeout: 3000 });
-            } catch (err) {
-              iziToast.error({ title: `Failed to create key: ${escHtml(err.message || 'unknown error')}`, position: 'topCenter', timeout: 4000 });
-            } finally {
-              instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-            }
-          }, true],
-          [`<button>Cancel</button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-          }],
-        ]
-      });
-    },
-    clearTokenLog: async function() {
-      try {
-        await ADMINDATA.clearTokenAuthAttempts();
-      } catch (err) {
-        iziToast.error({ title: 'Failed to clear log', position: 'topCenter', timeout: 3000 });
-      }
-    },
-    mintKey: async function() {
-      const name = this.newKeyName.trim();
-      if (!name) { return; }
-      try {
-        this.mintPending = true;
-        await ADMINDATA.createApiKey(name);
-        this.newKeyName = '';
-        iziToast.success({ title: 'API key created', position: 'topCenter', timeout: 3000 });
-      } catch (err) {
-        iziToast.error({ title: 'Failed to create API key', position: 'topCenter', timeout: 3500 });
-      } finally {
-        this.mintPending = false;
-      }
-    },
-    revokeKey: function(k) {
-      iziToast.question({
-        timeout: 20000, close: false, overlayClose: true, overlay: true,
-        displayMode: 'once', id: 'api-key-revoke', zindex: 99999, layout: 2,
-        title: `Revoke API key "${escHtml(k.name || '(unnamed)')}"?`,
-        message: 'Any client using this key will stop working. You cannot undo this.',
-        position: 'center',
-        buttons: [
-          [`<button><b>Revoke</b></button>`, async (instance, toast) => {
-            try {
-              await ADMINDATA.revokeApiKey(k.id);
-              iziToast.success({ title: 'Key revoked', position: 'topCenter', timeout: 2500 });
-            } catch (err) {
-              iziToast.error({ title: 'Failed to revoke key', position: 'topCenter', timeout: 3500 });
-            } finally {
-              instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-            }
-          }, true],
-          [`<button>Cancel</button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-          }],
-        ]
-      });
-    },
-    applyMode: async function() {
-      const mode = this.selectedMode;
-      const port = this.selectedPort;
-      const modeLabels = { disabled: 'Disabled', 'same-port': 'Same Port', 'separate-port': 'Separate Port' };
-      iziToast.question({
-        timeout: 20000,
-        close: false,
-        overlayClose: true,
-        overlay: true,
-        displayMode: 'once',
-        id: 'subsonic-question',
-        zindex: 99999,
-        layout: 2,
-        maxWidth: 600,
-        title: `Set Subsonic mode to "${modeLabels[mode] || mode}"?`,
-        message: mode === 'same-port' || this.params.mode === 'same-port'
-          ? 'This will restart the mStream server.'
-          : '',
-        position: 'center',
-        buttons: [
-          [`<button><b>Apply</b></button>`, async (instance, toast) => {
-            try {
-              this.applyPending = true;
-              const data = { mode };
-              if (mode === 'separate-port') { data.port = port; }
-              await API.axios({
-                method: 'POST',
-                url: `${API.url()}/api/v1/admin/subsonic/mode`,
-                data
-              });
-              await ADMINDATA.getSubsonicParams();
-              instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-              iziToast.success({
-                title: `Subsonic mode set to ${modeLabels[mode] || mode}`,
-                position: 'topCenter',
-                timeout: 3500
-              });
-            } catch(err) {
-              iziToast.error({ title: 'Failed to update Subsonic setting', position: 'topCenter', timeout: 3500 });
-            } finally {
-              this.applyPending = false;
-            }
-          }, true],
-          [`<button>Cancel</button>`, (instance, toast) => {
-            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
-          }],
-        ]
-      });
-    }
-  }
-});
-
-// ── Torrent (V37 — UX-layer settings) ──────────────────────────────────────
-// First-cut admin surface for the optional torrent-client feature. Two
-// dropdowns:
-//   client      — 'disabled' (default) or 'transmission'. More backends
-//                 will land later (qBittorrent, Deluge, rTorrent); the
-//                 dropdown is a single-select on purpose because only one
-//                 client is active at a time in v1.
-//   enabledFor  — 'all' (every authenticated user) or 'whitelist' (only
-//                 users with users.allow_torrent = 1). When 'whitelist'
-//                 is selected, an inline user-grant table appears so the
-//                 admin can flip the per-user flag without leaving the
-//                 page.
 const torrentView = Vue.component('torrent-view', {
   data() {
     return {
@@ -7377,12 +7495,25 @@ const backupView = Vue.component('backup-view', {
 const discoveryView = Vue.component('discovery-view', {
   data() {
     return {
-      discoveryP2p: { loaded: false, status: null, peers: [], storage: null, autoFetch: false },
+      discoveryP2p: { loaded: false, status: null, peers: [], storage: null, autoFetch: false, hiddenIncompatible: 0, showIncompatible: false },
+      // Federation-request state for the catalog's relationship chips and
+      // the "Federate…" action (shared stores with the Federation tab).
+      fedRequests: ADMINDATA.federationRequests,
+      fed: ADMINDATA.federationParams,
       p2pIdentity: P2PIDENTITY,
       p2pToggling: false,
       peerFilter: '',
       friendTicket: '',
-      joinPending: false
+      joinPending: false,
+      // Which header pane is showing (mesh map by default) and how the
+      // server list renders. Session-local by design — a page load lands
+      // everyone on the same view.
+      headerTab: 'stats',
+      listMode: 'cards',
+      // Activity feed: delta-polled from the dedicated p2p log ring. seq
+      // cursors are server-side; entries accumulate here while the tab is
+      // open (capped client-side to the ring's own size).
+      p2pActivity: { entries: [], lastSeq: 0 }
     };
   },
   template: `
@@ -7419,64 +7550,214 @@ const discoveryView = Vue.component('discovery-view', {
                   <p v-if="!discoveryP2p.status.binaryFound" style="color: #b71c1c;">
                     The p2p-sidecar binary was not found for this platform — the network is unavailable.
                   </p>
-                  <p><b>Endpoint:</b> <code style="word-break: break-all;">{{ discoveryP2p.status.endpointId || '(sidecar not running yet)' }}</code></p>
-                  <p><b>Announcing as:</b> {{ p2pIdentity.serverName }}
-                    <span v-if="p2pIdentity.serverDescription"> — {{ p2pIdentity.serverDescription }}</span>
-                    <span v-else style="color: #9e9e9e;"> — no description (other servers see only the name)</span>
-                    [<a v-on:click="openModal('edit-p2p-identity-modal')">{{ t('admin.settings.edit') }}</a>]
-                  </p>
-                  <p><b>Network:</b>
-                    <span v-if="discoveryP2p.status.neighbors > 0" style="color: #2e7d32;">connected
-                      — {{ discoveryP2p.status.neighbors }} mesh neighbor{{ discoveryP2p.status.neighbors === 1 ? '' : 's' }}</span>
-                    <span v-else-if="discoveryP2p.status.joined" style="color: #e65100;">joined, waiting for
-                      neighbors — the mesh weaves in within a minute or two of another server coming online</span>
-                    <span v-else>not joined yet</span>
-                  </p>
-                  <div v-if="meshSearching" style="max-width: 480px;">
-                    <div class="progress" style="margin: 4px 0 6px 0;"><div class="indeterminate"></div></div>
-                    <span style="color: #757575; font-size: 0.85em;">searching for peers — this page updates itself every few seconds</span>
+                  <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 16px 20px; margin-bottom: 14px;">
+                    <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap;">
+                      <div style="display: flex; align-items: center; gap: 8px; font-size: 0.9em; color: #616161; flex-wrap: wrap;">
+                        <span v-if="discoveryP2p.status.neighbors > 0" style="display: inline-flex; align-items: center; gap: 7px;">
+                          <span style="width: 9px; height: 9px; border-radius: 50%; background: #2e7d32; flex-shrink: 0;"></span>
+                          <span style="color: #2e7d32; font-weight: 600;">connected</span>
+                          <span>— {{ discoveryP2p.status.neighbors }} mesh neighbor{{ discoveryP2p.status.neighbors === 1 ? '' : 's' }}</span>
+                          <span v-if="discoveryP2p.status.gossip && discoveryP2p.status.gossip.lastGossipAgeSecs !== null"
+                            :style="{ color: discoveryP2p.status.gossip.lastGossipAgeSecs > 300 ? '#c62828' : '#9e9e9e' }"
+                            title="seconds since the sidecar last received a gossip message — announcers re-broadcast every ~15s, so minutes of silence with live links means the mesh is dead">
+                            · last heard {{ gossipAge(discoveryP2p.status.gossip.lastGossipAgeSecs) }}</span>
+                        </span>
+                        <span v-else-if="meshRecovering" style="display: inline-flex; align-items: center; gap: 7px;">
+                          <span style="width: 9px; height: 9px; border-radius: 50%; background: #c62828; flex-shrink: 0;"></span>
+                          <span style="color: #c62828; font-weight: 600;">reconnecting</span>
+                          <span>— the sidecar died and is being replayed (attempt {{ discoveryP2p.status.recovery.attempts }})</span>
+                        </span>
+                        <span v-else-if="discoveryP2p.status.joined" style="display: inline-flex; align-items: center; gap: 7px;">
+                          <span style="width: 9px; height: 9px; border-radius: 50%; background: #e65100; flex-shrink: 0;"></span>
+                          <span style="color: #e65100; font-weight: 600;">joined, waiting for neighbors</span>
+                        </span>
+                        <span v-else style="display: inline-flex; align-items: center; gap: 7px;">
+                          <span style="width: 9px; height: 9px; border-radius: 50%; background: #9e9e9e; flex-shrink: 0;"></span>
+                          <span style="font-weight: 600;">not joined yet</span>
+                        </span>
+                        <span v-if="discoveryP2p.status.watchdog && discoveryP2p.status.watchdog.lastRssMb !== null">
+                          · sidecar {{ discoveryP2p.status.watchdog.lastRssMb.toFixed(0) }} MB<span
+                            v-if="discoveryP2p.status.watchdog.restarts > 0" style="color: #e65100;"> ({{ discoveryP2p.status.watchdog.restarts }} watchdog restart{{ discoveryP2p.status.watchdog.restarts === 1 ? '' : 's' }})</span><span
+                            v-if="discoveryP2p.status.watchdog.silenceRestarts > 0" style="color: #e65100;"
+                            title="the mesh-health watch restarted a sidecar that claimed live neighbors but had heard nothing for 15+ minutes"> ({{ discoveryP2p.status.watchdog.silenceRestarts }} silence restart{{ discoveryP2p.status.watchdog.silenceRestarts === 1 ? '' : 's' }})</span>
+                        </span>
+                        <span>· announcing as <span style="color: #212121; font-weight: 600;">{{ p2pIdentity.serverName }}</span>
+                          [<a v-on:click="openModal('edit-p2p-identity-modal')">{{ t('admin.settings.edit') }}</a>]</span>
+                      </div>
+                      <div style="display: flex; gap: 12px; font-size: 0.9em; flex-shrink: 0;">
+                        <span style="color: #9e9e9e;">[<a v-on:click="loadDiscoveryP2p()">Refresh</a>]</span>
+                        <span style="color: #9e9e9e;">[<a style="color: #b71c1c;" v-on:click="disableP2p()">Disable</a>]</span>
+                      </div>
+                    </div>
+                    <div v-if="meshSearching" style="max-width: 520px; margin-top: 8px;">
+                      <div class="progress" style="margin: 0 0 4px 0;"><div class="indeterminate"></div></div>
+                      <span style="color: #757575; font-size: 0.85em;">{{ meshRecovering
+                        ? 'reconnecting — crash recovery replays the stack on a widening ladder; no action needed'
+                        : 'searching for peers — this page updates itself every few seconds' }}</span>
+                    </div>
+                    <div style="display: flex; gap: 8px; margin-top: 12px; border-bottom: 1px solid #e0e0e0; padding-bottom: 10px; flex-wrap: wrap;">
+                      <div v-on:click="headerTab = 'stats'" :style="headerTabStyle('stats')">Stats</div>
+                      <div v-on:click="headerTab = 'activity'; loadDiscoveryActivity()" :style="headerTabStyle('activity')">Activity</div>
+                      <div v-on:click="headerTab = 'invite'" :style="headerTabStyle('invite')">Invite</div>
+                      <div v-on:click="headerTab = 'config'" :style="headerTabStyle('config')">Config</div>
+                    </div>
+                    <div style="height: 300px; overflow-y: auto;">
+                    <div v-if="headerTab === 'stats'" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; padding-top: 12px; align-content: start;">
+                      <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px;">
+                        <div style="font-size: 1.3em; font-weight: 700; color: #212121;">{{ discoveryP2p.status.neighbors }}</div>
+                        <div style="font-size: 0.85em; color: #757575; margin-top: 2px;">mesh neighbors</div>
+                        <div style="font-size: 0.8em; color: #9e9e9e; margin-top: 4px;">live gossip links</div>
+                      </div>
+                      <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px;">
+                        <div style="font-size: 1.3em; font-weight: 700; color: #212121;">{{ knownServersTotal }}</div>
+                        <div style="font-size: 0.85em; color: #757575; margin-top: 2px;">servers known</div>
+                        <div style="font-size: 0.8em; color: #9e9e9e; margin-top: 4px;">{{ discoveryP2p.hiddenIncompatible }} hidden ·
+                          {{ (discoveryP2p.status.blockedPeers || []).length }} blocked</div>
+                      </div>
+                      <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px;">
+                        <div style="font-size: 1.3em; font-weight: 700; color: #212121;">{{ heldPeers.length }}<span
+                          v-if="discoveryP2p.status.autoFetchCount > 0" style="font-size: 0.7em; color: #757575;"> of {{ discoveryP2p.status.autoFetchCount }}</span></div>
+                        <div style="font-size: 0.85em; color: #757575; margin-top: 2px;">snapshots held</div>
+                        <div style="font-size: 0.8em; color: #9e9e9e; margin-top: 4px;" v-if="discoveryP2p.storage">
+                          {{ discoveryBytes(discoveryP2p.storage.usedBytes) }} of {{ discoveryBytes(discoveryP2p.storage.capBytes) }}</div>
+                      </div>
+                      <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px;">
+                        <div style="font-size: 1.3em; font-weight: 700; color: #212121;">{{ heldTrackTotal.toLocaleString() }}</div>
+                        <div style="font-size: 0.85em; color: #757575; margin-top: 2px;">peer tracks searchable</div>
+                        <div style="font-size: 0.8em; color: #9e9e9e; margin-top: 4px;">across {{ heldPeers.length }} held
+                          librar{{ heldPeers.length === 1 ? 'y' : 'ies' }}</div>
+                      </div>
+                      <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px;">
+                        <div style="font-size: 1.3em; font-weight: 700; color: #212121;">{{ discoveryP2p.status.watchdog && discoveryP2p.status.watchdog.lastRssMb !== null
+                          ? discoveryP2p.status.watchdog.lastRssMb.toFixed(0) + ' MB' : '—' }}</div>
+                        <div style="font-size: 0.85em; color: #757575; margin-top: 2px;">sidecar memory</div>
+                        <div style="font-size: 0.8em; color: #9e9e9e; margin-top: 4px;">{{ discoveryP2p.status.watchdog && discoveryP2p.status.watchdog.maxRssMb > 0
+                          ? 'ceiling ' + discoveryP2p.status.watchdog.maxRssMb + ' MB · ' + discoveryP2p.status.watchdog.restarts + ' restart' + (discoveryP2p.status.watchdog.restarts === 1 ? '' : 's')
+                          : 'watchdog off' }}</div>
+                      </div>
+                      <div style="border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px;">
+                        <div style="font-size: 1.3em; font-weight: 700; color: #212121;">{{ heldPeers.length }}</div>
+                        <div style="font-size: 0.85em; color: #757575; margin-top: 2px;">seeding</div>
+                        <div style="font-size: 0.8em; color: #9e9e9e; margin-top: 4px;">snapshots served back to the mesh</div>
+                      </div>
+                    </div>
+                    <div v-if="headerTab === 'activity'" style="padding-top: 12px;">
+                      <div style="background: #1e1e1e; color: #d4d4d4; font-family: monospace; font-size: 12px; line-height: 1.45; height: 236px; overflow-y: auto; padding: 10px; border-radius: 4px; white-space: pre-wrap; word-break: break-word;">
+                        <div v-if="activityFeed.length === 0" style="color: #888;">Nothing yet — mesh joins, snapshot fetches, rotation and recovery events land here as they happen.</div>
+                        <div v-for="e in activityFeed" :key="e.seq">
+                          <span style="color: #888;">{{ discoveryLogTime(e.t) }}</span>
+                          <span :style="{ color: activityLineColor(e.level) }"> {{ e.message }}</span>
+                        </div>
+                      </div>
+                      <div style="font-size: 0.75em; color: #9e9e9e; margin-top: 8px;">newest first · held in memory only — the
+                      full history lives in the server logs</div>
+                    </div>
+                    <div v-if="headerTab === 'invite'" style="padding-top: 12px;">
+                      <p style="font-size: 0.85em; color: #616161; margin: 0 0 8px 0;"><b style="color: #212121;">Endpoint:</b>
+                        <code style="word-break: break-all; color: #757575;">{{ discoveryP2p.status.endpointId || '(sidecar not running yet)' }}</code></p>
+                      <p v-if="discoveryP2p.status.ticket" style="margin-bottom: 4px; font-size: 0.85em; color: #616161;"><b style="color: #212121;">Your ticket</b>
+                        — a friend pastes this into the box below on <i>their</i> Discovery page to befriend this server:<br>
+                        <textarea readonly rows="2" style="width:100%; font-size: 0.8em;" onclick="this.select()">{{ discoveryP2p.status.ticket }}</textarea>
+                      </p>
+                      <p style="margin: 8px 0 2px 0; font-size: 0.85em; color: #616161;"><b style="color: #212121;">Befriend a server</b>
+                        — paste the ticket from a friend's Discovery page (saved to your config, so the friendship survives restarts):</p>
+                      <div style="display: flex; gap: 8px; max-width: 640px; align-items: center; margin-bottom: 8px;">
+                        <input v-model="friendTicket" id="p2p-friend-ticket" type="text" placeholder="endpoint…"
+                          style="flex: 1; margin: 0;" v-on:keyup.enter="discoveryJoinPeer()">
+                        <a v-on:click="discoveryJoinPeer()" :class="{disabled: joinPending || !friendTicket.trim()}"
+                          class="waves-effect waves-light btn green" style="flex-shrink: 0;">
+                          {{ joinPending ? 'Joining…' : 'Join' }}</a>
+                      </div>
+                    </div>
+                    <div v-if="headerTab === 'config'" style="padding-top: 6px;">
+                      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 0 28px;">
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid #eee; font-size: 0.85em;">
+                          <span style="color: #757575;">Snapshot storage cap</span>
+                          <span style="color: #212121; text-align: right;"><b>{{ discoveryP2p.status.maxPeerDbStorageMb }} MB</b>
+                            [<a v-on:click="openModal('edit-p2p-max-storage-modal')">{{ t('admin.settings.edit') }}</a>]</span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid #eee; font-size: 0.85em;">
+                          <span style="color: #757575;">Forget offline servers</span>
+                          <span style="color: #212121; text-align: right;"><b>{{ discoveryP2p.status.peerRetentionDays > 0
+                            ? 'after ' + discoveryP2p.status.peerRetentionDays + ' days of silence' : 'never' }}</b>
+                            [<a v-on:click="openModal('edit-p2p-peer-retention-modal')">{{ t('admin.settings.edit') }}</a>]</span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid #eee; font-size: 0.85em;">
+                          <span style="color: #757575;">Auto-fetch snapshots</span>
+                          <span style="color: #212121; text-align: right;"><b>{{ discoveryP2p.autoFetch === false ? 'off'
+                            : discoveryP2p.status.autoFetchCount === 0 ? 'on — 0 servers (downloads paused)'
+                            : 'up to ' + discoveryP2p.status.autoFetchCount + ' servers' }}</b>
+                            [<a v-on:click="openModal('edit-p2p-auto-fetch-count-modal')">{{ t('admin.settings.edit') }}</a>]</span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid #eee; font-size: 0.85em;">
+                          <span style="color: #757575;">Rotate downloads</span>
+                          <span style="color: #212121; text-align: right;"><b>{{ discoveryP2p.status.rotationDays > 0
+                            ? 'after ' + discoveryP2p.status.rotationDays + ' days' : 'never' }}</b>
+                            [<a v-on:click="openModal('edit-p2p-rotation-modal')">{{ t('admin.settings.edit') }}</a>]</span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid #eee; font-size: 0.85em;">
+                          <span style="color: #757575;">Community seeds</span>
+                          <span style="color: #212121; text-align: right;"><b>{{ discoveryP2p.status.communitySeeds ? 'on' : 'off' }}</b></span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 9px 0; border-bottom: 1px solid #eee; font-size: 0.85em;">
+                          <span style="color: #757575;">Sidecar memory ceiling</span>
+                          <span style="color: #212121; text-align: right;"><b>{{ discoveryP2p.status.watchdog && discoveryP2p.status.watchdog.maxRssMb > 0
+                            ? discoveryP2p.status.watchdog.maxRssMb + ' MB' : 'watchdog off' }}</b>
+                            [<a v-on:click="openModal('edit-p2p-sidecar-max-rss-modal')">{{ t('admin.settings.edit') }}</a>]</span>
+                        </div>
+                      </div>
+                    </div>
+                    </div>
                   </div>
-                  <p v-if="discoveryP2p.status.ticket" style="margin-bottom: 4px;"><b>Your ticket</b> — a friend pastes this
-                  into the box below on <i>their</i> Discovery page to befriend this server:<br>
-                    <textarea readonly rows="2" style="width:100%; font-size: 0.8em;" onclick="this.select()">{{ discoveryP2p.status.ticket }}</textarea>
-                  </p>
-                  <p style="margin: 8px 0 2px 0;"><b>Befriend a server</b> — paste the ticket from a friend's Discovery page
-                  (saved to your config, so the friendship survives restarts):</p>
-                  <div style="display: flex; gap: 8px; max-width: 640px; align-items: center; margin-bottom: 8px;">
-                    <input v-model="friendTicket" id="p2p-friend-ticket" type="text" placeholder="endpoint…"
-                      style="flex: 1; margin: 0;" v-on:keyup.enter="discoveryJoinPeer()">
-                    <a v-on:click="discoveryJoinPeer()" :class="{disabled: joinPending || !friendTicket.trim()}"
-                      class="waves-effect waves-light btn green" style="flex-shrink: 0;">
-                      {{ joinPending ? 'Joining…' : 'Join' }}</a>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 4px 0 2px 0;">
+                    <b>Servers you follow</b>
+                    <div style="display: inline-flex; border: 1px solid #bdbdbd; border-radius: 2px; overflow: hidden;">
+                      <div v-on:click="listMode = 'cards'" :style="listBtnStyle('cards')">cards</div>
+                      <div v-on:click="listMode = 'list'" :style="listBtnStyle('list')">list</div>
+                    </div>
                   </div>
-                  <p v-if="discoveryP2p.storage"><b>Peer snapshots:</b>
-                    {{ discoveryBytes(discoveryP2p.storage.usedBytes) }} of {{ discoveryBytes(discoveryP2p.storage.capBytes) }} used
-                    [<a v-on:click="openModal('edit-p2p-max-storage-modal')">{{ t('admin.settings.edit') }}</a>]
-                    — auto-fetch {{ discoveryP2p.autoFetch === false ? 'off'
-                      : discoveryP2p.status.autoFetchCount === 0 ? 'on (0 servers — automatic downloads paused)'
-                      : 'on (up to ' + discoveryP2p.status.autoFetchCount + ' servers)' }}
-                    [<a v-on:click="openModal('edit-p2p-auto-fetch-count-modal')">{{ t('admin.settings.edit') }}</a>]
-                    — community seeds {{ discoveryP2p.status.communitySeeds ? 'on (public network)' : 'off (friends only)' }}
-                  </p>
-                  <p><b>Forget offline servers:</b>
-                    {{ discoveryP2p.status.peerRetentionDays > 0
-                      ? 'after ' + discoveryP2p.status.peerRetentionDays + ' days of silence'
-                      : 'never (offline servers stay listed forever)' }}
-                    [<a v-on:click="openModal('edit-p2p-peer-retention-modal')">{{ t('admin.settings.edit') }}</a>]
-                  </p>
-                  <p><b>Rotate downloads:</b>
-                    {{ discoveryP2p.status.rotationDays > 0
-                      ? 'swap the oldest unpinned download for a new server after ' + discoveryP2p.status.rotationDays + ' days'
-                      : 'never (downloads stay until removed by hand)' }}
-                    [<a v-on:click="openModal('edit-p2p-rotation-modal')">{{ t('admin.settings.edit') }}</a>]
-                  </p>
                   <div v-if="discoveryP2p.peers.length > 5" class="input-field" style="max-width: 360px; margin: 4px 0 0 0;">
                     <input v-model="peerFilter" id="p2p-peer-filter" type="text" placeholder="Search servers — name or description">
                   </div>
                   <p v-if="peerFilter && discoveryP2p.peers.length > 0" style="color: #757575; font-size: 0.85em; margin: 2px 0;">
                     {{ filteredPeers.length }} of {{ discoveryP2p.peers.length }} servers
                   </p>
-                  <table v-if="filteredPeers.length > 0">
+                  <div v-if="listMode === 'cards' && filteredPeers.length > 0"
+                    style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 14px; margin: 8px 0;">
+                    <div v-for="peer in filteredPeers" :key="'card-' + peer.from"
+                      :style="'border: 1px solid #e0e0e0; border-radius: 2px; padding: 12px 14px; display: flex; flex-direction: column; gap: 7px;' + (peer.online ? '' : ' opacity: 0.75;')">
+                      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                        <b style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{ peer.payload.name || (peer.from.slice(0, 12) + '…') }}</b>
+                        <span :title="peer.updatedAt" style="display: inline-flex; align-items: center; gap: 5px; font-size: 0.8em; flex-shrink: 0;">
+                          <span :style="'width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: ' + (peer.online ? '#2e7d32' : '#9e9e9e') + ';'"></span>
+                          {{ peer.online ? 'online' : 'offline' + discoveryAge(peer.updatedAt) }}</span>
+                      </div>
+                      <div v-if="peer.payload.description" style="color: #757575; font-size: 0.85em;">{{ peer.payload.description }}</div>
+                      <div style="color: #616161; font-size: 0.85em;">{{ peer.payload.rowCount }} tracks
+                        · {{ peer.seeders }} seeder{{ peer.seeders === 1 ? '' : 's' }}</div>
+                      <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                        <span v-if="peer.fetched" :style="'padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: ' + (peer.fetched.stale ? '#fff8e1; color: #8d6e00' : '#e8f5e9; color: #2e7d32') + ';'">
+                          {{ peer.fetched.stale ? 'update available' : 'downloaded' }}</span>
+                        <span v-else style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #f5f5f5; color: #757575;">not downloaded</span>
+                        <span v-if="peer.fetched && peer.fetched.pinned" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #ececf2; color: #505061;">pinned</span>
+                        <span v-if="peer.compatible === false" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #fff3e0; color: #a06010;">incompatible model</span>
+                        <span v-if="fedReqStateFor(peer.from) === 'federated'" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #e8f5e9; color: #2e7d32;">federated</span>
+                        <span v-else-if="fedReqStateFor(peer.from) === 'theirs'" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #e8eaf6; color: #3949ab;">they asked you</span>
+                        <span v-else-if="fedReqStateFor(peer.from) === 'sent'" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #fff8e1; color: #8d6e00;">request sent</span>
+                      </div>
+                      <div style="display: flex; gap: 10px; font-size: 0.85em; border-top: 1px solid #eee; padding-top: 7px; flex-wrap: wrap;">
+                        <span>[<a v-on:click="discoveryFetchPeer(peer.from)">{{ peer.fetched ? 'Update' : 'Download' }}</a>]</span>
+                        <span v-if="fed.available !== false && fedReqStateFor(peer.from) === null">[<a v-on:click="openFederateModal(peer)">Federate…</a>]</span>
+                        <span v-if="fedReqStateFor(peer.from) === 'theirs'">[<a v-on:click="goToFederationTab()">Review their request</a>]</span>
+                        <span v-if="peer.fetched">[<a v-on:click="discoveryRemovePeer(peer.from)">Remove</a>]</span>
+                        <span v-if="peer.fetched">[<a v-on:click="discoveryPinPeer(peer.from, !peer.fetched.pinned)">{{ peer.fetched.pinned ? 'Unpin' : 'Pin' }}</a>]</span>
+                        <span v-if="!peer.online && !peer.fetched">[<a v-on:click="discoveryForgetPeer(peer.from)">Forget</a>]</span>
+                        <span>[<a v-on:click="discoveryBlockPeer(peer.from)" style="color: #b71c1c;">Block</a>]</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-else-if="filteredPeers.length > 0" style="overflow-x: auto;">
+                  <table>
                     <thead><tr><th>Server</th><th>Tracks</th><th>Seeders</th><th>Online</th><th>Model</th><th>Downloaded</th><th></th></tr></thead>
                     <tbody>
                       <tr v-for="peer in filteredPeers" :key="peer.from">
@@ -7494,6 +7775,10 @@ const discoveryView = Vue.component('discovery-view', {
                         </td>
                         <td>
                           [<a v-on:click="discoveryFetchPeer(peer.from)">{{ peer.fetched ? 'Update' : 'Download' }}</a>]
+                          <span v-if="fed.available !== false && fedReqStateFor(peer.from) === null">[<a v-on:click="openFederateModal(peer)">Federate…</a>]</span>
+                          <span v-if="fedReqStateFor(peer.from) === 'theirs'">[<a v-on:click="goToFederationTab()">Review their request</a>]</span>
+                          <span v-else-if="fedReqStateFor(peer.from) === 'federated'" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #e8f5e9; color: #2e7d32;">federated</span>
+                          <span v-else-if="fedReqStateFor(peer.from) === 'sent'" style="padding: 2px 8px; border-radius: 10px; font-size: 0.75em; font-weight: 600; background: #fff8e1; color: #8d6e00;">request sent</span>
                           <span v-if="peer.fetched">[<a v-on:click="discoveryRemovePeer(peer.from)">Remove</a>]</span>
                           <span v-if="peer.fetched">[<a v-on:click="discoveryPinPeer(peer.from, !peer.fetched.pinned)">{{ peer.fetched.pinned ? 'Unpin' : 'Pin' }}</a>]</span>
                           <span v-if="!peer.online && !peer.fetched">[<a v-on:click="discoveryForgetPeer(peer.from)">Forget</a>]</span>
@@ -7502,9 +7787,19 @@ const discoveryView = Vue.component('discovery-view', {
                       </tr>
                     </tbody>
                   </table>
+                  </div>
                   <p v-else-if="discoveryP2p.peers.length > 0">No servers match
                     &ldquo;{{ peerFilter }}&rdquo; — [<a v-on:click="peerFilter = ''">clear</a>]</p>
-                  <p v-else>No servers heard yet — paste a friend's ticket above and give gossip a minute.</p>
+                  <p v-else-if="discoveryP2p.hiddenIncompatible === 0">No servers heard yet — paste a friend's ticket above and give gossip a minute.</p>
+                  <p v-if="discoveryP2p.hiddenIncompatible > 0 || discoveryP2p.showIncompatible"
+                    style="color: #757575; font-size: 0.9em;">
+                    <span v-if="discoveryP2p.hiddenIncompatible > 0">{{ discoveryP2p.hiddenIncompatible }}
+                      server{{ discoveryP2p.hiddenIncompatible === 1 ? '' : 's' }} hidden — incompatible embedding
+                      model (their libraries can't power this server's similar-search)
+                      [<a v-on:click="discoveryToggleIncompatible()">show</a>]</span>
+                    <span v-else>showing incompatible servers
+                      [<a v-on:click="discoveryToggleIncompatible()">hide</a>]</span>
+                  </p>
                   <p v-if="discoveryP2p.status.blockedPeers && discoveryP2p.status.blockedPeers.length > 0"
                     style="color: #757575; font-size: 0.9em;">
                     <b>Blocked servers</b> — announcements ignored, snapshots never fetched:<br>
@@ -7512,8 +7807,6 @@ const discoveryView = Vue.component('discovery-view', {
                       <code>{{ id.slice(0, 12) }}…</code> [<a v-on:click="discoveryUnblockPeer(id)">Unblock</a>]
                     </span>
                   </p>
-                  <p>[<a v-on:click="loadDiscoveryP2p()">Refresh</a>]
-                  [<a v-on:click="disableP2p()" style="color: #b71c1c;">Disable</a>]</p>
                 </div>
               </div>
             </div>
@@ -7531,6 +7824,18 @@ const discoveryView = Vue.component('discovery-view', {
       return !!(s && s.enabled === true
         && (!s.running || !s.joined || (s.neighbors || 0) === 0));
     },
+    // Narrower than meshSearching: crash recovery currently owns the
+    // sidecar (#880's replay ladder — attempts zero on success). Rendered
+    // as its own state so a dead sidecar reads "reconnecting, attempt N"
+    // instead of masquerading as the indistinguishable-from-startup
+    // "searching for peers" (the 6h45m outage was invisible for exactly
+    // that reason).
+    meshRecovering: function() {
+      const s = this.discoveryP2p.status;
+      return !!(s && s.enabled === true && s.recovery
+        && (s.recovery.attempts > 0 || s.recovery.retryPending)
+        && (s.neighbors || 0) === 0);
+    },
     // Case-insensitive substring match over what the operator can see
     // (name, description) plus the endpoint id for exactness. Preserves
     // the server-side seeders/online/size ordering.
@@ -7541,6 +7846,23 @@ const discoveryView = Vue.component('discovery-view', {
         (p.payload.name || '').toLowerCase().includes(q)
         || (p.payload.description || '').toLowerCase().includes(q)
         || p.from.toLowerCase().includes(q));
+    },
+    heldPeers: function() {
+      return this.discoveryP2p.peers.filter((p) => p.fetched);
+    },
+    // Newest first for the Activity tab; display capped so the DOM stays
+    // small even after a long-open tab accumulates the whole ring.
+    activityFeed: function() {
+      return this.p2pActivity.entries.slice(-200).reverse();
+    },
+    heldTrackTotal: function() {
+      return this.heldPeers.reduce((sum, p) => sum + (Number(p.payload.rowCount) || 0), 0);
+    },
+    // "Known" counts what the catalog holds, whether or not the
+    // incompatible filter is hiding some of it from the list.
+    knownServersTotal: function() {
+      return this.discoveryP2p.peers.length
+        + (this.discoveryP2p.showIncompatible ? 0 : this.discoveryP2p.hiddenIncompatible);
     },
   },
   created: async function () {
@@ -7554,6 +7876,7 @@ const discoveryView = Vue.component('discovery-view', {
       if (document.hidden || this.p2pToggling) { return; }
       if (!this.discoveryP2p.status || this.discoveryP2p.status.enabled !== true) { return; }
       this.loadDiscoveryP2p(true);
+      if (this.headerTab === 'activity') { this.loadDiscoveryActivity(); }
     }, 10000);
   },
   beforeDestroy: function () {
@@ -7563,6 +7886,18 @@ const discoveryView = Vue.component('discovery-view', {
     openModal: function(modalView) {
       modVM.currentViewModal = modalView;
       M.Modal.getInstance(document.getElementById('admin-modal')).open();
+    },
+    headerTabStyle: function(tab) {
+      const base = 'padding: 6px 16px; border-radius: 2px; font-size: 0.85em; font-weight: 600; cursor: pointer; letter-spacing: 0.4px; ';
+      return base + (this.headerTab === tab
+        ? 'background: #505061; color: #fff;'
+        : 'background: transparent; color: #616161; border: 1px solid #e0e0e0;');
+    },
+    listBtnStyle: function(mode) {
+      const base = 'padding: 4px 14px; font-size: 0.85em; font-weight: 600; cursor: pointer; ';
+      return base + (this.listMode === mode
+        ? 'background: #505061; color: #fff;'
+        : 'background: #fff; color: #616161;');
     },
     // The consent moment. What used to be "edit the config file and
     // restart" is now this dialog — it must say what enabling actually
@@ -7578,23 +7913,49 @@ const discoveryView = Vue.component('discovery-view', {
         zindex: 99999,
         layout: 2,
         maxWidth: 600,
-        title: `<b>Join the discovery network?</b> Your server will publish a metadata-only snapshot of its music library (never audio files) to the public discovery network, with your server's name and description visible to everyone. Music-discovery data collection will also be enabled.`,
+        // Body + opt-in in `message` (not `title`) so the toast grows to fit
+        // instead of overlapping the buttons. The checkbox's immediate
+        // sibling is a <div>, NOT a <span>: Materialize globally styles
+        // `[type=checkbox] + span` (drawing its own box/checkmark and a 35px
+        // pad), which — combined with the opacity override that un-hides the
+        // native input — rendered TWO checkboxes and broke the box model.
+        // A <div> sibling sidesteps that rule; one clean native checkbox.
+        title: `<b>Join the discovery network?</b>`,
+        message: `Your server will publish a metadata-only snapshot of its music library (never audio files) to the public discovery network, with your server's name and description visible to everyone. Music-discovery data collection will also be enabled.`
+          + `<div style="margin-top:12px; padding:10px 12px; background:#f5f5f5; border-radius:3px;">`
+          + `<label style="display:flex; gap:8px; align-items:flex-start; cursor:pointer; margin:0;">`
+          + `<input id="fedreq-enable-inbox" type="checkbox" style="position:static; opacity:1; pointer-events:auto; width:16px; height:16px; margin:2px 0 0 0; flex-shrink:0;"/>`
+          + `<div style="flex:1;">Also let other servers send me <b>federation requests</b> — invitations to share libraries. Nothing is shared unless you approve each one. <span style="color:#616161;">(Turns federation on.)</span></div>`
+          + `</label></div>`,
         position: 'center',
         buttons: [
           [`<button><b>Enable</b></button>`, async (instance, toast) => {
+            const wantInbox = document.getElementById('fedreq-enable-inbox')?.checked === true;
             instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
             this.p2pToggling = true;
             try {
-              await API.axios({
+              const res = await API.axios({
                 method: 'POST',
                 url: `${API.url()}/api/v1/admin/discovery/p2p/enabled`,
-                data: { enabled: true }
+                data: wantInbox ? { enabled: true, acceptFederationRequests: true } : { enabled: true }
               });
               iziToast.success({
                 title: 'Discovery network enabled',
-                message: 'Give the mesh a minute to weave in.',
+                message: res.data?.acceptRequests === true
+                  ? 'Give the mesh a minute to weave in. The request inbox is on — see the Federation tab.'
+                  : 'Give the mesh a minute to weave in.',
                 position: 'topCenter', timeout: 4000
               });
+              // Partial failure: discovery genuinely came up, but the
+              // federation/inbox half failed and its flags were rolled
+              // back server-side — say exactly that, never "it all failed".
+              if (wantInbox && res.data?.federationError) {
+                iziToast.warning({
+                  title: `Discovery is on, but the request inbox didn't start`,
+                  message: `${escHtml(res.data.federationError)} — discovery works normally; you can retry the inbox from the Federation tab.`,
+                  position: 'topCenter', timeout: 8000
+                });
+              }
               await this.loadDiscoveryP2p();
               // Straight into naming the server: 'mStream' next to 18k
               // other 'mStream's is the first thing everyone would want
@@ -7658,6 +8019,47 @@ const discoveryView = Vue.component('discovery-view', {
         ]
       });
     },
+    loadDiscoveryActivity: async function() {
+      try {
+        const r = (await API.axios({
+          method: 'GET',
+          url: `${API.url()}/api/v1/admin/discovery/p2p/activity?since=${this.p2pActivity.lastSeq}`
+        })).data;
+        // lastSeq below the cursor means the server restarted and its seq
+        // counter reset — start the accumulation over instead of appending
+        // a second copy of history.
+        if (r.lastSeq < this.p2pActivity.lastSeq) { this.p2pActivity.entries = []; }
+        this.p2pActivity.entries.push(...r.entries);
+        if (this.p2pActivity.entries.length > 500) {
+          this.p2pActivity.entries.splice(0, this.p2pActivity.entries.length - 500);
+        }
+        this.p2pActivity.lastSeq = r.lastSeq;
+      } catch (err) { /* quiet — the 10s poll or next tab click retries */ }
+    },
+    // Same per-level palette as the Logs page console, so the two log
+    // surfaces read identically.
+    activityLineColor: function(level) {
+      switch (level) {
+        case 'error': return '#ff5252';
+        case 'warn': return '#ffb74d';
+        case 'info': return '#9ccc65';
+        case 'debug': return '#90a4ae';
+        default: return '#d4d4d4';
+      }
+    },
+    discoveryLogTime: function(iso) {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) { return iso; }
+      const sameDay = d.toDateString() === new Date().toDateString();
+      return sameDay ? d.toTimeString().slice(0, 8)
+        : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${d.toTimeString().slice(0, 5)}`;
+    },
+    discoveryToggleIncompatible: async function() {
+      // Server-side filter, so the toggle re-fetches rather than un-hiding
+      // stale client state.
+      this.discoveryP2p.showIncompatible = !this.discoveryP2p.showIncompatible;
+      await this.loadDiscoveryP2p(true);
+    },
     loadDiscoveryP2p: async function(quiet) {
       try {
         const status = (await API.axios({
@@ -7672,13 +8074,21 @@ const discoveryView = Vue.component('discovery-view', {
         if (typeof status.peerRetentionDays === 'number') { P2PSETTINGS.peerRetentionDays = status.peerRetentionDays; }
         if (typeof status.autoFetchCount === 'number') { P2PSETTINGS.autoFetchCount = status.autoFetchCount; }
         if (typeof status.rotationDays === 'number') { P2PSETTINGS.rotationDays = status.rotationDays; }
+        if (status.watchdog && typeof status.watchdog.maxRssMb === 'number') { P2PSETTINGS.sidecarMaxRssMb = status.watchdog.maxRssMb; }
         if (status.enabled === true) {
           const cat = (await API.axios({
-            method: 'GET', url: `${API.url()}/api/v1/admin/discovery/p2p/catalog`
+            method: 'GET',
+            url: `${API.url()}/api/v1/admin/discovery/p2p/catalog${this.discoveryP2p.showIncompatible ? '?includeIncompatible=1' : ''}`
           })).data;
           this.discoveryP2p.peers = cat.peers;
+          this.discoveryP2p.hiddenIncompatible = cat.hiddenIncompatible || 0;
           this.discoveryP2p.storage = cat.storage;
           this.discoveryP2p.autoFetch = cat.autoFetch;
+          // The catalog's relationship chips and the Federate… gate read
+          // these shared stores — fill them here so they work without the
+          // Federation tab having ever been opened.
+          ADMINDATA.getFederationRequests();
+          ADMINDATA.getFederation();
         }
       } catch (err) {
         if (quiet !== true) {
@@ -7686,6 +8096,25 @@ const discoveryView = Vue.component('discovery-view', {
         }
       }
       this.discoveryP2p.loaded = true;
+    },
+    // ── Federation-request hooks on the catalog ──────────────────────
+    // Relationship chip for a catalog row, derived purely client-side
+    // from the shared requests store. Priority: an existing pairing beats
+    // a pending inbound beats a live outbound.
+    fedReqStateFor: function(endpointId) {
+      const rows = this.fedRequests.list.filter((r) => r.peer_endpoint_id === endpointId);
+      if (rows.some((r) => r.state === 'completed')) { return 'federated'; }
+      if (rows.some((r) => r.direction === 'in' && ['received', 'accepted', 'granting'].includes(r.state))) { return 'theirs'; }
+      if (rows.some((r) => r.direction === 'out' && ['pending-delivery', 'delivered', 'granting'].includes(r.state))) { return 'sent'; }
+      return null;
+    },
+    openFederateModal: function(peer) {
+      ADMINDATA.federationComposeTarget.peer = { from: peer.from, name: peer.payload.name || null };
+      this.openModal('federation-request-compose-modal');
+    },
+    goToFederationTab: function() {
+      const el = document.querySelector('.side-nav-item[onclick*="federation-view"]');
+      if (el) { changeView('federation-view', el); }
     },
     discoveryFetchPeer: async function(endpointId) {
       try {
@@ -7836,8 +8265,623 @@ const discoveryView = Vue.component('discovery-view', {
       if (mins < 60) { return ' · ' + Math.max(mins, 1) + 'm'; }
       if (mins < 48 * 60) { return ' · ' + Math.floor(mins / 60) + 'h'; }
       return ' · ' + Math.floor(mins / (24 * 60)) + 'd';
+    },
+    // Seconds since the sidecar last received gossip (status.gossip
+    // .lastGossipAgeSecs), as the header's "last heard" phrase. Sub-minute
+    // reads "just now": announcers re-broadcast every ~15s, so a healthy
+    // mesh never shows anything else.
+    gossipAge: function(secs) {
+      if (!isFinite(secs) || secs < 0) { return '—'; }
+      if (secs < 60) { return 'just now'; }
+      if (secs < 3600) { return Math.floor(secs / 60) + 'm ago'; }
+      if (secs < 48 * 3600) { return Math.floor(secs / 3600) + 'h ago'; }
+      return Math.floor(secs / 86400) + 'd ago';
     }
   }
+});
+
+// ── Discovery Plugins ─────────────────────────────────────────────────────
+// What people on this server can DO with a Discover recommendation, and who
+// may: every registered plug-in (src/discovery-plugins/) as a switch, the job
+// gate and its clock, what the plug-ins brought into the libraries, and every
+// account's jobs. One card, four tabs, in the Discovery view's vocabulary.
+// Everything here is live — the server reads these values per request, per
+// runner tick or per retention pass — so nothing needs a restart and nothing
+// has an APPLY button.
+//
+// The groups are the recommendation window's sections, in the window's order,
+// so a switch reads as "this adds a row under Listen".
+const DP_GROUPS = [
+  { id: 'listen', caps: ['preview', 'play'] },
+  { id: 'getIt', caps: ['acquire'] },
+  { id: 'sendTo', caps: ['handoff'] },
+  { id: 'links', caps: ['links'] },
+];
+
+// How the settings modal draws each plug-in's editable config keys (the
+// server says WHICH keys: `adminSettings`). A key without an entry is a plain
+// text field, so a new plug-in needs no code here to be editable. The yt-dlp
+// executable is not editable here at all: it is a config-file setting, and
+// the plug-in row shows which one runs.
+const DP_FIELDS = {
+  youtube: {
+    codec: { kind: 'select', options: ['mp3', 'm4a', 'aac', 'opus', 'ogg', 'flac', 'wav'] },
+    maxFilesizeMb: { kind: 'number', min: 1, max: 4096, unit: 'MB' },
+    searchResults: { kind: 'number', min: 1, max: 20 },
+  },
+  itunes: {
+    country: { kind: 'text', maxlength: 2, upper: true, narrow: true },
+  },
+};
+
+function dpErrorText(err, fallback) {
+  const msg = err && err.response && err.response.data && err.response.data.error;
+  return typeof msg === 'string' && msg ? msg : fallback;
+}
+
+const discoveryPluginsView = Vue.component('discovery-plugins-view', {
+  data() {
+    return {
+      dp: ADMINDATA.discoveryPlugins,
+      users: ADMINDATA.users,
+      usersTS: ADMINDATA.usersUpdated,
+      tab: 'plugins',
+      busy: {},               // plug-in name → true while a switch or a probe is in flight
+      gatePending: false,
+      grantPending: {},
+      sweeping: false,
+      sweepResult: null,
+      activity: { loaded: false, jobs: [], filter: 'all', open: {}, cancelling: {} },
+      // The Downloads tab: every account's records (GET
+      // /api/v1/discovery/downloads?all=1), history on request.
+      downloads: { loaded: false, list: [], removed: false, removing: {} },
+      pollTimer: null,
+    };
+  },
+  template: `
+    <div>
+      <div class="container">
+        <div class="row">
+          <div class="col s12">
+            <div class="card">
+              <div class="card-content">
+                <span class="card-title">{{ t('admin.dplugins.title') }}</span>
+                <p>{{ t('admin.dplugins.lead') }}</p>
+                <div v-if="!dp.loaded"><p>{{ t('admin.dplugins.loading') }}</p></div>
+                <div v-else-if="!dp.status">
+                  <p style="color:#b71c1c">{{ t('admin.dplugins.loadFailed') }}</p>
+                  <a class="waves-effect waves-light btn" v-on:click="load()">{{ t('admin.dplugins.retry') }}</a>
+                </div>
+                <div v-else class="dp-box">
+                  <div class="dp-box-h">
+                    <div class="dp-status">
+                      <span class="dp-dot" :class="'dp-dot-' + headline.dot"></span>
+                      <span :class="'dp-' + headline.dot">{{ headline.text }}</span>
+                      <span>&middot; {{ t(dp.status.jobs.enabledFor === 'whitelist' ? 'admin.dplugins.header.jobsWhitelist' : 'admin.dplugins.header.jobsAll') }}</span>
+                      <span v-if="liveCount > 0">&middot; {{ t('admin.dplugins.header.running', { count: liveCount }) }}</span>
+                    </div>
+                    <div class="dp-box-act"><span class="dp-br">[<a v-on:click="load()">{{ t('admin.dplugins.refresh') }}</a>]</span></div>
+                  </div>
+                  <div class="dp-pills">
+                    <div v-for="name in ['plugins', 'jobs', 'downloads', 'activity']" :key="name" class="dp-pill" :class="{ 'dp-pill-on': tab === name }" v-on:click="showTab(name)">{{ t('admin.dplugins.tab.' + name) }}<small v-if="name === 'activity' && liveCount > 0">{{ liveCount }}</small></div>
+                  </div>
+
+                  <!-- Plug-ins -->
+                  <div v-if="tab === 'plugins'">
+                    <template v-for="g in groups">
+                      <div class="dp-group" :key="'g-' + g.id"><b>{{ t('admin.dplugins.group.' + g.id) }}</b><span>{{ t('admin.dplugins.group.' + g.id + 'Hint') }}</span></div>
+                      <div v-for="p in g.plugins" :key="p.name" class="dp-plugin" :class="{ 'dp-plugin-off': !p.enabled }">
+                        <div class="dp-plugin-sw">
+                          <div class="switch"><label>
+                            <input type="checkbox" :checked="p.enabled" :disabled="busy[p.name] === true" v-on:change="toggle(p, $event)" :aria-label="p.title"/>
+                            <span class="lever"></span>
+                          </label></div>
+                        </div>
+                        <div class="dp-plugin-body">
+                          <div class="dp-plugin-h"><b>{{ p.title }}</b><span v-for="c in p.capabilities" :key="c" class="dp-tag">{{ c }}</span><span v-if="p.scope === 'user'" class="dp-tag dp-tag-user">{{ t('admin.dplugins.tag.perUser') }}</span></div>
+                          <div class="dp-plugin-d">{{ p.description }}</div>
+                          <div v-if="p.connectedUsers !== undefined" class="dp-plugin-meta">{{ t('admin.dplugins.connected', { count: p.connectedUsers, total: userCount }) }}</div>
+                          <div v-if="p.enabled && p.available && toolLine(p)" class="dp-plugin-meta">yt-dlp {{ toolLine(p).version }}<span v-if="toolLine(p).sourceKey"> &middot; {{ t('admin.dplugins.ytdlpSource.' + toolLine(p).sourceKey) }}</span><span v-if="toolLine(p).binary"> &middot; <span class="dp-mono">{{ toolLine(p).binary }}</span></span><span v-if="toolLine(p).old" class="dp-warn-soft"> &middot; {{ t('admin.dplugins.ytdlpOld', { count: toolLine(p).months }) }}</span></div>
+                          <div v-if="p.enabled && p.available && toolLine(p) && toolLine(p).note" class="dp-plugin-meta dp-warn-soft">{{ toolLine(p).note }}</div>
+                          <div v-if="p.enabled && !p.available" class="dp-reason"><span><b>{{ t('admin.dplugins.status.cannotRunLead') }}</b> {{ p.reason }} {{ t('admin.dplugins.status.hiddenFromUsers', { title: p.title }) }}<template v-if="p.name === 'youtube'"> {{ t('admin.dplugins.ytdlpConfigNote') }}</template></span></div>
+                        </div>
+                        <div class="dp-plugin-act">
+                          <span class="dp-status"><span class="dp-dot" :class="'dp-dot-' + pluginState(p).dot"></span><span :class="'dp-' + pluginState(p).dot">{{ t('admin.dplugins.status.' + pluginState(p).word) }}</span></span>
+                          <span v-if="p.adminSettings.length > 0" class="dp-br">[<a v-on:click="openSettings(p)">{{ t('admin.dplugins.settings') }}</a>]</span>
+                          <span v-if="p.enabled && !p.available" class="dp-br">[<a v-on:click="checkAgain(p)">{{ t('admin.dplugins.checkAgain') }}</a>]</span>
+                        </div>
+                      </div>
+                    </template>
+                  </div>
+
+                  <!-- Jobs -->
+                  <div v-if="tab === 'jobs'">
+                    <p style="margin-top:14px"><b>{{ t('admin.dplugins.jobs.who') }}</b></p>
+                    <p class="dp-sub">{{ t('admin.dplugins.jobs.applies') }}</p>
+                    <p>
+                      <label>
+                        <input type="radio" name="dp-gate" value="all" :checked="dp.status.jobs.enabledFor !== 'whitelist'" :disabled="gatePending" v-on:change="setGate('all')"/>
+                        <span><b>{{ t('admin.dplugins.jobs.all') }}</b> &mdash; {{ t(userCount === 0 ? 'admin.dplugins.jobs.allPublic' : 'admin.dplugins.jobs.allHint') }}</span>
+                      </label>
+                    </p>
+                    <p>
+                      <label>
+                        <input type="radio" name="dp-gate" value="whitelist" :checked="dp.status.jobs.enabledFor === 'whitelist'" :disabled="gatePending || (userCount === 0 && dp.status.jobs.enabledFor !== 'whitelist')" v-on:change="setGate('whitelist')"/>
+                        <span><b>{{ t('admin.dplugins.jobs.whitelist') }}</b> &mdash; {{ t(userCount === 0 ? 'admin.dplugins.jobs.whitelistNoUsers' : 'admin.dplugins.jobs.whitelistHint') }}</span>
+                      </label>
+                    </p>
+                    <div v-if="userCount === 0" class="dp-callout dp-callout-warn">{{ t('admin.dplugins.jobs.noUsers') }}</div>
+                    <div v-else class="dp-callout">{{ t('admin.dplugins.jobs.uploadNote') }}</div>
+
+                    <div v-if="dp.status.jobs.enabledFor === 'whitelist' && userCount > 0">
+                      <div v-if="usersTS.ts === 0" style="margin-top:16px">
+                        <svg class="spinner" width="36px" height="36px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
+                      </div>
+                      <table v-else class="dp-table" style="margin-top:12px">
+                        <thead><tr><th>{{ t('admin.dplugins.jobs.col.user') }}</th><th>{{ t('admin.dplugins.jobs.col.admin') }}</th><th>{{ t('admin.dplugins.jobs.col.upload') }}</th><th>{{ t('admin.dplugins.jobs.col.jobs') }}</th></tr></thead>
+                        <tbody>
+                          <tr v-for="(v, k) in users" :key="k">
+                            <td :data-label="t('admin.dplugins.jobs.col.user')">{{ k }}</td>
+                            <td :data-label="t('admin.dplugins.jobs.col.admin')">{{ t(v.admin ? 'admin.dplugins.yes' : 'admin.dplugins.no') }}</td>
+                            <td :data-label="t('admin.dplugins.jobs.col.upload')"><span :class="{ 'dp-warn-soft': v.allowUpload === false && v.allowDiscoveryJobs === true }">{{ t(v.allowUpload === false ? 'admin.dplugins.no' : 'admin.dplugins.yes') }}</span></td>
+                            <td :data-label="t('admin.dplugins.jobs.col.jobs')">
+                              <label>
+                                <input type="checkbox" class="filled-in" :checked="v.allowDiscoveryJobs === true" :disabled="grantPending[k] === true" v-on:change="toggleAccess(k, $event.target.checked)"/>
+                                <span>&nbsp;</span>
+                              </label>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                      <p v-if="uploadlessGranted.length > 0" class="dp-help">{{ t('admin.dplugins.jobs.noUploadNote', { users: uploadlessGranted.join(', ') }) }}</p>
+                    </div>
+
+                    <table class="dp-rows" style="margin-top:18px">
+                      <tbody>
+                        <tr><td><b>{{ t('admin.dplugins.jobs.atOnce') }}</b> {{ dp.status.jobs.maxConcurrent }}<span class="dp-note">{{ t('admin.dplugins.jobs.atOnceNote') }}</span></td><td>[<a v-on:click="editNumber('maxConcurrent')">{{ t('admin.settings.edit') }}</a>]</td></tr>
+                        <tr v-if="dp.status.jobs.maxQueuedPerUser != null"><td><b>{{ t('admin.dplugins.jobs.perUser') }}</b> {{ dp.status.jobs.maxQueuedPerUser }}<span class="dp-note">{{ t('admin.dplugins.jobs.perUserNote') }}</span></td><td>[<a v-on:click="editNumber('maxQueuedPerUser')">{{ t('admin.settings.edit') }}</a>]</td></tr>
+                        <tr v-if="dp.status.jobs.maxFolderSongs != null"><td><b>{{ t('admin.dplugins.jobs.folderMax') }}</b> {{ t('admin.dplugins.songs', { count: dp.status.jobs.maxFolderSongs }) }}<span class="dp-note">{{ t('admin.dplugins.jobs.folderMaxNote') }}</span></td><td>[<a v-on:click="editNumber('maxFolderSongs')">{{ t('admin.settings.edit') }}</a>]</td></tr>
+                        <tr><td><b>{{ t('admin.dplugins.jobs.history') }}</b> {{ t('admin.dplugins.days', { count: dp.status.jobs.retentionDays }) }}<span class="dp-note">{{ t('admin.dplugins.jobs.historyNote') }}</span></td><td>[<a v-on:click="editNumber('retentionDays')">{{ t('admin.settings.edit') }}</a>]</td></tr>
+                      </tbody>
+                    </table>
+
+                    <!-- The retention pass: old job rows, staging folders a crash left behind -->
+                    <div v-if="sweeping" style="margin-top:16px"><div class="progress" style="margin:0 0 4px 0"><div class="indeterminate"></div></div><span class="dp-sub">{{ t('admin.dplugins.jobs.sweeping') }}</span></div>
+                    <div v-else-if="sweepResult" class="dp-callout" style="margin-top:16px"><b>{{ t('admin.dplugins.jobs.sweepDone') }}</b> {{ sweepText }}</div>
+                    <div class="dp-actions">
+                      <span class="dp-sub">{{ t('admin.dplugins.jobs.passNote') }}</span>
+                      <a class="waves-effect waves-light btn" :class="{ disabled: sweeping }" v-on:click="sweepNow()">{{ t(sweeping ? 'admin.dplugins.jobs.sweepingBtn' : 'admin.dplugins.jobs.sweep') }}</a>
+                    </div>
+                  </div>
+
+                  <!-- Downloads: what the plug-ins brought into the libraries, every account -->
+                  <div v-if="tab === 'downloads'">
+                    <div class="dp-tiles" style="margin-top:14px">
+                      <div class="dp-tile"><div class="dp-tile-n">{{ dlTotals.count }}</div><div class="dp-tile-l">{{ t('admin.dplugins.dl.songs') }}</div><div class="dp-tile-s">{{ t('admin.dplugins.dl.songsSub') }}</div></div>
+                      <div class="dp-tile"><div class="dp-tile-n">{{ bytes(dlTotals.bytes) || '0 MB' }}</div><div class="dp-tile-l">{{ t('admin.dplugins.dl.onDisk') }}</div><div class="dp-tile-s">{{ t('admin.dplugins.dl.onDiskSub') }}</div></div>
+                      <div v-for="s in dp.status.downloads" :key="s.plugin" class="dp-tile"><div class="dp-tile-n">{{ s.count }}</div><div class="dp-tile-l">{{ dlPluginTitle(s.plugin) }}</div><div class="dp-tile-s">{{ bytes(s.bytes) || '0 MB' }}</div></div>
+                    </div>
+                    <div class="dp-callout" style="margin-top:12px">{{ t('admin.dplugins.dl.note') }}</div>
+
+                    <div class="dp-act-h" style="margin-top:14px">
+                      <div class="dp-status"><span>{{ t('admin.dplugins.dl.listLead') }}</span></div>
+                      <div class="dp-pills dp-pills-sm">
+                        <div v-for="f in ['live', 'history']" :key="f" class="dp-pill" :class="{ 'dp-pill-on': (downloads.removed ? 'history' : 'live') === f }" v-on:click="setDownloadsFilter(f)">{{ t('admin.dplugins.dl.filter.' + f) }}</div>
+                      </div>
+                    </div>
+                    <div v-if="!downloads.loaded" style="margin-top:14px"><p>{{ t('admin.dplugins.loading') }}</p></div>
+                    <p v-else-if="dlRows.length === 0" class="dp-muted" style="margin-top:14px"><i>{{ t('admin.dplugins.dl.empty') }}</i></p>
+                    <table v-else class="dp-table dp-table-act">
+                      <thead><tr><th>{{ t('admin.dplugins.dl.col.when') }}</th><th>{{ t('admin.dplugins.dl.col.user') }}</th><th>{{ t('admin.dplugins.dl.col.plugin') }}</th><th>{{ t('admin.dplugins.dl.col.song') }}</th><th>{{ t('admin.dplugins.dl.col.where') }}</th><th class="dp-num">{{ t('admin.dplugins.dl.col.size') }}</th><th></th></tr></thead>
+                      <tbody>
+                        <tr v-for="r in dlRows" :key="r.id" :class="{ 'dp-muted-row': !r.present }">
+                          <td :data-label="t('admin.dplugins.dl.col.when')">{{ ago(r.at) }}</td>
+                          <td :data-label="t('admin.dplugins.dl.col.user')">{{ r.username || '—' }}</td>
+                          <td :data-label="t('admin.dplugins.dl.col.plugin')">{{ dlPluginTitle(r.plugin) }}</td>
+                          <td :data-label="t('admin.dplugins.dl.col.song')">{{ r.title }}<span v-if="r.artist" class="dp-muted"> &middot; {{ r.artist }}</span></td>
+                          <td :data-label="t('admin.dplugins.dl.col.where')"><span class="dp-mono">{{ r.crumbs.join(' / ') }}</span><span v-if="r.state === 'missing'" class="dp-warn-soft"> &middot; {{ t('admin.dplugins.dl.missing') }}</span><span v-else-if="r.state === 'removed'" class="dp-muted"> &middot; {{ t('admin.dplugins.dl.removed', { when: ago(r.removedAt) }) }}</span></td>
+                          <td class="dp-num" :data-label="t('admin.dplugins.dl.col.size')">{{ r.size || '—' }}</td>
+                          <td class="dp-num">
+                            <span v-if="r.actions.indexOf('remove') !== -1 && downloads.removing[r.id] !== true" class="dp-br">[<a style="color:#b71c1c" v-on:click="removeDownload(r)">{{ t('admin.dplugins.dl.remove') }}</a>]</span>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <p v-if="downloads.loaded && dlRows.length > 0" class="dp-sub" style="margin:12px 0 0">{{ t('admin.dplugins.dl.footer') }}</p>
+                  </div>
+
+                  <!-- Activity -->
+                  <div v-if="tab === 'activity'">
+                    <div v-if="!activity.loaded" style="margin-top:14px"><p>{{ t('admin.dplugins.loading') }}</p></div>
+                    <p v-else-if="activity.jobs.length === 0" class="dp-muted" style="margin-top:14px"><i>{{ t('admin.dplugins.act.empty') }}</i></p>
+                    <div v-else>
+                      <div class="dp-act-h">
+                        <div class="dp-status">
+                          <span class="dp-dot" :class="dp.status.jobs.running > 0 ? 'dp-dot-ok' : 'dp-dot-off'"></span>
+                          <span :class="dp.status.jobs.running > 0 ? 'dp-ok' : 'dp-off'">{{ t('admin.dplugins.act.running', { count: dp.status.jobs.running }) }}</span>
+                          <span>{{ t('admin.dplugins.act.ofAllowed', { max: dp.status.jobs.maxConcurrent }) }}<template v-if="dp.status.jobs.queued > 0"> &middot; {{ t('admin.dplugins.act.waiting', { count: dp.status.jobs.queued }) }}</template></span>
+                        </div>
+                        <div class="dp-pills dp-pills-sm">
+                          <div v-for="f in ['all', 'live', 'failed']" :key="f" class="dp-pill" :class="{ 'dp-pill-on': activity.filter === f }" v-on:click="activity.filter = f">{{ t('admin.dplugins.act.filter.' + f) }}<small>{{ filterCount(f) }}</small></div>
+                        </div>
+                      </div>
+                      <table class="dp-table dp-table-act">
+                        <thead><tr><th>{{ t('admin.dplugins.act.col.when') }}</th><th>{{ t('admin.dplugins.act.col.user') }}</th><th>{{ t('admin.dplugins.act.col.plugin') }}</th><th>{{ t('admin.dplugins.act.col.rec') }}</th><th>{{ t('admin.dplugins.act.col.state') }}</th><th></th></tr></thead>
+                        <tbody>
+                          <template v-for="a in shownJobs">
+                            <tr :key="a.job.id" :class="{ 'dp-muted-row': a.row.muted }">
+                              <td :data-label="t('admin.dplugins.act.col.when')">{{ ago(a.job.createdAt) }}</td>
+                              <td :data-label="t('admin.dplugins.act.col.user')">{{ a.job.username || '—' }}</td>
+                              <td :data-label="t('admin.dplugins.act.col.plugin')">{{ pluginTitle(a.job.plugin) }}</td>
+                              <td :data-label="t('admin.dplugins.act.col.rec')">{{ a.title }}<span v-if="a.peer" class="dp-muted"> &middot; {{ a.peer }}</span></td>
+                              <td :data-label="t('admin.dplugins.act.col.state')" class="dp-state">
+                                <span class="dp-status"><span class="dp-dot" :class="'dp-dot-' + a.dot"></span><span :class="'dp-' + a.dot">{{ a.word }}</span><span v-if="a.sub">{{ a.sub }}</span></span>
+                                <div v-if="a.row.progress !== null" class="progress" style="margin:5px 0 0 0"><div :class="a.row.progress === 'indeterminate' ? 'indeterminate' : 'determinate'" :style="a.row.progress === 'indeterminate' ? null : { width: a.row.progress + '%' }"></div></div>
+                              </td>
+                              <td class="dp-num">
+                                <span v-if="a.row.live && activity.cancelling[a.job.id] !== true" class="dp-br">[<a style="color:#b71c1c" v-on:click="cancelJob(a.job)">{{ t('admin.dplugins.act.cancel') }}</a>]</span>
+                                <span v-else-if="a.job.state === 'failed'" class="dp-br">[<a v-on:click="toggleWhy(a.job)">{{ t(activity.open[a.job.id] ? 'admin.dplugins.act.hide' : 'admin.dplugins.act.why') }}</a>]</span>
+                              </td>
+                            </tr>
+                            <tr v-if="a.job.state === 'failed' && activity.open[a.job.id]" :key="a.job.id + '-why'" class="dp-detail">
+                              <td></td>
+                              <td colspan="5">
+                                <code>{{ a.job.error || t('admin.dplugins.act.noReason') }}</code>
+                                <div>{{ t('admin.dplugins.act.facts', { attempts: a.job.attempts, id: a.job.id }) }}<template v-if="hint(a.job)"> {{ hint(a.job) }}</template></div>
+                              </td>
+                            </tr>
+                          </template>
+                        </tbody>
+                      </table>
+                      <p class="dp-sub" style="margin:12px 0 0">{{ t('admin.dplugins.act.footer', { count: dp.status.jobs.retentionDays }) }}</p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`,
+  computed: {
+    userCount: function() {
+      // eslint-disable-next-line no-unused-expressions
+      this.usersTS.ts;
+      return Object.keys(this.users).length;
+    },
+    // The Downloads tab's tiles: the status answer counts live records by
+    // plug-in; the two totals add them up.
+    dlTotals: function() {
+      const by = this.dp.status.downloads || [];
+      return { count: by.reduce((n, s) => n + (Number(s.count) || 0), 0), bytes: by.reduce((n, s) => n + (Number(s.bytes) || 0), 0) };
+    },
+    // The Downloads tab's rows, through the player's own vocabulary
+    // (webapp/alpha/discover-jobs.js downloadRow), newest first as served.
+    dlRows: function() {
+      return this.downloads.list.map((d) => DISCOVERJOBS.downloadRow(d));
+    },
+    liveCount: function() { return this.dp.status.jobs.running + this.dp.status.jobs.queued; },
+    groups: function() {
+      const left = [...this.dp.status.plugins];
+      const out = [];
+      for (const g of DP_GROUPS) {
+        const mine = [];
+        for (let i = left.length - 1; i >= 0; i--) {
+          if (left[i].capabilities.some((c) => g.caps.includes(c))) { mine.unshift(left.splice(i, 1)[0]); }
+        }
+        if (mine.length > 0) { out.push({ id: g.id, plugins: mine }); }
+      }
+      return out;
+    },
+    // "5 of 6 plug-ins on, 1 cannot run": orange while anything that is on
+    // cannot run, grey when nothing is on.
+    headline: function() {
+      const all = this.dp.status.plugins;
+      const on = all.filter((p) => p.enabled).length;
+      const broken = all.filter((p) => p.enabled && !p.available).length;
+      let text = this.t('admin.dplugins.header.on', { on, total: all.length });
+      if (broken > 0) { text += ', ' + this.t('admin.dplugins.header.cannotRun', { count: broken }); }
+      return { text, dot: broken > 0 ? 'warn' : (on === 0 ? 'off' : 'ok') };
+    },
+    uploadlessGranted: function() {
+      // eslint-disable-next-line no-unused-expressions
+      this.usersTS.ts;
+      return Object.keys(this.users).filter((k) => this.users[k].allowDiscoveryJobs === true && this.users[k].allowUpload === false);
+    },
+    // The pass's answer: { prunedJobs, removedStaging }.
+    sweepText: function() {
+      const r = this.sweepResult;
+      if (!r) { return ''; }
+      if (!r.prunedJobs && !r.removedStaging) { return this.t('admin.dplugins.jobs.sweepNothing'); }
+      return this.t('admin.dplugins.jobs.sweepResult', { jobs: r.prunedJobs || 0, staging: r.removedStaging || 0 });
+    },
+    // The Activity rows: a job through the player's own row vocabulary
+    // (webapp/alpha/discover-jobs.js), so an operator and a user describe the
+    // same thing with the same words.
+    shownJobs: function() {
+      const f = this.activity.filter;
+      return this.activity.jobs
+        .filter((j) => f === 'all' || (f === 'live' ? DISCOVERJOBS.isLive(j) : j.state === 'failed'))
+        .map((job) => {
+          const row = DISCOVERJOBS.jobRowState(job);
+          const rec = job.recommendation || {};
+          const sub = row.state === 'failed' ? '' : (row.sub ? (row.sub.key ? this.t(row.sub.key, row.sub.params) : row.sub.text) : '');
+          return {
+            job, row, sub,
+            title: [rec.artist, rec.title].filter(Boolean).join(' — ') || '—',
+            peer: rec.source === 'federation' && rec.peer ? (rec.peer.name || '') : '',
+            word: row.tag ? this.t(row.tag) : job.state,
+            dot: row.iconCls === 'err' ? 'err' : ((row.iconCls === 'on' || row.iconCls === 'ok') ? 'ok' : 'off'),
+          };
+        });
+    },
+  },
+  mounted: function() {
+    this.load();
+    if (this.usersTS.ts === 0) { ADMINDATA.getUsers(); }
+  },
+  beforeDestroy: function() {
+    if (this.pollTimer) { clearTimeout(this.pollTimer); this.pollTimer = null; }
+  },
+  methods: {
+    openModal: function(modalView) {
+      modVM.currentViewModal = modalView;
+      M.Modal.getInstance(document.getElementById('admin-modal')).open();
+    },
+    load: async function() {
+      await ADMINDATA.getDiscoveryPlugins();
+      if (this.tab === 'activity') { await this.loadActivity(); }
+      this.schedulePoll();
+    },
+    // Every 3 s while something is queued or running; every 30 s otherwise,
+    // so a job a user starts later shows up without [Refresh]. Only while
+    // this view is on screen (beforeDestroy clears the timer), and a hidden
+    // browser tab asks nothing.
+    schedulePoll: function() {
+      if (this.pollTimer) { clearTimeout(this.pollTimer); this.pollTimer = null; }
+      const live = this.dp.status && this.liveCount > 0;
+      const watching = this.tab === 'activity' && this.activity.jobs.some((j) => DISCOVERJOBS.isLive(j));
+      this.pollTimer = setTimeout(() => {
+        this.pollTimer = null;
+        if (document.hidden) { this.schedulePoll(); return; }
+        this.load();
+      }, (live || watching) ? 3000 : 30000);
+    },
+    showTab: function(name) {
+      this.tab = name;
+      if (name === 'activity') { this.loadActivity().then(() => this.schedulePoll()); }
+      if (name === 'downloads') { this.load(); this.loadDownloads(); }
+    },
+    loadDownloads: async function() {
+      try {
+        const res = await API.axios({ method: 'GET', url: `${API.url()}/api/v1/discovery/downloads?all=1&limit=200${this.downloads.removed ? '&removed=1' : ''}` });
+        this.downloads.list = res.data.downloads || [];
+      } catch (err) {
+        console.error('failed to load the discovery downloads', err);
+      }
+      this.downloads.loaded = true;
+    },
+    setDownloadsFilter: function(f) {
+      const removed = f === 'history';
+      if (this.downloads.removed === removed) { return; }
+      this.downloads.removed = removed;
+      this.downloads.loaded = false;
+      this.loadDownloads();
+    },
+    // A plug-in's title for a record; the classic Youtube DL route writes
+    // records too and is no plug-in, so it has a name of its own.
+    dlPluginTitle: function(name) {
+      const p = this.dp.status.plugins.find((x) => x.name === name);
+      if (p) { return p.title; }
+      const key = 'admin.dplugins.dl.plugin.' + name;
+      const known = this.t(key);
+      return known === key ? name : known;
+    },
+    // Remove: the file, its library row and the record — for any account.
+    removeDownload: function(row) {
+      const ask = row.username
+        ? this.t('admin.dplugins.dl.removeAsk', { user: row.username, title: row.title })
+        : this.t('admin.dplugins.dl.removeAskNoUser', { title: row.title });
+      iziToast.question({
+        timeout: 20000, close: false, overlayClose: true, overlay: true, displayMode: 'once', zindex: 99999, layout: 2, maxWidth: 600,
+        title: escHtml(ask), message: escHtml(this.t(row.present ? 'admin.dplugins.dl.removeAskSub' : 'admin.dplugins.dl.removeSettle')), position: 'center',
+        buttons: [
+          [`<button>${escHtml(this.t('admin.dplugins.dl.removeConfirm'))}</button>`, async (instance, toast) => {
+            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
+            this.$set(this.downloads.removing, row.id, true);
+            try {
+              await API.axios({ method: 'DELETE', url: `${API.url()}/api/v1/discovery/downloads/${row.id}` });
+              iziToast.success({ title: escHtml(this.t('admin.dplugins.dl.removedToast', { title: row.title })), position: 'topCenter', timeout: 2500 });
+            } catch (err) {
+              const inUse = err.response && err.response.status === 409;
+              iziToast.error({ title: escHtml(inUse ? this.t('admin.dplugins.dl.inUse') : dpErrorText(err, this.t('admin.dplugins.toast.failed'))), position: 'topCenter', timeout: 4000 });
+            }
+            this.$set(this.downloads.removing, row.id, false);
+            await Promise.all([this.loadDownloads(), ADMINDATA.getDiscoveryPlugins()]);
+          }, true],
+          [`<button>${escHtml(this.t('admin.modal.goBack'))}</button>`, (instance, toast) => { instance.hide({ transitionOut: 'fadeOut' }, toast, 'button'); }],
+        ],
+      });
+    },
+    // The external tool a plug-in's probe reported. yt-dlp's version IS its
+    // release date, and a stale one is the usual reason downloads fail, so
+    // past 90 days (the age yt-dlp itself starts warning at) the row says so.
+    // `source` says whose copy answered: mStream's own (fetched and kept
+    // current, or frozen), the server's, or the one the config file names.
+    toolLine: function(p) {
+      const version = p.detail && typeof p.detail.ytdlp === 'string' ? p.detail.ytdlp : null;
+      if (!version) { return null; }
+      const m = /^(\d{4})\.(\d{1,2})\.(\d{1,2})/.exec(version);
+      const days = m ? Math.floor((Date.now() - Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) / 86400000) : null;
+      // The executable it runs — read-only here (discoveryPlugins.youtube.binary in the config file).
+      const binary = typeof p.detail.binary === 'string' && p.detail.binary ? p.detail.binary : null;
+      const source = typeof p.detail.source === 'string' ? p.detail.source : null;
+      let sourceKey = null;
+      if (source === 'managed') { sourceKey = p.detail.autoUpdate === false ? 'managedFrozen' : 'managed'; }
+      else if (source === 'system') { sourceKey = 'system'; }
+      const note = typeof p.detail.note === 'string' && p.detail.note ? p.detail.note : null;
+      return { version, binary, sourceKey, note, old: days !== null && days > 90, months: days === null ? 0 : Math.max(3, Math.round(days / 30)) };
+    },
+    pluginState: function(p) {
+      if (this.busy[p.name] === true) { return { word: 'saving', dot: 'off' }; }
+      if (!p.enabled) { return { word: 'off', dot: 'off' }; }
+      return p.available ? { word: 'on', dot: 'ok' } : { word: 'cannotRun', dot: 'warn' };
+    },
+    pluginTitle: function(name) {
+      const p = this.dp.status.plugins.find((x) => x.name === name);
+      return p ? p.title : name;
+    },
+    toggle: async function(p, ev) {
+      const enabled = ev.target.checked === true;
+      this.$set(this.busy, p.name, true);
+      try {
+        const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/config/discovery-plugins`, data: { name: p.name, enabled } });
+        this.dp.status.plugins = res.data.plugins;
+        iziToast.success({ title: escHtml(this.t(enabled ? 'admin.dplugins.toast.on' : 'admin.dplugins.toast.off', { title: p.title })), position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        ev.target.checked = !enabled;   // the switch springs back
+        iziToast.error({ title: escHtml(this.t('admin.dplugins.toast.switchFailed', { title: p.title })), message: escHtml(dpErrorText(err, '')), position: 'topCenter', timeout: 4000 });
+      } finally {
+        this.$set(this.busy, p.name, false);
+      }
+    },
+    checkAgain: async function(p) {
+      this.$set(this.busy, p.name, true);
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/discovery-plugins/probe`, data: { name: p.name } });
+        await ADMINDATA.getDiscoveryPlugins();
+      } catch (err) {
+        iziToast.error({ title: escHtml(dpErrorText(err, this.t('admin.dplugins.toast.failed'))), position: 'topCenter', timeout: 4000 });
+      } finally {
+        this.$set(this.busy, p.name, false);
+      }
+    },
+    openSettings: function(p) {
+      ADMINDATA.discoveryPlugins.editing = p.name;
+      this.openModal('dp-plugin-settings-modal');
+    },
+    editNumber: function(key) {
+      ADMINDATA.discoveryPlugins.editingNumber = key;
+      this.openModal('dp-edit-number-modal');
+    },
+    setGate: async function(enabledFor) {
+      if (this.dp.status.jobs.enabledFor === enabledFor) { return; }
+      this.gatePending = true;
+      try {
+        const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/config/discovery-jobs`, data: { enabledFor } });
+        this.dp.status.jobs.enabledFor = res.data.discoveryJobs.enabledFor;
+        iziToast.success({ title: escHtml(this.t(enabledFor === 'whitelist' ? 'admin.dplugins.toast.gateWhitelist' : 'admin.dplugins.toast.gateAll')), position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        iziToast.error({ title: escHtml(dpErrorText(err, this.t('admin.dplugins.toast.failed'))), position: 'topCenter', timeout: 4000 });
+        await ADMINDATA.getDiscoveryPlugins();
+      } finally {
+        this.gatePending = false;
+      }
+    },
+    toggleAccess: async function(username, allowDiscoveryJobs) {
+      this.$set(this.grantPending, username, true);
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/users/discovery-jobs-access`, data: { username, allowDiscoveryJobs } });
+        Vue.set(ADMINDATA.users[username], 'allowDiscoveryJobs', allowDiscoveryJobs);
+        ADMINDATA.usersUpdated.ts = Date.now();
+        iziToast.success({ title: escHtml(this.t(allowDiscoveryJobs ? 'admin.dplugins.toast.granted' : 'admin.dplugins.toast.revoked', { user: username })), position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        iziToast.error({ title: escHtml(dpErrorText(err, this.t('admin.dplugins.toast.failed'))), position: 'topCenter', timeout: 4000 });
+        ADMINDATA.getUsers();
+      } finally {
+        this.$set(this.grantPending, username, false);
+      }
+    },
+    sweepNow: async function() {
+      if (this.sweeping) { return; }
+      this.sweeping = true;
+      this.sweepResult = null;
+      try {
+        const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/discovery-jobs/sweep` });
+        this.sweepResult = res.data;
+        await ADMINDATA.getDiscoveryPlugins();
+      } catch (err) {
+        iziToast.error({ title: escHtml(dpErrorText(err, this.t('admin.dplugins.toast.failed'))), position: 'topCenter', timeout: 4000 });
+      } finally {
+        this.sweeping = false;
+      }
+    },
+    loadActivity: async function() {
+      try {
+        const res = await API.axios({ method: 'GET', url: `${API.url()}/api/v1/discovery/plugin-jobs?all=1&limit=100` });
+        this.activity.jobs = res.data.jobs || [];
+      } catch (err) {
+        console.error('failed to load discovery plug-in jobs', err);
+      }
+      this.activity.loaded = true;
+    },
+    filterCount: function(f) {
+      const jobs = this.activity.jobs;
+      if (f === 'all') { return jobs.length; }
+      return jobs.filter((j) => (f === 'live' ? DISCOVERJOBS.isLive(j) : j.state === 'failed')).length;
+    },
+    toggleWhy: function(job) {
+      this.$set(this.activity.open, job.id, !this.activity.open[job.id]);
+    },
+    // One plain sentence for the failures we recognise; the verbatim error is
+    // always shown above it.
+    hint: function(job) {
+      const e = String(job.error || '');
+      const known = [
+        [/not a bot|sign in to confirm/i, 'botCheck'],
+        // What an out-of-date yt-dlp (or one with no JavaScript runtime
+        // beside it) says when YouTube has moved on.
+        [/HTTP Error 403|requested format is not available|nsig|signature extraction|unable to extract|no video formats/i, 'ytdlpStale'],
+        [/nothing matched closely enough|returned no results/i, 'noMatch'],
+        [/\b429\b|transfer limit|daily limit/i, 'peerLimit'],
+        [/unreachable|timed out|ECONNREFUSED|did not answer/i, 'peerUnreachable'],
+        [/uploading disabled|may not upload|uploads are (off|disabled)/i, 'uploadsOff'],
+        [/no library/i, 'noLibrary'],
+      ];
+      const hit = known.find(([re]) => re.test(e));
+      return hit ? this.t('admin.dplugins.act.hint.' + hit[1]) : '';
+    },
+    cancelJob: function(job) {
+      // A server with no accounts has nobody to name.
+      const title = (job.recommendation && job.recommendation.title) || '';
+      const ask = job.username
+        ? this.t('admin.dplugins.act.cancelAsk', { user: job.username, title })
+        : this.t('admin.dplugins.act.cancelAskNoUser', { title });
+      iziToast.question({
+        timeout: 20000, close: false, overlayClose: true, overlay: true, displayMode: 'once', zindex: 99999, layout: 2, maxWidth: 600,
+        title: escHtml(ask), position: 'center',
+        buttons: [
+          [`<button>${escHtml(this.t('admin.dplugins.act.cancelConfirm'))}</button>`, async (instance, toast) => {
+            instance.hide({ transitionOut: 'fadeOut' }, toast, 'button');
+            this.$set(this.activity.cancelling, job.id, true);
+            try {
+              await API.axios({ method: 'POST', url: `${API.url()}/api/v1/discovery/plugin-jobs/${job.id}/cancel` });
+            } catch (err) {
+              // 409 = it finished first; the reload below shows how.
+              if (!(err.response && err.response.status === 409)) {
+                iziToast.error({ title: escHtml(dpErrorText(err, this.t('admin.dplugins.toast.failed'))), position: 'topCenter', timeout: 4000 });
+              }
+            }
+            this.$set(this.activity.cancelling, job.id, false);
+            await this.load();
+            if (this.tab !== 'activity') { await this.loadActivity(); }
+          }, true],
+          [`<button>${escHtml(this.t('admin.modal.goBack'))}</button>`, (instance, toast) => { instance.hide({ transitionOut: 'fadeOut' }, toast, 'button'); }],
+        ],
+      });
+    },
+    bytes: function(n) { return DISCOVERJOBS.fmtBytes(n); },
+    ago: function(ts) {
+      const s = Math.max(0, Math.round((Date.now() - Number(ts)) / 1000));
+      if (s < 60) { return this.t('admin.dplugins.ago.now'); }
+      if (s < 3600) { return this.t('admin.dplugins.ago.min', { count: Math.floor(s / 60) }); }
+      if (s < 86400) { return this.t('admin.dplugins.ago.hour', { count: Math.floor(s / 3600) }); }
+      const d = Math.floor(s / 86400);
+      if (d === 1) { return this.t('admin.dplugins.ago.yesterday'); }
+      if (d < 14) { return this.t('admin.dplugins.ago.day', { count: d }); }
+      return this.t('admin.dplugins.ago.week', { count: Math.floor(d / 7) });
+    },
+  },
 });
 
 const irohView = Vue.component('iroh-view', {
@@ -7879,6 +8923,7 @@ const irohView = Vue.component('iroh-view', {
       try {
         await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/iroh`, data: { enabled: !this.iroh.enabled } });
         await ADMINDATA.getIroh();
+        ADMINDATA.untilBridgeChecked(ADMINDATA.getIroh, this.iroh);
         if (this.iroh.enabled && this.iroh.available === false) {
           iziToast.warning({ title: 'Unavailable', message: 'Iroh has no prebuilt binary for this server’s platform; the tunnel could not start.' });
         }
@@ -7892,6 +8937,7 @@ const irohView = Vue.component('iroh-view', {
       try {
         await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/iroh/rotate-secret`, data: {} });
         await ADMINDATA.getIroh();
+        ADMINDATA.untilBridgeChecked(ADMINDATA.getIroh, this.iroh);
         iziToast.success({ title: 'Rotated', message: 'New secret in effect — previously-shared QR codes no longer work.' });
       } catch (e) {
         iziToast.error({ title: 'Error', message: 'Failed to rotate secret.' });
@@ -7899,7 +8945,7 @@ const irohView = Vue.component('iroh-view', {
       this.rotatePending = false;
     },
   },
-  mounted() { ADMINDATA.getIroh(); },
+  mounted() { ADMINDATA.getIroh().then(() => ADMINDATA.untilBridgeChecked(ADMINDATA.getIroh, this.iroh)); },
   template: `
     <div v-if="irohTS.ts === 0" class="row">
       <svg class="spinner" width="65px" height="65px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
@@ -7920,6 +8966,12 @@ const irohView = Vue.component('iroh-view', {
               </div>
               <div v-if="iroh.available === false" class="card-panel orange lighten-4" style="margin-top:16px">
                 <p><b>Not available on this platform.</b> The Iroh native component has no prebuilt binary for this server’s OS/CPU, so the tunnel can’t run here. Everything else in mStream is unaffected.</p>
+              </div>
+              <div v-if="iroh.bridgeOk === false" class="card-panel orange lighten-4" style="margin-top:16px">
+                <p><b>Tunnel is up but cannot reach the web server:</b> {{ iroh.bridgeError }}. Paired devices will connect, then fail every request.</p>
+              </div>
+              <div v-if="iroh.bridgeVia === 'local-socket'" class="card-panel blue lighten-5" style="margin-top:16px">
+                <p><b>Loopback connections are blocked on this machine</b> (security software or a VPN kill switch resets them), so the tunnel hands requests to the web server over a local socket instead. Paired devices work normally.</p>
               </div>
               <p><b>Keep the code secret.</b> Anyone who scans it can open a tunnel to this server (your normal mStream login still applies on top). Share it only with your own devices, and rotate it if it leaks.</p>
             </div>
@@ -7979,9 +9031,9 @@ const irohView = Vue.component('iroh-view', {
 function _initialViewFromHash() {
   const valid = new Set([
     'folders-view','users-view','db-view','advanced-view','info-view',
-    'transcode-view','federation-view','dlna-view','subsonic-view','iroh-view',
+    'transcode-view','federation-view','dlna-view','iroh-view',
     'torrent-view','logs-view','rpn-view','security-view','backup-view',
-    'lyrics-view','discovery-view',
+    'lyrics-view','discovery-view','discovery-plugins-view',
   ]);
   const raw = (location.hash || '').replace(/^#/, '');
   const name = raw.startsWith('view=') ? raw.slice(5) : raw;
@@ -7999,9 +9051,9 @@ const vm = new Vue({
     'transcode-view': transcodeView,
     'federation-view': federationView,
     'dlna-view': dlnaView,
-    'subsonic-view': subsonicView,
     'iroh-view': irohView,
     'discovery-view': discoveryView,
+    'discovery-plugins-view': discoveryPluginsView,
     'torrent-view': torrentView,
     'logs-view': logsView,
     'rpn-view': rpnView,
@@ -8196,165 +9248,6 @@ const userPasswordView = Vue.component('user-password-view', {
       }
     }
   }
-});
-
-const usersVpathsView = Vue.component('user-vpaths-view', {
-  data() {
-    return {
-      users: ADMINDATA.users,
-      directories: ADMINDATA.folders,
-      currentUser: ADMINDATA.selectedUser,
-      submitPending: false,
-      selectInstance: null
-    };
-  },
-  template: `
-    <form @submit.prevent="updateFolders">
-      <div class="modal-content">
-        <h4>{{ t('admin.modal.changeFolders') }}</h4>
-        <p>{{ t('admin.modal.user') }} <b>{{currentUser.value}}</b></p>
-        <select :disabled="Object.keys(directories).length === 0" id="edit-user-dirs" multiple>
-          <option :selected="users[currentUser.value].vpaths.includes(value)" v-for="(key, value) in directories" :value="value">{{ value }}</option>
-        </select>
-      </div>
-      <div class="modal-footer">
-        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
-        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
-          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
-        </button>
-      </div>
-    </form>`,
-    mounted: function () {
-      this.selectInstance = M.FormSelect.init(document.querySelectorAll("#edit-user-dirs"));
-    },
-    beforeDestroy: function() {
-      this.selectInstance[0].destroy();
-    },
-    methods: {
-      updateFolders: async function() {
-        try {
-          this.submitPending = true;
-
-          await API.axios({
-            method: 'POST',
-            url: `${API.url()}/api/v1/admin/users/vpaths`,
-            data: {
-              username: this.currentUser.value,
-              vpaths: this.selectInstance[0].getSelectedValues()
-            }
-          });
-
-          // update fronted data
-          Vue.set(ADMINDATA.users[this.currentUser.value], 'vpaths', this.selectInstance[0].getSelectedValues());
-    
-          // close & reset the modal
-          M.Modal.getInstance(document.getElementById('admin-modal')).close();
-  
-          iziToast.success({
-            title: t('admin.modal.permissionsUpdated'),
-            position: 'topCenter',
-            timeout: 3500
-          });
-        } catch(err) {
-          iziToast.error({
-            title: t('admin.modal.foldersFailed'),
-            position: 'topCenter',
-            timeout: 3500
-          });
-        }finally {
-          this.submitPending = false;
-        }
-      }
-    }
-});
-
-const userAccessView = Vue.component('user-access-view', {
-  data() {
-    return {
-      users: ADMINDATA.users,
-      currentUser: ADMINDATA.selectedUser,
-      submitPending: false,
-      isAdmin: ADMINDATA.users[ADMINDATA.selectedUser.value].admin,
-      allowMkdir: ADMINDATA.users[ADMINDATA.selectedUser.value].allowMkdir !== false,
-      allowUpload: ADMINDATA.users[ADMINDATA.selectedUser.value].allowUpload !== false,
-      allowServerAudio: ADMINDATA.users[ADMINDATA.selectedUser.value].allowServerAudio !== false
-    };
-  },
-  template: `
-    <form @submit.prevent="updateUser">
-      <div class="modal-content">
-        <h4>{{ t('admin.modal.changeAccess') }}</h4>
-        <p>{{ t('admin.modal.user') }} <b>{{currentUser.value}}</b></p>
-        <div class="pad-checkbox"><label>
-          <input type="checkbox" v-model="isAdmin"/>
-          <span>{{ t('admin.modal.admin') }}</span>
-        </label></div>
-        <div class="pad-checkbox"><label>
-          <input type="checkbox" v-model="allowMkdir"/>
-          <span>{{ t('admin.modal.createFolders') }}</span>
-        </label></div>
-        <div class="pad-checkbox"><label>
-          <input type="checkbox" v-model="allowUpload"/>
-          <span>{{ t('admin.modal.uploadFiles') }}</span>
-        </label></div>
-        <div class="pad-checkbox"><label>
-          <input type="checkbox" v-model="allowServerAudio"/>
-          <span>Allow Server Audio</span>
-        </label></div>
-      </div>
-      <div class="modal-footer">
-        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
-        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
-          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
-        </button>
-      </div>
-    </form>`,
-    methods: {
-      updateUser: async function() {
-        try {
-
-          // TODO: Warn user if they are removing admin status from the last admin user
-            // They will lose all access to the admin panel
-
-          this.submitPending = true;
-
-          await API.axios({
-            method: 'POST',
-            url: `${API.url()}/api/v1/admin/users/access`,
-            data: {
-              username: this.currentUser.value,
-              admin: this.isAdmin,
-              allowMkdir: this.allowMkdir,
-              allowUpload: this.allowUpload,
-              allowServerAudio: this.allowServerAudio
-            }
-          });
-
-          // update fronted data
-          Vue.set(ADMINDATA.users[this.currentUser.value], 'admin', this.isAdmin);
-          Vue.set(ADMINDATA.users[this.currentUser.value], 'allowMkdir', this.allowMkdir);
-          Vue.set(ADMINDATA.users[this.currentUser.value], 'allowUpload', this.allowUpload);
-          Vue.set(ADMINDATA.users[this.currentUser.value], 'allowServerAudio', this.allowServerAudio);
-    
-          // close & reset the modal
-          M.Modal.getInstance(document.getElementById('admin-modal')).close();
-  
-          iziToast.success({
-            title: t('admin.modal.permissionsUpdated'),
-            position: 'topCenter',
-            timeout: 3500
-          });
-        } catch(err) {
-          iziToast.error({
-            title: t('admin.modal.accessFailed'),
-            position: 'topCenter',
-            timeout: 3500
-          });
-        }finally {
-          this.submitPending = false;
-        }
-      }
-    }
 });
 
 const editRequestSizeModal = Vue.component('edit-request-size-modal', {
@@ -9260,6 +10153,67 @@ const editP2pRotationView = Vue.component('edit-p2p-rotation-modal', {
   }
 });
 
+const editP2pSidecarMaxRssView = Vue.component('edit-p2p-sidecar-max-rss-modal', {
+  data() {
+    return {
+      submitPending: false,
+      editValue: P2PSETTINGS.sidecarMaxRssMb
+    };
+  },
+  template: `
+    <form @submit.prevent="updateParam">
+      <div class="modal-content">
+        <h4>Sidecar memory ceiling</h4>
+        <div class="input-field">
+          <input v-model="editValue" id="edit-p2p-sidecar-max-rss" required type="number" min="0" max="100000">
+          <label for="edit-p2p-sidecar-max-rss">Max resident memory (MB)</label>
+          <span class="helper-text">If the p2p-sidecar's memory grows past this, the watchdog restarts it automatically — the mesh reweaves within a minute and downloads are unaffected. Applies from the next health check, no restart needed. 0 turns the watchdog off.</span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  mounted: function () {
+    M.updateTextFields();
+  },
+  methods: {
+    updateParam: async function() {
+      try {
+        this.submitPending = true;
+
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/discovery/p2p/sidecar-max-rss`,
+          data: { sidecarMaxRssMb: Number(this.editValue) }
+        });
+
+        P2PSETTINGS.sidecarMaxRssMb = Number(this.editValue);
+
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+
+        iziToast.success({
+          title: t('admin.settings.updated'),
+          position: 'topCenter',
+          timeout: 3500
+        });
+      } catch(err) {
+        iziToast.error({
+          title: t('admin.modal.updateFailed'),
+          message: escHtml(err.response?.data?.error || ''),
+          position: 'topCenter',
+          timeout: 3500
+        });
+      } finally {
+        this.submitPending = false;
+      }
+    }
+  }
+});
+
 const editP2pIdentityView = Vue.component('edit-p2p-identity-modal', {
   data() {
     return {
@@ -9406,6 +10360,114 @@ const editDiscoveryPerRunView = Vue.component('edit-discovery-per-run-modal', {
           position: 'topCenter',
           timeout: 3500
         });
+      } finally {
+        this.submitPending = false;
+      }
+    }
+  }
+});
+
+// Listening history: how long the per-play log is kept. Live — the next
+// sweep reads it (config.stats.retentionMonths).
+const editStatsRetentionView = Vue.component('edit-stats-retention-modal', {
+  data() {
+    return {
+      submitPending: false,
+      editValue: ADMINDATA.statsParams.retentionMonths ?? 24
+    };
+  },
+  template: `
+    <form @submit.prevent="updateParam">
+      <div class="modal-content">
+        <h4>Keep the listening log for</h4>
+        <div class="input-field">
+          <input v-model="editValue" id="edit-stats-retention" required type="number" min="0" max="1200">
+          <label for="edit-stats-retention">Months</label>
+          <span class="helper-text">Plays older than this are pruned from the per-play log once a day; play counts, hourly totals and the Stats page's long-range charts keep their numbers. 0 keeps every play forever.</span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  mounted: function () {
+    M.updateTextFields();
+  },
+  methods: {
+    updateParam: async function() {
+      try {
+        this.submitPending = true;
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/stats/retention`,
+          data: { retentionMonths: Number(this.editValue) }
+        });
+        ADMINDATA.statsParams.retentionMonths = Number(this.editValue);
+        ADMINDATA.getStatsParams().catch(() => {});
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({ title: t('admin.settings.updated'), position: 'topCenter', timeout: 3500 });
+      } catch(err) {
+        iziToast.error({ title: t('admin.modal.updateFailed'), message: escHtml(err.response?.data?.error || ''), position: 'topCenter', timeout: 3500 });
+      } finally {
+        this.submitPending = false;
+      }
+    }
+  }
+});
+
+// Listening history: when a play counts. Live — the next batch of plays
+// is judged by it (config.stats.playThresholdMs / playThresholdFraction).
+const editStatsThresholdsView = Vue.component('edit-stats-thresholds-modal', {
+  data() {
+    return {
+      submitPending: false,
+      seconds: Math.round((ADMINDATA.statsParams.playThresholdMs ?? 30000) / 1000),
+      percent: Math.round((ADMINDATA.statsParams.playThresholdFraction ?? 0.5) * 100)
+    };
+  },
+  template: `
+    <form @submit.prevent="updateParam">
+      <div class="modal-content">
+        <h4>When a play counts</h4>
+        <p>A play is counted once it has run for this many seconds, <i>or</i> for this share of the track when its length is known — whichever comes first. Shorter plays are still logged, as skips.</p>
+        <div class="input-field">
+          <input v-model="seconds" id="edit-stats-threshold-seconds" required type="number" min="0" max="3600">
+          <label for="edit-stats-threshold-seconds">Seconds played</label>
+        </div>
+        <div class="input-field">
+          <input v-model="percent" id="edit-stats-threshold-percent" required type="number" min="0" max="100">
+          <label for="edit-stats-threshold-percent">Percent of the track</label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  mounted: function () {
+    M.updateTextFields();
+  },
+  methods: {
+    updateParam: async function() {
+      try {
+        this.submitPending = true;
+        const data = { playThresholdMs: Math.round(Number(this.seconds) * 1000), playThresholdFraction: Number(this.percent) / 100 };
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/stats/thresholds`,
+          data
+        });
+        ADMINDATA.statsParams.playThresholdMs = data.playThresholdMs;
+        ADMINDATA.statsParams.playThresholdFraction = data.playThresholdFraction;
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({ title: t('admin.settings.updated'), position: 'topCenter', timeout: 3500 });
+      } catch(err) {
+        iziToast.error({ title: t('admin.modal.updateFailed'), message: escHtml(err.response?.data?.error || ''), position: 'topCenter', timeout: 3500 });
       } finally {
         this.submitPending = false;
       }
@@ -9681,6 +10743,159 @@ const editTranscodeDefaultBitrate = Vue.component('edit-transcode-bitrate-modal'
   }
 });
 
+// Where ffmpeg lives (POST /api/v1/admin/transcode/ffmpeg-directory). A path
+// field plus a small folder browser over the admin file explorer: opening a
+// folder puts it in the field, and a path typed by hand that does not exist
+// yet is created by the server. Applied live, no reboot: the server resolves
+// ffmpeg again from the new folder (a probe, or a download when the folder
+// holds none), and the Transcode card follows that until it settles
+// (ADMINDATA.applyTranscodeParams).
+const editFfmpegDirectoryModal = Vue.component('edit-ffmpeg-directory-modal', {
+  data() {
+    return {
+      directory: ADMINDATA.transcodeParams.ffmpegDirectory || '',
+      browse: { path: null, dirs: [], pending: false },
+      winDrives: ADMINDATA.winDrives,
+      submitPending: false
+    };
+  },
+  template: `
+    <form @submit.prevent="save">
+      <div class="modal-content">
+        <h4>{{ t('admin.transcode.directoryTitle') }}</h4>
+        <p>{{ t('admin.transcode.directoryHelp') }}</p>
+        <div class="input-field">
+          <input v-model="directory" id="edit-ffmpeg-directory" required type="text">
+          <label for="edit-ffmpeg-directory">{{ t('admin.transcode.directoryLabel') }}</label>
+        </div>
+        <div style="border: 1px solid #e0e0e0; border-radius: 2px;">
+          <div style="padding: 6px 10px; background: #f5f5f5; border-bottom: 1px solid #e0e0e0; font-size: 0.85em; color: #616161; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <select v-if="winDrives.length > 0" @change="open($event.target.value)" class="browser-default"
+              style="width: auto; height: 26px; font-size: 12px; padding: 0 4px; display: inline-block;">
+              <option v-for="value in winDrives" :selected="browse.path && browse.path.startsWith(value)" :value="value">{{ value }}</option>
+            </select>
+            <span style="font-family: monospace; word-break: break-all; min-width: 0;">{{ browse.path }}</span>
+            <span style="margin-left: auto; white-space: nowrap;">
+              [<a v-on:click="open(browse.path, '..')">{{ t('admin.fileExplorer.back') }}</a>]
+              [<a v-on:click="open('~')">{{ t('admin.fileExplorer.home') }}</a>]
+            </span>
+          </div>
+          <div style="height: 200px; overflow-y: auto;">
+            <div v-if="browse.path === null || browse.pending" style="padding: 20px; text-align: center;">
+              <svg class="spinner" width="32px" height="32px" viewBox="0 0 66 66" xmlns="http://www.w3.org/2000/svg"><circle class="spinner-path" fill="none" stroke-width="6" stroke-linecap="round" cx="33" cy="33" r="30"></circle></svg>
+            </div>
+            <template v-else>
+              <div v-for="dir in browse.dirs" :key="dir.name" v-on:click="open(browse.path, dir.name)"
+                style="padding: 6px 10px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid #f0f0f0; cursor: pointer; font-size: 0.9em;">
+                <svg width="18" height="15" viewBox="0 0 48 48" style="flex-shrink: 0;"><path fill="#FFA000" d="M38 12H22l-4-4H8c-2.2 0-4 1.8-4 4v24c0 2.2 1.8 4 4 4h31c1.7 0 3-1.3 3-3V16c0-2.2-1.8-4-4-4z"/><path fill="#FFCA28" d="M42.2 18H15.3c-1.9 0-3.6 1.4-3.9 3.3L8 40h31.7c1.9 0 3.6-1.4 3.9-3.3l2.5-14c.5-2.4-1.4-4.7-3.9-4.7z"/></svg>
+                <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" :title="dir.name">{{ dir.name }}</span>
+              </div>
+              <div v-if="browse.dirs.length === 0" style="padding: 10px; color: #9e9e9e; font-size: 0.85em;">{{ t('admin.transcode.noSubfolders') }}</div>
+            </template>
+          </div>
+        </div>
+        <blockquote>{{ t('admin.transcode.directoryNote') }}</blockquote>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.modal.update') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  mounted: async function () {
+    M.updateTextFields();
+    // Start the browser in the configured folder; one that is not there
+    // (yet) starts it at home. The field keeps the configured path either way.
+    try {
+      await this.load(this.directory || '~');
+    } catch (_err) {
+      try { await this.load('~'); } catch (err) { this.browseFailed(err); }
+    }
+  },
+  methods: {
+    load: async function (dir, joinDir) {
+      this.browse.pending = true;
+      try {
+        const data = { directory: dir };
+        if (joinDir) { data.joinDirectory = joinDir; }
+        const res = await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/file-explorer`,
+          data
+        });
+        this.browse.path = res.data.path;
+        this.browse.dirs = res.data.directories;
+        return res.data.path;
+      } finally {
+        this.browse.pending = false;
+      }
+    },
+    // Navigating is choosing: the folder opened goes into the field.
+    open: async function (dir, joinDir) {
+      try {
+        this.directory = await this.load(dir, joinDir);
+        this.$nextTick(() => { M.updateTextFields(); });
+      } catch (err) {
+        this.browseFailed(err);
+      }
+    },
+    browseFailed: function (err) {
+      iziToast.error({
+        title: t('admin.fileExplorer.contentsFailed'),
+        message: escHtml(err.response?.data?.error || ''),
+        position: 'topCenter',
+        timeout: 3500
+      });
+    },
+    save: async function () {
+      this.submitPending = true;
+      try {
+        const res = await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/transcode/ffmpeg-directory`,
+          data: { ffmpegDirectory: this.directory }
+        });
+        ADMINDATA.applyTranscodeParams(res.data);
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        if (res.data.changed === false) {
+          iziToast.info({ title: t('admin.transcode.alreadyInUse'), position: 'topCenter', timeout: 3500 });
+          return;
+        }
+        iziToast.success({
+          title: t('admin.settings.updated'),
+          message: res.data.resolving === true ? escHtml(t('admin.transcode.resolving')) : '',
+          position: 'topCenter',
+          timeout: 3500
+        });
+        // Then what came of it, once the server has settled: a download into
+        // an empty folder can fail, and the card alone would only say false.
+        ADMINDATA.whenTranscodeSettles((state) => {
+          const folder = escHtml(state.ffmpegDirectory);
+          if (state.downloaded !== true) {
+            iziToast.error({ title: t('admin.transcode.noFfmpeg'), message: t('admin.transcode.noFfmpegDetail', { folder }), position: 'topCenter', timeout: 10000 });
+          } else if (state.ffmpegSource === 'system' || ffmpegStandsIn(state)) {
+            iziToast.warning({ title: t('admin.transcode.notFromFolder'), message: t('admin.transcode.notFromFolderDetail', { folder, binary: escHtml(state.ffmpegPath) }), position: 'topCenter', timeout: 10000 });
+          } else {
+            iziToast.success({ title: t('admin.transcode.ffmpegReady'), message: escHtml(state.ffmpegPath), position: 'topCenter', timeout: 4000 });
+          }
+        });
+      } catch (err) {
+        // The server says what is wrong with the path (not absolute, not a
+        // folder, cannot be created).
+        iziToast.error({
+          title: t('admin.modal.updateFailed'),
+          message: escHtml(err.response?.data?.error || ''),
+          position: 'topCenter',
+          timeout: 6000
+        });
+      } finally {
+        this.submitPending = false;
+      }
+    }
+  }
+});
+
 const lastFMModal = Vue.component('lastfm-modal', {
   data() {
     return {
@@ -9808,6 +11023,8 @@ const federationEditLimitsModal = Vue.component('federation-edit-limits-modal', 
       streamKbps: k.stream_kbps || 0,
       dailyMb: k.daily_mb || 0,
       maxStreams: k.max_streams || 0,
+      // V77: may the other server copy files into its own library with this key?
+      allowCopies: k.allow_copies !== 0,
       // Tri-state, so saving limit tweaks can't silently restart an expiry
       // clock: '' = leave expiry as it is, 0 = never, N = N days from now.
       expireDays: '',
@@ -9840,6 +11057,12 @@ const federationEditLimitsModal = Vue.component('federation-edit-limits-modal', 
             <label for="fed-edit-streams" class="active">Max streams</label>
           </div>
         </div>
+        <p style="margin:12px 0 4px">
+          <label>
+            <input type="checkbox" class="filled-in" v-model="allowCopies"/>
+            <span><b>Allow copies</b> — the other server may copy songs, albums and artists into its own library with this key ("Add to your collection"). Playback is never affected; the caps above still apply to copies.</span>
+          </label>
+        </p>
         <p style="margin:8px 0 4px"><b>Expiry</b> <span :style="{color: target.expired ? '#c62828' : '#777'}" style="font-size:0.85em">— currently: {{ currentExpiry }}</span></p>
         <div class="row" style="margin-bottom:0">
           <div class="input-field col s6">
@@ -9863,6 +11086,7 @@ const federationEditLimitsModal = Vue.component('federation-edit-limits-modal', 
           streamKbps: Number(this.streamKbps) || 0,
           dailyMb: Number(this.dailyMb) || 0,
           maxStreams: Number(this.maxStreams) || 0,
+          allowCopies: this.allowCopies !== false,
         };
         if (String(this.expireDays).trim() !== '') {
           const days = Number(this.expireDays) || 0;
@@ -9880,6 +11104,182 @@ const federationEditLimitsModal = Vue.component('federation-edit-limits-modal', 
         iziToast.error({ title: 'Failed to update the limits', position: 'topCenter', timeout: 3500 });
       } finally {
         this.submitPending = false;
+      }
+    },
+  },
+});
+
+// Accept modal for a federation request: the New Ticket modal reshaped
+// around a known counterparty — accepting IS minting, plus one decision
+// about their offer. Nothing is pre-checked (they initiated; the operator
+// chooses deliberately, unlike compose where we pre-check our own offer).
+// Row context rides ADMINDATA.federationRequestTarget, same pattern as the
+// edit-limits modal above.
+const federationRequestAcceptModal = Vue.component('federation-request-accept-modal', {
+  data() {
+    const d = ADMINDATA.federationParams.limitDefaults || { streamKbps: 8000, dailyMb: 2048, maxStreams: 3 };
+    return {
+      r: ADMINDATA.federationRequestTarget.row || {},
+      directories: ADMINDATA.folders,
+      selected: [],
+      streamKbps: d.streamKbps,
+      dailyMb: d.dailyMb,
+      maxStreams: d.maxStreams,
+      expireDays: 0,
+      acceptTheirOffer: true,
+      submitPending: false,
+    };
+  },
+  computed: {
+    peerFp() { return String(this.r.peer_endpoint_id || '').slice(0, 12) + '…'; },
+    theirOffer() { return Array.isArray(this.r.offered_libraries) ? this.r.offered_libraries : []; },
+  },
+  template: `
+    <form @submit.prevent="accept">
+      <div class="modal-content">
+        <h4>Accept — share libraries with {{ r.peer_name || '(unnamed server)' }}</h4>
+        <p style="margin:0 0 6px;font-family:monospace;font-size:0.8em;color:#757575">{{ peerFp }}</p>
+        <p v-if="r.message" style="font-size:0.9em;color:#616161;background:#f5f5f5;padding:8px 10px;border-radius:3px">“{{ r.message }}”</p>
+        <p style="margin:14px 0 4px"><b>Libraries they can read:</b></p>
+        <p v-for="(cfg, vpath) in directories" :key="vpath" style="margin:4px 0">
+          <label><input type="checkbox" v-model="selected" :value="vpath"/><span>{{ vpath }}</span></label>
+        </p>
+        <p style="margin:16px 0 4px"><b>Bandwidth limits</b> <span style="color:#777;font-size:0.85em">— 0 means unlimited</span></p>
+        <div class="row" style="margin-bottom:0">
+          <div class="input-field col s3">
+            <input id="fedreq-limit-kbps" type="number" min="0" v-model.number="streamKbps"/>
+            <label for="fedreq-limit-kbps" class="active">Stream rate (kbps)</label>
+          </div>
+          <div class="input-field col s3">
+            <input id="fedreq-limit-daily" type="number" min="0" v-model.number="dailyMb"/>
+            <label for="fedreq-limit-daily" class="active">Daily quota (MB)</label>
+          </div>
+          <div class="input-field col s3">
+            <input id="fedreq-limit-streams" type="number" min="0" v-model.number="maxStreams"/>
+            <label for="fedreq-limit-streams" class="active">Max streams</label>
+          </div>
+          <div class="input-field col s3">
+            <input id="fedreq-limit-expire" type="number" min="0" v-model.number="expireDays"/>
+            <label for="fedreq-limit-expire" class="active">Expires (days)</label>
+          </div>
+        </div>
+        <p v-if="theirOffer.length" style="margin:14px 0 4px">
+          <label><input type="checkbox" v-model="acceptTheirOffer"/><span>Add their libraries too (<b>{{ theirOffer.join(', ') }}</b>) when they share back</span></label>
+        </p>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect btn-flat">Cancel</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending || selected.length === 0">
+          {{ submitPending ? 'Accepting…' : 'Accept & Send Ticket' }}
+        </button>
+      </div>
+    </form>`,
+  methods: {
+    accept: async function() {
+      this.submitPending = true;
+      try {
+        const data = {
+          vpaths: this.selected,
+          streamKbps: Number(this.streamKbps) || 0,
+          dailyMb: Number(this.dailyMb) || 0,
+          maxStreams: Number(this.maxStreams) || 0,
+          acceptTheirOffer: this.acceptTheirOffer === true,
+        };
+        const days = Number(this.expireDays) || 0;
+        if (days > 0) { data.expiresAt = new Date(Date.now() + days * 86400000).toISOString(); }
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/federation/requests/${this.r.id}/accept`,
+          data,
+        });
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({
+          title: 'Accepted',
+          message: 'Your ticket is on its way' + (this.acceptTheirOffer && this.theirOffer.length ? ' — their share-back will appear under Peers.' : '.'),
+          position: 'topCenter', timeout: 4000,
+        });
+      } catch (err) {
+        // 404/409 usually means the request was withdrawn or already
+        // handled meanwhile — the refetch below makes the table tell the truth.
+        iziToast.error({
+          title: 'Could not accept',
+          message: escHtml(err.response?.data?.error || 'The request may have been withdrawn.'),
+          position: 'topCenter', timeout: 4500,
+        });
+      } finally {
+        this.submitPending = false;
+        ADMINDATA.getFederationRequests();
+        ADMINDATA.getFederationKeys(); // accepting mints a key
+      }
+    },
+  },
+});
+
+// Compose modal: ask a discovered server to federate. Reached from the
+// catalog's "Federate…" action; peer context rides federationComposeTarget.
+// Every library is pre-checked (mutual-by-default with offer-at-compose);
+// unchecking all is a one-way ask. No credentials move at this step.
+const federationRequestComposeModal = Vue.component('federation-request-compose-modal', {
+  data() {
+    return {
+      p: ADMINDATA.federationComposeTarget.peer || {},
+      directories: ADMINDATA.folders,
+      selected: Object.keys(ADMINDATA.folders),
+      message: '',
+      submitPending: false,
+    };
+  },
+  computed: {
+    peerLabel() { return this.p.name || (String(this.p.from || '').slice(0, 12) + '…'); },
+  },
+  template: `
+    <form @submit.prevent="send">
+      <div class="modal-content">
+        <h4>Ask {{ peerLabel }} to federate</h4>
+        <p style="font-size:0.9em;color:#616161;margin:0 0 14px">Sends a request over the discovery network. <b>No access is exchanged now</b> — they see your name, message, and offer, and libraries are only shared if they accept.</p>
+        <div class="input-field">
+          <textarea id="fedreq-compose-msg" class="materialize-textarea" v-model="message" maxlength="500" placeholder="Message (optional)"></textarea>
+          <div style="text-align:right;font-size:0.75em;color:#9e9e9e">{{ message.length }} / 500</div>
+        </div>
+        <p style="margin:8px 0 4px"><b>Libraries you'll share back if they accept:</b></p>
+        <p v-for="(cfg, vpath) in directories" :key="vpath" style="margin:4px 0">
+          <label><input type="checkbox" v-model="selected" :value="vpath"/><span>{{ vpath }}</span></label>
+        </p>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect btn-flat">Cancel</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending">
+          {{ submitPending ? 'Sending…' : 'Send Request' }}
+        </button>
+      </div>
+    </form>`,
+  methods: {
+    send: async function() {
+      this.submitPending = true;
+      try {
+        const data = { endpointId: this.p.from, offerVpaths: this.selected };
+        if (this.message.trim()) { data.message = this.message.trim(); }
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/federation/requests`,
+          data,
+        });
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({
+          title: 'Request sent',
+          message: `${escHtml(this.peerLabel)} will see it when they're online — track it on the Federation tab.`,
+          position: 'topCenter', timeout: 4000,
+        });
+      } catch (err) {
+        // Covers the duplicate guard (409 "already …") and federation-off.
+        iziToast.error({
+          title: 'Could not send the request',
+          message: escHtml(err.response?.data?.error || 'Unknown error'),
+          position: 'topCenter', timeout: 4500,
+        });
+      } finally {
+        this.submitPending = false;
+        ADMINDATA.getFederationRequests();
       }
     },
   },
@@ -10049,6 +11449,59 @@ const editAlbumArtServicesModal = Vue.component('edit-album-art-services-modal',
           data: { albumArtServices: this.services }
         });
         Vue.set(ADMINDATA.dbParams, 'albumArtServices', this.services.slice());
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({ title: t('admin.settings.updated'), position: 'topCenter', timeout: 3500 });
+      } catch(err) {
+        iziToast.error({ title: t('admin.settings.failed'), position: 'topCenter', timeout: 3500 });
+      } finally {
+        this.submitPending = false;
+      }
+    }
+  }
+});
+
+// V73: artist names the scanners never split (scanOptions.artistSplitExceptions).
+// One name per line; saved as an ordered, de-duplicated array. Live setting
+// (next scan) — no reboot.
+const editArtistSplitExceptionsModal = Vue.component('edit-artist-split-exceptions-modal', {
+  data() {
+    return {
+      submitPending: false,
+      text: (ADMINDATA.dbParams.artistSplitExceptions || []).join('\n')
+    };
+  },
+  template: `
+    <form @submit.prevent="updateExceptions">
+      <div class="modal-content">
+        <h4>{{ t('admin.modal.artistSplitExceptions') }}</h4>
+        <p>{{ t('admin.modal.artistSplitExceptionsHint') }}</p>
+        <div class="input-field">
+          <textarea v-model="text" id="edit-artist-split-exceptions" class="materialize-textarea" rows="6"></textarea>
+          <label for="edit-artist-split-exceptions">{{ t('admin.modal.artistSplitExceptionsLabel') }}</label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending">
+          {{ submitPending ? t('admin.modal.updating') : t('admin.modal.update') }}
+        </button>
+      </div>
+    </form>`,
+  mounted: function () {
+    M.updateTextFields();
+    M.textareaAutoResize(document.getElementById('edit-artist-split-exceptions'));
+  },
+  methods: {
+    updateExceptions: async function() {
+      try {
+        this.submitPending = true;
+        const list = [...new Set(this.text.split(/\r?\n/).map((v) => v.trim()).filter(Boolean))];
+        await API.axios({
+          method: 'POST',
+          url: `${API.url()}/api/v1/admin/db/params/artist-split-exceptions`,
+          data: { artistSplitExceptions: list }
+        });
+        Vue.set(ADMINDATA.dbParams, 'artistSplitExceptions', list);
         M.Modal.getInstance(document.getElementById('admin-modal')).close();
         iziToast.success({ title: t('admin.settings.updated'), position: 'topCenter', timeout: 3500 });
       } catch(err) {
@@ -10443,29 +11896,202 @@ const backupEditModal = Vue.component('backup-edit-modal', {
   },
 });
 
+// ── Discovery Plugins · modals ────────────────────────────────────────────
+// [settings] on a plug-in row: one generic form over the config keys the
+// server says are editable (`adminSettings`), drawn per DP_FIELDS. Saving is
+// live and re-probes, so a plug-in that could not run flips to "on" behind the
+// modal. Test (where a field has one) is a dry run of the availability probe
+// against the values in the form — nothing is saved by it.
+const dpPluginSettingsModal = Vue.component('dp-plugin-settings-modal', {
+  data() {
+    const store = ADMINDATA.discoveryPlugins;
+    const plugin = ((store.status && store.status.plugins) || []).find((p) => p.name === store.editing)
+      || { name: '', title: '', adminSettings: [], config: {} };
+    const values = {};
+    for (const k of plugin.adminSettings) { values[k] = plugin.config[k] === null || plugin.config[k] === undefined ? '' : plugin.config[k]; }
+    return { plugin, values, errors: {}, general: '', submitPending: false };
+  },
+  template: `
+    <form @submit.prevent="save">
+      <div class="modal-content">
+        <h4>{{ t('admin.dplugins.settingsTitle', { title: plugin.title }) }}</h4>
+        <div v-for="key in plugin.adminSettings" :key="key" class="dp-field">
+          <label :for="'dp-set-' + key">{{ label(key) }}</label>
+          <div class="dp-field-row">
+            <select v-if="def(key).kind === 'select'" :id="'dp-set-' + key" class="browser-default dp-select" v-model="values[key]">
+              <option v-for="o in def(key).options" :key="o" :value="o">{{ optionLabel(key, o) }}</option>
+            </select>
+            <input v-else :id="'dp-set-' + key" class="dp-input" :class="{ 'dp-input-mono': def(key).mono, 'dp-input-narrow': def(key).narrow || def(key).kind === 'number', invalid: !!errors[key] }"
+                   :type="def(key).kind === 'number' ? 'number' : 'text'" :min="def(key).min" :max="def(key).max" :maxlength="def(key).maxlength"
+                   v-model="values[key]" v-on:input="touched(key)" autocomplete="off" spellcheck="false">
+            <span v-if="def(key).unit" class="dp-unit">{{ def(key).unit }}</span>
+          </div>
+          <div v-if="errors[key]" class="dp-help dp-help-err">{{ errors[key] }}</div>
+          <div v-else-if="help(key)" class="dp-help">{{ help(key) }}</div>
+        </div>
+        <div v-if="general" class="dp-help dp-help-err">{{ general }}</div>
+        <div v-if="note" class="dp-callout">{{ note }}</div>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.dplugins.save') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  computed: {
+    note: function() {
+      const key = 'admin.dplugins.field.' + this.plugin.name + '.note';
+      const text = this.t(key);
+      return text === key ? '' : text;
+    },
+  },
+  methods: {
+    def: function(key) {
+      return (DP_FIELDS[this.plugin.name] && DP_FIELDS[this.plugin.name][key]) || { kind: 'text' };
+    },
+    // A field's label and help come from the locale when it has them; a key
+    // nobody has described yet falls back to its own name.
+    label: function(key) {
+      const k = 'admin.dplugins.field.' + this.plugin.name + '.' + key;
+      const text = this.t(k);
+      return text === k ? key : text;
+    },
+    help: function(key) {
+      const k = 'admin.dplugins.field.' + this.plugin.name + '.' + key + 'Help';
+      const text = this.t(k);
+      return text === k ? '' : text;
+    },
+    optionLabel: function(key, option) {
+      const k = 'admin.dplugins.field.' + this.plugin.name + '.' + key + 'Option.' + option;
+      const text = this.t(k);
+      return text === k ? option : text;
+    },
+    touched: function(key) {
+      this.$delete(this.errors, key);
+      this.general = '';
+    },
+    payload: function() {
+      const out = {};
+      for (const key of this.plugin.adminSettings) {
+        const d = this.def(key);
+        let v = this.values[key];
+        if (d.kind === 'number') { v = Number(v); } else { v = String(v === null || v === undefined ? '' : v).trim(); if (d.upper) { v = v.toUpperCase(); } }
+        out[key] = v;
+      }
+      return out;
+    },
+    // "<field>: <why>" from the server goes under that field.
+    showRefusal: function(err) {
+      const msg = dpErrorText(err, this.t('admin.dplugins.toast.failed'));
+      const m = /^([A-Za-z0-9_.-]+):\s+(.*)$/.exec(msg);
+      if (m && this.plugin.adminSettings.includes(m[1])) { this.$set(this.errors, m[1], m[2]); } else { this.general = msg; }
+    },
+    save: async function() {
+      this.submitPending = true;
+      this.errors = {};
+      this.general = '';
+      try {
+        const res = await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/config/discovery-plugins`, data: { name: this.plugin.name, settings: this.payload() } });
+        ADMINDATA.discoveryPlugins.status.plugins = res.data.plugins;
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({ title: escHtml(this.t('admin.dplugins.toast.saved', { title: this.plugin.title })), position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        this.showRefusal(err);
+      } finally {
+        this.submitPending = false;
+      }
+    },
+  },
+});
+
+// The two numbers on the Jobs tab share one modal.
+const DP_NUMBERS = {
+  maxConcurrent: { min: 1, max: 16, step: 1, value: (s) => s.jobs.maxConcurrent },
+  maxQueuedPerUser: { min: 1, max: 500, step: 1, value: (s) => s.jobs.maxQueuedPerUser },
+  maxFolderSongs: { min: 1, max: 100000, step: 1, unit: 'songs', value: (s) => s.jobs.maxFolderSongs },
+  retentionDays: { min: 1, max: 3650, step: 1, unit: 'days', value: (s) => s.jobs.retentionDays },
+};
+
+const dpEditNumberModal = Vue.component('dp-edit-number-modal', {
+  data() {
+    const store = ADMINDATA.discoveryPlugins;
+    const key = store.editingNumber;
+    const def = DP_NUMBERS[key] || DP_NUMBERS.maxConcurrent;
+    const raw = store.status ? def.value(store.status) : 0;
+    return { key, def, value: def.gb ? Math.round((raw / 1024) * 100) / 100 : raw, error: '', submitPending: false };
+  },
+  template: `
+    <form @submit.prevent="save">
+      <div class="modal-content">
+        <h4>{{ t('admin.dplugins.num.' + key + '.title') }}</h4>
+        <div class="dp-field">
+          <label for="dp-edit-number">{{ t('admin.dplugins.num.' + key + '.label') }}</label>
+          <div class="dp-field-row">
+            <input id="dp-edit-number" class="dp-input dp-input-narrow" :class="{ invalid: !!error }" type="number" :min="def.min" :max="def.max" :step="def.step" required v-model="value" v-on:input="error = ''">
+            <span v-if="def.unit" class="dp-unit">{{ t('admin.dplugins.unit.' + def.unit) }}</span>
+          </div>
+          <div v-if="error" class="dp-help dp-help-err">{{ error }}</div>
+          <div v-else class="dp-help">{{ t('admin.dplugins.num.' + key + '.help') }}</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a href="#!" class="modal-close waves-effect waves-green btn-flat">{{ t('admin.modal.goBack') }}</a>
+        <button class="btn green waves-effect waves-light" type="submit" :disabled="submitPending === true">
+          {{ submitPending === false ? t('admin.dplugins.save') : t('admin.modal.updating') }}
+        </button>
+      </div>
+    </form>`,
+  methods: {
+    save: async function() {
+      const n = Number(this.value);
+      if (!Number.isFinite(n) || n < this.def.min || n > this.def.max || (!this.def.gb && !Number.isInteger(n))) {
+        this.error = this.t('admin.dplugins.num.range', { min: this.def.min, max: this.def.max });
+        return;
+      }
+      this.submitPending = true;
+      try {
+        await API.axios({ method: 'POST', url: `${API.url()}/api/v1/admin/config/discovery-jobs`, data: { [this.key]: this.def.gb ? Math.round(n * 1024) : n } });
+        await ADMINDATA.getDiscoveryPlugins();
+        M.Modal.getInstance(document.getElementById('admin-modal')).close();
+        iziToast.success({ title: escHtml(this.t('admin.dplugins.toast.numberSaved')), position: 'topCenter', timeout: 2500 });
+      } catch (err) {
+        this.error = dpErrorText(err, this.t('admin.dplugins.toast.failed'));
+      } finally {
+        this.submitPending = false;
+      }
+    },
+  },
+});
+
 const modVM = new Vue({
   el: '#dynamic-modal',
   components: {
     'user-password-modal': userPasswordView,
-    'user-vpaths-modal': usersVpathsView,
-    'user-access-modal': userAccessView,
     'file-explorer-modal': fileExplorerModal,
     'edit-port-modal': editPortModal,
     'edit-request-size-modal': editRequestSizeModal,
     'edit-address-modal': editAddressModal,
     'edit-scan-interval-modal': editScanIntervalView,
+    'edit-stats-retention-modal': editStatsRetentionView,
+    'edit-stats-thresholds-modal': editStatsThresholdsView,
     'edit-boot-scan-delay-modal': editBootScanView,
     'edit-select-codec-modal': editTranscodeCodecModal,
     'edit-transcode-bitrate-modal': editTranscodeDefaultBitrate,
+    'edit-ffmpeg-directory-modal': editFfmpegDirectoryModal,
     'edit-ssl-modal': editSslModal,
     'lastfm-modal': lastFMModal,
     'federation-new-ticket-modal': federationNewTicketModal,
     'federation-edit-limits-modal': federationEditLimitsModal,
+    'federation-request-accept-modal': federationRequestAcceptModal,
+    'federation-request-compose-modal': federationRequestComposeModal,
     'edit-rust-player-port-modal': editRustPlayerPortModal,
     'edit-album-art-services-modal': editAlbumArtServicesModal,
     'edit-log-buffer-size-modal': editLogBufferSizeModal,
     'backup-history-modal': backupHistoryModal,
     'backup-edit-modal': backupEditModal,
+    'dp-plugin-settings-modal': dpPluginSettingsModal,
+    'dp-edit-number-modal': dpEditNumberModal,
     'null-modal': nullModal
   },
   data: {

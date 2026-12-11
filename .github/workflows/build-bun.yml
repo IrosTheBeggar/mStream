@@ -26,6 +26,10 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/build-bun.yml'
+      # The zig toolchain pins and the floor checker feed the Linux gnu
+      # legs' iroh binding build and their glibc-floor assertion.
+      - '.github/actions/setup-zigbuild/**'
+      - 'scripts/check-glibc-floor.sh'
       # Launcher source changes must run the integrated bundle smokes BEFORE
       # merge (the launcher step below builds them fresh for such PRs) — the
       # binary-commit workflow's own gate is only compile + --autostart=status.
@@ -52,6 +56,18 @@ on:
         options: [test-signing, release-signing]
         default: test-signing
 
+env:
+  # The Linux gnu bundles' glibc floor: what build-rust-parser.yml links
+  # the scanner against and what the iroh binding step below links the
+  # binding against (cargo-zigbuild `--target <triple>.<version>`); the
+  # server binary itself (Bun's baseline build) runs on 2.17. Asserted on
+  # the staged bundles, declared to deb/rpm, checked against install.sh's
+  # copy by the installer-contract job, stated in docs/install.md.
+  GLIBC_FLOOR: '2.28'
+  # glibc 2.28 exactly, where the linux-x64 bundle smoke runs (pinned by
+  # digest; the same image build-rust-parser.yml self-tests in).
+  FLOOR_IMAGE: debian:10-slim@sha256:bb3dc79fddbca7e8903248ab916bb775c96ec61014b3d02b4f06043b604726dc
+
 jobs:
   # ── The installers' contract with the manifest, checked on every PR. ─────
   # The real manifest step only runs on tag builds, and install.sh parses the
@@ -69,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v6
 
@@ -78,6 +94,10 @@ jobs:
         run: |
           set -euo pipefail
           sh -n install.sh
+          # One floor: install.sh refuses hosts below it, naming the number;
+          # the build legs assert the bundles honour the same one.
+          grep -q "^GLIBC_FLOOR=$GLIBC_FLOOR\$" install.sh \
+            || { echo "::error::install.sh's GLIBC_FLOOR is not $GLIBC_FLOOR (this workflow's) — move them together"; exit 1; }
           mkdir -p rel
           # A fake bundle: the folder shape the installers expect, with a
           # mstream-server that answers -V (the post-install proof) and a
@@ -107,6 +127,19 @@ jobs:
           cp rel/mStream-9.9.9-win-x64.zip rel/mStream-9.9.9-beta.1-win-x64.zip
           if sh scripts/release-manifest.sh 9.9.9 rel 2>/dev/null; then echo "::error::generator accepted a prerelease-named zip for 9.9.9"; exit 1; fi
           rm rel/mStream-9.9.9-beta.1-win-x64.zip
+          # Native-installer entries (the updater verifies setup.exe/.pkg by
+          # these hashes) — exercised HERE, not first on tag day: allowlist,
+          # extra same-shape lines, and wrong-version refusal. The e2e
+          # installs below then run against a manifest that carries them,
+          # proving the scripts' name-anchored greps really ignore extras.
+          printf 'i' > rel/mStream-9.9.9-win-x64-setup.exe
+          printf 'p' > rel/mStream-9.9.9-darwin-x64.pkg
+          printf 'p' > rel/mStream-9.9.9-darwin-arm64.pkg
+          sh scripts/release-manifest.sh 9.9.9 rel
+          node -e "const m=JSON.parse(require('fs').readFileSync('rel/manifest.json','utf8')); const names=m.assets.map(a=>a.file); if(m.assets.length!==10){console.error('want 10 assets with installers, got',m.assets.length);process.exit(1)}; for(const n of ['mStream-9.9.9-win-x64-setup.exe','mStream-9.9.9-darwin-x64.pkg','mStream-9.9.9-darwin-arm64.pkg']) if(!names.includes(n)){console.error('manifest missing',n);process.exit(1)}; console.log('manifest ok with installers:', m.assets.length, 'assets')"
+          printf 'x' > rel/mStream-8.8.8-win-x64-setup.exe
+          if sh scripts/release-manifest.sh 9.9.9 rel 2>/dev/null; then echo "::error::generator accepted a wrong-version installer"; exit 1; fi
+          rm rel/mStream-8.8.8-win-x64-setup.exe
           sh scripts/release-manifest.sh 9.9.9 rel
 
       - name: Serve the fake release
@@ -124,6 +157,14 @@ jobs:
           export MSTREAM_RELEASE_BASE=http://127.0.0.1:8765
           export MSTREAM_INSTALL_DIR="$RUNNER_TEMP/app" MSTREAM_BIN_DIR="$RUNNER_TEMP/bin"
           export MSTREAM_NO_DESKTOP=1
+          # A host below the glibc floor (getconf stands in for an old libc)
+          # is refused BEFORE any download on a first install, with the floor
+          # in the message; nothing is installed.
+          mkdir -p "$RUNNER_TEMP/oldlibc"
+          printf '#!/bin/sh\necho "glibc 2.26"\n' > "$RUNNER_TEMP/oldlibc/getconf"; chmod +x "$RUNNER_TEMP/oldlibc/getconf"
+          if PATH="$RUNNER_TEMP/oldlibc:$PATH" sh install.sh > floor.log 2>&1; then echo "::error::installed on a host below the glibc floor"; cat floor.log; exit 1; fi
+          grep -q "glibc is 2.26, but the linux-x64 bundle needs glibc $GLIBC_FLOOR" floor.log
+          [ ! -e "$RUNNER_TEMP/app/current" ]
           sh install.sh | tee out.log
           grep -q "mstream-server 9.9.9 runs" out.log
           [ "$(readlink "$RUNNER_TEMP/app/current")" = "$RUNNER_TEMP/app/mStream-9.9.9-linux-x64" ]
@@ -136,12 +177,36 @@ jobs:
           sh install.sh > rerun.log 2>&1
           grep -q "already installed" rerun.log
           [ -f "$RUNNER_TEMP/app/mStream-9.9.9-linux-x64/STATE" ]
+          # ...while an EXISTING install on such a host (the updater's
+          # scheduled re-run) goes ahead with a warning: the old server ran
+          # there, the new one will too.
+          PATH="$RUNNER_TEMP/oldlibc:$PATH" sh install.sh > floor2.log 2>&1
+          grep -q "warning: this machine's glibc is 2.26" floor2.log
+          grep -q "already installed" floor2.log
           # tampered manifest must refuse
           sed -i 's/"sha256": "[0-9a-f]*"/"sha256": "0000000000000000000000000000000000000000000000000000000000000000"/' rel/manifest.json
           if MSTREAM_FORCE=1 sh install.sh >/dev/null 2>&1; then echo "::error::installed despite bad hash"; exit 1; fi
-          # uninstall removes what was installed and nothing else
+          # a bundle whose binary cannot exec here must never take over
+          # `current`: probe-before-flip refuses, exits nonzero, keeps the
+          # working install (the in-app updater treats that exit as a failed
+          # stage instead of arming a landmine for the next restart)
+          bb="mStream-9.9.10-linux-x64"
+          # sweep BEFORE creating the new bundle dir: the glob covers the
+          # fake installer files too, and rm -f refuses directories
+          rm -f rel/mStream-* rel/manifest.json
+          mkdir -p "rel/$bb"
+          printf '#!/bin/sh\nexit 1\n' > "rel/$bb/mstream-server"; chmod +x "rel/$bb/mstream-server"
+          echo broken > "rel/$bb/README.txt"
+          (cd rel && python3 -m zipfile -c "$bb.zip" "$bb" && rm -rf "$bb")
+          sh scripts/release-manifest.sh 9.9.10 rel
+          if sh install.sh > broken.log 2>&1; then echo "::error::installed a bundle that cannot exec"; exit 1; fi
+          grep -q "does not run on this system" broken.log
+          [ "$(readlink "$RUNNER_TEMP/app/current")" = "$RUNNER_TEMP/app/mStream-9.9.9-linux-x64" ]
+          # uninstall removes what was installed and nothing else. The
+          # uninstall path exits before any feed fetch, so the (now 9.9.10-
+          # only) rel dir needs no rebuilding; checkout restores install.sh
+          # from the tamper-test's sed.
           git checkout -- . 2>/dev/null || true
-          sh scripts/release-manifest.sh 9.9.9 rel
           MSTREAM_UNINSTALL=1 sh install.sh | tee un.log
           [ ! -e "$RUNNER_TEMP/app" ] && [ ! -e "$RUNNER_TEMP/bin/mstream-server" ]
           grep -q "left in place" un.log
@@ -172,12 +237,183 @@ jobs:
           $env:MSTREAM_FORCE = '1'
           try { & .\install.ps1 *>&1 | Out-Null; throw "installed despite bad hash" } catch { if ("$_" -notmatch 'sha256 mismatch') { throw } }
           $env:MSTREAM_FORCE = $null
+          # a bundle whose binary cannot exec must never take over `current`:
+          # probe-before-flip refuses (throws, nonzero exit) and keeps the
+          # working install. The fake 9.9.9 exe is already non-executable,
+          # which is exactly the probe-failure shape; only the presence of a
+          # working-or-first-install current decides advisory vs refusal.
+          $bb = 'mStream-9.9.10-win-x64'
+          Remove-Item rel\mStream-*, rel\manifest.json -Force
+          # zip from INSIDE rel so entries carry no rel\ prefix
+          Push-Location rel
+          New-Item -ItemType Directory -Force $bb | Out-Null
+          Set-Content "$bb\mstream-server.exe" 'broken'
+          Set-Content "$bb\README.txt" 'broken'
+          python3 -m zipfile -c "$bb.zip" $bb
+          Remove-Item -Recurse -Force $bb
+          Pop-Location
+          # bash, not sh: git-bash's bash.exe is on the runner PATH for pwsh
+          bash scripts/release-manifest.sh 9.9.10 rel
+          try { & .\install.ps1 *>&1 | Out-Null; throw "installed a bundle that cannot exec" } catch { if ("$_" -notmatch 'does not run on this system') { throw } }
+          $j2 = Get-Item "$env:RUNNER_TEMP\app\current" -Force
+          if (($j2.Target | Select-Object -First 1) -notmatch 'mStream-9\.9\.9-win-x64$') { throw "current moved off 9.9.9: $($j2.Target)" }
+          # the DEEP probe: a bundle that EXECS (-V answers, so the shallow
+          # probe passes) but reports it would not BOOT must be refused on
+          # the "boot-probe:" sentinel with current untouched. Needs a real
+          # exe — rustc is preinstalled on the runner; stderr to a file, not
+          # 2>&1 (under EAP=Stop native stderr becomes a terminating error).
+          $pb = 'mStream-9.9.11-win-x64'
+          Set-Content stub.rs 'fn main(){let a=std::env::args().nth(1);if a.as_deref()==Some("-V"){println!("9.9.11");return;}if a.as_deref()==Some("--boot-probe"){println!("boot-probe: FAIL simulated boot regression");std::process::exit(1);}}'
+          rustc -O --crate-name probestub stub.rs -o probe-stub.exe 2>rustc.err
+          if ($LASTEXITCODE -ne 0) { Get-Content rustc.err; throw "rustc stub build failed" }
+          Push-Location rel
+          New-Item -ItemType Directory -Force $pb | Out-Null
+          Copy-Item ..\probe-stub.exe "$pb\mstream-server.exe"
+          Set-Content "$pb\README.txt" 'probe'
+          python3 -m zipfile -c "$pb.zip" $pb
+          Remove-Item -Recurse -Force $pb
+          Pop-Location
+          Remove-Item rel\mStream-*.zip -Exclude "$pb.zip" -Force
+          Remove-Item rel\manifest.json -Force
+          bash scripts/release-manifest.sh 9.9.11 rel
+          try { & .\install.ps1 *>&1 | Out-Null; throw "installed a bundle that cannot boot" } catch { if ("$_" -notmatch 'would not BOOT') { throw } }
+          $j3 = Get-Item "$env:RUNNER_TEMP\app\current" -Force
+          if (($j3.Target | Select-Object -First 1) -notmatch 'mStream-9\.9\.9-win-x64$') { throw "current moved off 9.9.9 after probe refusal: $($j3.Target)" }
+          # relaunch arming: with a LAUNCHER this script owns running the
+          # old version, a fresh install must arm update-status.json for the
+          # tray to consume (never kill anything itself). Real exe required
+          # (a stopped/fake one skips the block silently); rustc again.
+          Set-Content idle.rs 'fn main(){loop{std::thread::sleep(std::time::Duration::from_secs(9));}}'
+          rustc -O --crate-name idlestub idle.rs -o "$env:RUNNER_TEMP\app\mStream-9.9.9-win-x64\mStream.exe" 2>rustc2.err
+          if ($LASTEXITCODE -ne 0) { Get-Content rustc2.err; throw "idle stub build failed" }
+          $stub = Start-Process -FilePath "$env:RUNNER_TEMP\app\mStream-9.9.9-win-x64\mStream.exe" -PassThru
+          Start-Sleep -Seconds 1
+          if ($stub.HasExited) { throw "seeded launcher stub is not running - the arming test would be vacuous" }
+          # The upgrade bundle's server must PASS -V and the deep probe, or
+          # the pre-flip refusals (correctly) fire before arming can happen.
+          Set-Content ok.rs 'fn main(){let a=std::env::args().nth(1);if a.as_deref()==Some("-V"){println!("9.9.12");return;}if a.as_deref()==Some("--boot-probe"){println!("boot-probe: ok");return;}}'
+          rustc -O --crate-name okstub ok.rs -o ok-server.exe 2>rustc3.err
+          if ($LASTEXITCODE -ne 0) { Get-Content rustc3.err; throw "ok stub build failed" }
+          $pb2 = 'mStream-9.9.12-win-x64'
+          Remove-Item rel\mStream-*.zip, rel\manifest.json -Force
+          Push-Location rel
+          New-Item -ItemType Directory -Force $pb2 | Out-Null
+          Copy-Item ..\ok-server.exe "$pb2\mstream-server.exe"
+          Set-Content "$pb2\README.txt" 'fake'
+          python3 -m zipfile -c "$pb2.zip" $pb2
+          Remove-Item -Recurse -Force $pb2
+          Pop-Location
+          bash scripts/release-manifest.sh 9.9.12 rel
+          $armOut = & .\install.ps1 *>&1 | Out-String
+          if ($armOut -notmatch 'restarts into 9\.9\.12 within a minute') { throw "arming note missing: $armOut" }
+          $armDoc = Get-Content "$env:LOCALAPPDATA\mStream\update-status.json" -Raw | ConvertFrom-Json
+          if (-not $armDoc.applyRequested -or $armDoc.stagedVersion -ne '9.9.12') { throw "status file not armed: $($armDoc | ConvertTo-Json -Compress)" }
+          Stop-Process -Id $stub.Id -Force
+          Start-Sleep -Seconds 1
           # uninstall
           $env:MSTREAM_UNINSTALL = '1'
           & .\install.ps1 *>&1 | Tee-Object -Variable un
           if (Test-Path "$env:RUNNER_TEMP\app") { throw "app root survived uninstall" }
           if (($un | Out-String) -notmatch 'left in place') { throw "no data-home note" }
           Write-Host "install.ps1 contract OK"
+          # The runner appends `exit $LASTEXITCODE` to pwsh steps, and the
+          # deep-probe stub's --boot-probe exit 1 is the last NATIVE exit
+          # code set (script invocations and cmdlets never reset it) — so a
+          # fully-passing run would end red. Every check above is a throw;
+          # reaching here IS the pass.
+          exit 0
+
+      # The darwin-only paths: ~/Applications copy + sibling ownership marker,
+      # login-item re-pointing through the RIGHT launcher, and the
+      # refresh-while-running rules. Self-contained: rebuilds the fake darwin
+      # bundle with an instrumented launcher stub (records which binary ran
+      # --autostart=enable, writes the same one-line plist the auto-launch
+      # crate writes) and a server stub, then walks fresh install -> enabled
+      # upgrade -> running upgrade -> idle upgrade -> uninstall. HOME is
+      # redirected so the runner's real ~/Applications is never touched.
+      - name: install.sh end to end (macos)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
+          export MSTREAM_STUB_DIR="$RUNNER_TEMP/stub"; mkdir -p "$MSTREAM_STUB_DIR"
+          export MSTREAM_RELEASE_BASE=http://127.0.0.1:8765
+          DKEY="darwin-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')"
+          DEST="$HOME/Applications/mStream.app"
+          ROOT="$HOME/Library/Application Support/mStream/app"
+          cat > "$RUNNER_TEMP/stub-launcher" <<'STUB'
+          #!/bin/sh
+          d="$MSTREAM_STUB_DIR"
+          case "$1" in
+            --autostart=status) cat "$d/state" 2>/dev/null || echo disabled ;;
+            --autostart=enable)
+              echo enabled > "$d/state"
+              printf '%s\n' "$0" >> "$d/enable-calls"
+              printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>mStream</string><key>ProgramArguments</key><array><string>%s</string><string>--autostarted</string></array><key>RunAtLoad</key><true/></dict></plist>' "$0" > "$HOME/Library/LaunchAgents/mStream.plist"
+              ;;
+            --autostart=disable) echo disabled > "$d/state"; rm -f "$HOME/Library/LaunchAgents/mStream.plist" ;;
+          esac
+          exit 0
+          STUB
+          mkrel() {
+            rm -f rel/mStream-* rel/manifest.json
+            b="mStream-$1-$DKEY"; mkdir -p "rel/$b/mStream.app/Contents/MacOS"
+            printf '%s\n' "$1" > "rel/$b/mStream.app/Contents/VERSION"
+            printf '#!/bin/sh\n[ "$1" = -V ] && echo %s\nexit 0\n' "$1" > "rel/$b/mStream.app/Contents/MacOS/mstream-server"
+            cp "$RUNNER_TEMP/stub-launcher" "rel/$b/mStream.app/Contents/MacOS/mStream"
+            chmod +x "rel/$b/mStream.app/Contents/MacOS/mstream-server" "rel/$b/mStream.app/Contents/MacOS/mStream"
+            echo "fake bundle" > "rel/$b/README.txt"
+            (cd rel && python3 -m zipfile -c "$b.zip" "$b" && rm -rf "$b")
+            sh scripts/release-manifest.sh "$1" rel >/dev/null
+          }
+          # A: fresh install - copy, sibling marker, untouched login item
+          mkrel 9.9.9
+          sh install.sh > a.log 2>&1 || { cat a.log; exit 1; }
+          [ "$(readlink "$ROOT/current")" = "$ROOT/mStream-9.9.9-$DKEY" ]
+          [ "$(cat "$DEST/Contents/VERSION")" = 9.9.9 ]
+          [ "$(head -1 "$HOME/Applications/.mstream-installer")" = 9.9.9 ]
+          [ ! -f "$MSTREAM_STUB_DIR/enable-calls" ]
+          # B: with the login item enabled, an upgrade re-points it - and the
+          # enable must run through the ~/APPLICATIONS launcher (the stable
+          # path), not $ROOT/current: the sibling-marker ownership check.
+          "$DEST/Contents/MacOS/mStream" --autostart=enable
+          : > "$MSTREAM_STUB_DIR/enable-calls"
+          mkrel 9.9.10
+          sh install.sh > b.log 2>&1 || { cat b.log; exit 1; }
+          grep -q "login item re-pointed at 9.9.10" b.log
+          [ "$(tail -1 "$MSTREAM_STUB_DIR/enable-calls")" = "$DEST/Contents/MacOS/mStream" ]
+          [ "$(head -1 "$HOME/Applications/.mstream-installer")" = 9.9.10 ]
+          # C: upgrade while mStream runs from ~/Applications - the old tree
+          # is moved aside INTACT (a live process reads webapp/sidecars from
+          # it), never rm -rf'd; the running-instance note is printed.
+          bash -c "exec -a '$DEST/Contents/MacOS/mstream-server' sleep 600" &
+          HANG=$!
+          sleep 1
+          pgrep -f "^$DEST/" >/dev/null
+          mkrel 9.9.11
+          sh install.sh > c.log 2>&1 || { cat c.log; exit 1; }
+          [ "$(cat "$DEST/Contents/VERSION")" = 9.9.11 ]
+          [ "$(ls -d "$DEST".old.* | wc -l | tr -d ' ')" = 1 ]
+          olddir=$(ls -d "$DEST".old.*)
+          [ "$(cat "$olddir/Contents/VERSION")" = 9.9.10 ]
+          [ -x "$olddir/Contents/MacOS/mstream-server" ]
+          kill -0 "$HANG"
+          grep -q "currently running from" c.log
+          # D: once idle, the next upgrade sweeps the aside
+          kill "$HANG"; wait "$HANG" 2>/dev/null || true
+          mkrel 9.9.12
+          sh install.sh > d.log 2>&1 || { cat d.log; exit 1; }
+          [ "$(cat "$DEST/Contents/VERSION")" = 9.9.12 ]
+          if ls -d "$DEST".old.* 2>/dev/null; then echo "::error::stale aside survived an idle upgrade"; exit 1; fi
+          # E: uninstall removes copy, marker, login item, root - keeps data
+          MSTREAM_UNINSTALL=1 sh install.sh > e.log 2>&1 || { cat e.log; exit 1; }
+          [ ! -e "$ROOT" ] && [ ! -e "$DEST" ]
+          [ ! -e "$HOME/Applications/.mstream-installer" ]
+          [ ! -e "$HOME/Library/LaunchAgents/mStream.plist" ]
+          grep -q "left in place" e.log
+          echo "install.sh darwin contract OK"
 
   build:
     name: ${{ matrix.key }}
@@ -214,7 +450,43 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: latest
+          # Pinned: this IS the runtime embedded in every shipped binary, so
+          # `latest` made releases float onto whatever Bun shipped that week:
+          # every tag from v6.22.0 (2026-08-20) on embedded 1.4.0 — the first
+          # release of Bun's Rust rewrite — the day it landed, sight unseen,
+          # and rebuilding a tag could embed a different runtime than the
+          # tag's first build. Bump deliberately: a PR editing this file runs
+          # the full matrix + smokes as the validation. Keep test.yml's pin
+          # in step (its supervision bun legs assert behavior the shipped
+          # binaries rely on). 1.4.0 is the first release with the
+          # #36936/#36938 Windows socket-inheritance fixes the smoke
+          # tolerances below reference; 1.4.1 (2026-09-04) is the rewrite's
+          # first patch release (202 fixes, among them 1.4.0 regressions in
+          # node:http server/socket lifecycle and the darwin-arm64
+          # `--compile` codesign failure on macOS 27, oven-sh/bun#39764);
+          # 1.4.2 (2026-09-05) is a small follow-up (11 fixes: worker_threads
+          # 'online' event order, a JavaScriptCore upgrade, memory fixes —
+          # nothing in networking, spawn or `--compile`). 1.4.3 (2026-10-10)
+          # and 1.4.4 (2026-10-22) are large: TLS certificate-name hardening
+          # (CVE-2026-48618), node:http lifecycle fixes, node:http responses
+          # over 16 KiB sent in one write, far lower idle-server CPU, node:fs
+          # opening with O_CLOEXEC, SQLite 3.53.4. Changes we had to check:
+          # a second listen() on a LISTENING server now throws
+          # ERR_SERVER_ALREADY_LISTEN (re-listening after an EADDRINUSE
+          # 'error', as serveIt and kept-listener.js do, still works);
+          # bun:sqlite's exec() now throws for a failing statement anywhere in
+          # a batch, not only the last (node:sqlite parity); `ws` now runs on
+          # Bun's native WebSocket, where an 'error' with no listener throws
+          # (remote.js listens on the server and on every connection).
+          # Validated locally 2026-10-30 before pinning: the socket-inheritance
+          # probe re-listens on attempt 1 (regular and baseline builds),
+          # node:http bodies either side of 16 KiB arrive whole, the bun legs
+          # of the reboot-keeps-*, supervision, bun:sqlite and autodj suites
+          # pass, and a win-x64 bundle built with the pre-fetched baseline
+          # runtime passes this file's smoke steps (1), (1b) and (3)-(6),
+          # streams, Range-serves and transcodes, outlives a malformed
+          # WebSocket frame, and completes a discovery pass.
+          bun-version: 1.4.4
 
       - name: Install production dependencies
         run: npm ci --omit=dev
@@ -231,7 +503,21 @@ jobs:
         run: |
           $V = (bun --version).Trim()
           Write-Host "bun $V - pre-fetching bun-windows-x64-baseline runtime"
-          Invoke-WebRequest "https://github.com/oven-sh/bun/releases/download/bun-v$V/bun-windows-x64-baseline.zip" -OutFile baseline.zip
+          $rel = "https://github.com/oven-sh/bun/releases/download/bun-v$V"
+          Invoke-WebRequest "$rel/bun-windows-x64-baseline.zip" -OutFile baseline.zip
+          # This runtime is EMBEDDED into the shipped mstream-server.exe —
+          # previously the only input reaching a release PE with no hash
+          # check. Verify against the Bun release's own SHASUMS256.txt: not
+          # a committed pin (that belongs with a pinned Bun version), but it
+          # binds the bytes to the release they claim to come from and fails
+          # a truncated or substituted download loudly.
+          Invoke-WebRequest "$rel/SHASUMS256.txt" -OutFile shasums.txt
+          $want = (Select-String -Path shasums.txt -Pattern 'bun-windows-x64-baseline\.zip$' |
+            ForEach-Object { ($_.Line -split '\s+')[0] } | Select-Object -First 1)
+          if (-not $want) { throw 'SHASUMS256.txt has no entry for bun-windows-x64-baseline.zip' }
+          $got = (Get-FileHash -Algorithm SHA256 baseline.zip).Hash.ToLower()
+          if ($got -ne $want.ToLower()) { throw "baseline runtime sha256 mismatch: expected $want, got $got" }
+          Write-Host "baseline runtime sha256 verified ($got)"
           Expand-Archive baseline.zip -DestinationPath baseline-rt -Force
           $exe = (Get-ChildItem -Recurse baseline-rt -Filter bun.exe | Select-Object -First 1).FullName
           if (-not $exe) { throw 'bun.exe not found in the baseline runtime archive' }
@@ -262,7 +548,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install --prefix scripts --no-save --no-audit --no-fund --ignore-scripts resedit@3.0.2 pe-library@2.0.1
+          npm install --prefix scripts --no-save --no-audit --no-fund --ignore-scripts resedit@3.1.0 pe-library@2.0.1
           node -e '
             const want = require("./package-lock.json").packages;
             const got = require("./scripts/node_modules/.package-lock.json").packages;
@@ -395,7 +681,7 @@ jobs:
           echo "LAUNCHER_REBUILT=1" >> "$GITHUB_ENV"
 
       # ── Sidecar provenance (tags) ─────────────────────────────────────────
-      # bin/rust-parser/* and bin/rust-server-audio/* are CI-committed and
+      # bin/rust-parser/* is CI-committed and
       # staged verbatim into EVERY bundle. Like the launcher, a tag must prove
       # they were built from THIS tag's source: their workflows write a stamp
       # (the source tree hash, from the trigger sha) next to the binaries —
@@ -423,11 +709,145 @@ jobs:
           }
           check bin/rust-parser/.source-tree       rust-parser       build-rust-parser
           check bin/rust-parser/.source-tree-musl  rust-parser       build-rust-parser-musl
-          check bin/rust-server-audio/.source-tree rust-server-audio build-rust-server-audio
+          # (mstream-player and the p2p sidecar need no stamp: the bundler
+          # verifies their fetched bytes against sha256 pins per build.)
           [ "$fail" = 0 ]
+
+      # ── iroh native binding built from source ────────────────────────────
+      # @number0/iroh publishes no darwin-x64 platform package (upstream's
+      # macOS CI is Apple-silicon only; x86_64-apple-darwin is not in its napi
+      # target list), so stageIroh() in build-bun.mjs had nothing to fetch for
+      # that leg and every Intel-Mac bundle shipped with Quick Connect dead.
+      # The linux-x64 / linux-arm64 prebuilts exist but are linked on a glibc
+      # 2.34 image: on Debian 11, Ubuntu 20.04 or RHEL 8 hosts the .node
+      # fails to dlopen and Quick Connect was just as dead (mStream#1101's
+      # host), with napi-rs's generic "npm has a bug" error in the log.
+      # Build the crate upstream publishes (iroh-js, at the tag pinned in
+      # bin/iroh/iroh-ffi-pin.json) right here — the arm64 Mac runner
+      # cross-compiles for x86_64-apple-darwin the way the launcher step
+      # above cross-builds the launcher; the Linux legs link with
+      # cargo-zigbuild against GLIBC_FLOOR — and pre-place it where
+      # stageIroh() looks first. The Rosetta smoke (darwin-x64) and the
+      # floor-container smoke (linux-x64) below assert the shipped server
+      # dlopens it; linux-arm64 cannot run here and gets the floor assert.
+      #
+      # Cache: non-tag runs restore the .node by pin-file hash (a cold build
+      # is ~5 min on a runner; the pin only moves with an @number0/iroh bump,
+      # the zig pins with a toolchain bump). Tag builds never touch the cache
+      # — the shipped binding is always compiled from the pinned commit on
+      # the release run itself.
+      - name: Set up cargo-zigbuild (Linux gnu legs)
+        if: matrix.key == 'linux-x64' || matrix.key == 'linux-arm64'
+        uses: ./.github/actions/setup-zigbuild
+
+      - name: Restore cached iroh .node (source-built legs, non-tag)
+        if: (matrix.key == 'darwin-x64' || matrix.key == 'linux-x64' || matrix.key == 'linux-arm64') && github.ref_type != 'tag'
+        uses: actions/cache@v4
+        with:
+          path: bin/iroh/*.node
+          key: iroh-node-${{ matrix.key }}-${{ hashFiles('bin/iroh/iroh-ffi-pin.json', '.github/actions/setup-zigbuild/requirements.txt') }}-v2
+
+      - name: Build iroh native binding from source (${{ matrix.key }})
+        if: matrix.key == 'darwin-x64' || matrix.key == 'linux-x64' || matrix.key == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PIN=bin/iroh/iroh-ffi-pin.json
+          pin() { node -pe "require('./$PIN')$1"; }
+          KEY='${{ matrix.key }}'
+          NAPI=$(pin ".builds['$KEY'].napi")
+          TARGET=$(pin ".builds['$KEY'].target")
+          OUT="bin/iroh/iroh.$NAPI.node"
+          if [ -f "$OUT" ]; then
+            echo "restored from cache: $OUT ($(file -b "$OUT"))"
+            exit 0
+          fi
+          REPO=$(pin .repo); TAG=$(pin .tag); COMMIT=$(pin .commit); CRATE=$(pin .crate)
+          # The JS half (index.js, from the lockfile) and the native half
+          # built here must be one release.
+          LOCKVER=$(node -pe "require('./package-lock.json').packages['node_modules/@number0/iroh'].version")
+          [ "$TAG" = "v$LOCKVER" ] || { echo "::error::$PIN pins $TAG but package-lock.json installs @number0/iroh $LOCKVER — bump the pin with the dependency (bin/iroh/README.md)"; exit 1; }
+          SRC="$RUNNER_TEMP/iroh-ffi"
+          rm -rf "$SRC"
+          git clone -q --depth 1 --branch "$TAG" "https://github.com/$REPO.git" "$SRC"
+          HAVE=$(git -C "$SRC" rev-parse HEAD)
+          [ "$HAVE" = "$COMMIT" ] || { echo "::error::$REPO tag $TAG is commit $HAVE but $PIN pins $COMMIT — the tag moved; re-verify upstream before re-pinning"; exit 1; }
+          rustup target add "$TARGET"
+          mkdir -p bin/iroh
+          # --locked: upstream's own Cargo.lock decides every transitive crate.
+          case "$KEY" in
+            darwin-*)
+              MDT=$(pin ".builds['$KEY'].macosxDeploymentTarget")
+              MACOSX_DEPLOYMENT_TARGET="$MDT" cargo build --release --locked \
+                --target "$TARGET" -p "$CRATE" --manifest-path "$SRC/Cargo.toml"
+              LIB="$SRC/target/$TARGET/release/lib${CRATE}.dylib"
+              strip -x "$LIB"
+              cp "$LIB" "$OUT"
+              file -b "$OUT" | grep -q 'x86_64' || { echo "::error::$OUT is not an x86_64 Mach-O: $(file -b "$OUT")"; exit 1; }
+              ;;
+            linux-*)
+              # Linked against glibc $GLIBC_FLOOR whatever this runner has;
+              # stripped through cargo (binutils' strip can't do arm64 here).
+              CARGO_PROFILE_RELEASE_STRIP=symbols cargo zigbuild --release --locked \
+                --target "$TARGET.$GLIBC_FLOOR" -p "$CRATE" --manifest-path "$SRC/Cargo.toml"
+              cp "$SRC/target/$TARGET/release/lib${CRATE}.so" "$OUT"
+              scripts/check-glibc-floor.sh "$GLIBC_FLOOR" "$OUT"
+              ;;
+          esac
+          echo "built $OUT from $REPO@$TAG ($COMMIT): $(file -b "$OUT")"
 
       - name: Build + bundle (${{ matrix.key }})
         run: bun scripts/build-bun.mjs --target=${{ matrix.key }} --bundle
+
+      # ── glibc floor of the Linux gnu bundles ─────────────────────────────
+      # What this repo links — the server (Bun's baseline build, 2.17), the
+      # scanner (build-rust-parser.yml) and the iroh binding (above) — must
+      # sit at or under GLIBC_FLOOR, or a host between the floor and the
+      # binary's need gets exactly the silent degrade this guards against: a
+      # scanner that cannot exec and a Quick Connect that never loads. The
+      # sidecars other repos build (p2p-sidecar, mstream-player) and the GTK
+      # launcher are reported, not gated — docs/install.md carries theirs.
+      - name: Assert the glibc floor (Linux gnu bundle)
+        if: matrix.key == 'linux-x64' || matrix.key == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          D=$(ls -d dist/stage/mStream-*-${{ matrix.key }})
+          A=${{ matrix.key == 'linux-x64' && 'x64' || 'arm64' }}
+          scripts/check-glibc-floor.sh "$GLIBC_FLOOR" "$D/mstream-server" "$D/bin/iroh/iroh.linux-$A-gnu.node"
+          # The scanner is CI-committed from master (build-rust-parser.yml),
+          # so a PR leg stages whatever master carries: gated on tags — a
+          # release must not ship one above the floor — and a warning before
+          # that; the workflow relinks the set on its next master push.
+          if ! scripts/check-glibc-floor.sh "$GLIBC_FLOOR" "$D/bin/rust-parser/rust-parser-linux-$A"; then
+            [ "${{ github.ref_type }}" != "tag" ] || exit 1
+            echo "::warning::the committed rust-parser-linux-$A is above the glibc floor — build-rust-parser.yml relinks it on the next master push; a tag build fails here"
+          fi
+          echo "not gated (other repos / desktop only):"
+          scripts/check-glibc-floor.sh --report "$D"/bin/p2p-sidecar/p2p-sidecar-* "$D"/bin/mstream-player/mstream-player-* "$D/mstream-desktop" || true
+
+      # The bundle on the floor itself: debian:10 is glibc 2.28, the runner
+      # is far newer and proves nothing about it. The server must run, dlopen
+      # the binding (IROH_OK) and the scanner must answer its probe there.
+      - name: Smoke the bundle on the floor glibc (linux-x64)
+        if: matrix.key == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          D=$(ls -d dist/stage/mStream-*-linux-x64)
+          run() { docker run --rm -v "$PWD/$D:/b:ro" "$FLOOR_IMAGE" "$@"; }
+          echo "server $(run /b/mstream-server -V) in $FLOOR_IMAGE"
+          OUT=$(run /b/mstream-server --mstream-worker=iroh-selftest '{}' 2>&1) || { echo "$OUT"; echo "::error::the linux-x64 server did not run the iroh self-test on glibc $GLIBC_FLOOR"; exit 1; }
+          echo "$OUT" | grep -q IROH_OK || { echo "$OUT"; echo "::error::the linux-x64 server did not load bin/iroh/iroh.linux-x64-gnu.node on glibc $GLIBC_FLOOR — Quick Connect would ship dead on Debian 10 / Ubuntu 20.04 / RHEL 8 hosts"; exit 1; }
+          echo "OK: the iroh binding loaded on glibc $GLIBC_FLOOR"
+          # The committed scanner: gated on tags, a warning on PRs (see the
+          # floor assert above for why).
+          if GEN=$(run /b/bin/rust-parser/rust-parser-linux-x64 --hash-generation 2>/dev/null); then
+            echo "OK: the scanner answered --hash-generation $GEN on glibc $GLIBC_FLOOR"
+          else
+            [ "${{ github.ref_type }}" != "tag" ] || { echo "::error::the linux-x64 rust-parser cannot run on glibc $GLIBC_FLOOR"; exit 1; }
+            echo "::warning::the committed rust-parser-linux-x64 does not run on glibc $GLIBC_FLOOR (it predates the floor; see the floor assert above)"
+          fi
 
       # ── Windows VersionInfo contract (win-x64) ──────────────────────────
       # Every PE the zip ships must carry the same ProductName / version /
@@ -443,16 +863,78 @@ jobs:
       # doesn't know fails the build: no binary may ship blank — and later
       # unsigned — by omission.
       #
-      # rust-server-audio is stamped here but exercised by no other smoke
+      # mstream-player is stamped here but exercised by no other smoke
       # (server-playback is opt-in), so prove the stamped exe still LOADS
-      # AND RUNS: start it and either see it serve /status, or see it get
-      # as far as its own audio-device probe. The runner has no sound
-      # device, so on CI it panics at startup with "Failed to open audio
-      # output device: NoDevice" — that is Rust code executing past main(),
-      # i.e. the PE loader accepted the re-laid-out file, which is the only
-      # thing the stamp could have broken. Anything else (won't start, no
-      # output, a different failure) fails. rust-parser and the launcher run
-      # stamped/baked in the smoke steps below.
+      # AND RUNS: start it and either see it serve /status, or see it fail
+      # its eager audio-device open. The runner has no sound device, so on
+      # CI serve mode exits with "could not initialize audio output" — that
+      # is Rust code executing past main(), i.e. the PE loader accepted the
+      # re-laid-out file, which is the only thing the stamp could have
+      # broken. Anything else (won't start, no output, a different failure)
+      # fails. rust-parser and the launcher run stamped/baked in the smoke
+      # steps below.
+      # The updater stages new versions by running the installer script
+      # embedded in its own bundle — a bundle that ships without one can
+      # never self-update, and nothing at runtime would say why. Assert it
+      # per leg, like the sidecar/launcher/iroh assets already are.
+      - name: Assert the embedded installer script shipped
+        shell: bash
+        run: |
+          D=$(ls -d dist/stage/mStream-*-${{ matrix.key }})
+          case "${{ matrix.key }}" in
+            win-x64) test -f "$D/install.ps1" || { echo "::error::install.ps1 missing from the bundle"; exit 1; } ;;
+            darwin-*) test -f "$D/mStream.app/Contents/Resources/install.sh" || { echo "::error::embedded install.sh missing (Contents/Resources)"; exit 1; } ;;
+            *) test -f "$D/install.sh" || { echo "::error::embedded install.sh missing"; exit 1; } ;;
+          esac
+          echo "OK: embedded installer present for ${{ matrix.key }}"
+
+      # Same story for the runtime-fetch pin manifests: the ffmpeg bootstrap
+      # reads bin/ffmpeg/manifest.json from the bundle at runtime, and a
+      # bundle without it downloads nothing, forever, with only a boot-time
+      # warning to say why (observed on the first post-pin bundle). Assert
+      # presence, valid JSON, and — for ffmpeg — a pin for this leg's own
+      # platform. The p2p-sidecar manifest backs its runtime-fetch fallback
+      # rung; presence + JSON is enough (musl legs ship manifest-musl.json).
+      - name: Assert the pin manifests shipped
+        shell: bash
+        run: |
+          D=$(ls -d dist/stage/mStream-*-${{ matrix.key }})
+          case "${{ matrix.key }}" in
+            darwin-*) B="$D/mStream.app/Contents/MacOS/bin" ;;
+            *)        B="$D/bin" ;;
+          esac
+          case "${{ matrix.key }}" in
+            *-musl) SC_MANIFEST="manifest-musl.json" ;;
+            *)      SC_MANIFEST="manifest.json" ;;
+          esac
+          case "${{ matrix.key }}" in
+            win-x64)      FKEY="win32-x64" ;;
+            linux-arm64*) FKEY="linux-arm64" ;;
+            linux-x64*)   FKEY="linux-x64" ;;
+            *)            FKEY="${{ matrix.key }}" ;;
+          esac
+          node -e "
+            const fs = require('fs');
+            const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+            const fm = read(process.argv[1] + '/ffmpeg/manifest.json');
+            if (!fm.assets || !fm.assets[process.argv[2]]) {
+              console.error('::error::bin/ffmpeg/manifest.json in the bundle has no pin for ' + process.argv[2]);
+              process.exit(1);
+            }
+            read(process.argv[1] + '/p2p-sidecar/' + process.argv[3]);
+            // mstream-player: no musl build, so only glibc/darwin/win legs
+            // ship its manifest — and it must pin this leg's own binary.
+            if (process.argv[4] !== 'musl') {
+              const pm = read(process.argv[1] + '/mstream-player/manifest.json');
+              const pkey = 'mstream-player-' + process.argv[2] + (process.argv[2] === 'win32-x64' ? '.exe' : '');
+              if (!pm.assets || !pm.assets[pkey]) {
+                console.error('::error::bin/mstream-player/manifest.json in the bundle has no pin for ' + pkey);
+                process.exit(1);
+              }
+            }
+          " "$B" "$FKEY" "$SC_MANIFEST" "${{ contains(matrix.key, '-musl') && 'musl' || 'glibc' }}" || { echo "::error::pin manifest missing or invalid in the bundle"; exit 1; }
+          echo "OK: pin manifests present for ${{ matrix.key }} (ffmpeg key $FKEY, sidecar $SC_MANIFEST)"
+
       - name: Assert Windows VersionInfo on every shipped PE (win-x64)
         if: matrix.key == 'win-x64'
         shell: pwsh
@@ -464,7 +946,7 @@ jobs:
           & ./scripts/check-win-versioninfo.ps1 -BundleDir $D -Strict:$strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $sa = Join-Path $D 'bin/rust-server-audio/rust-server-audio-win32-x64.exe'
+          $sa = Join-Path $D 'bin/mstream-player/mstream-player-win32-x64.exe'
           $p = Start-Process -FilePath $sa -ArgumentList '--port','3391' -PassThru -WindowStyle Hidden -RedirectStandardOutput sa.out -RedirectStandardError sa.err
           $ok = $false
           for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
@@ -474,13 +956,13 @@ jobs:
           }
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           if ($ok) {
-            Write-Host 'stamped rust-server-audio serves /status -> 200'
+            Write-Host 'stamped mstream-player serves /status -> 200'
           } else {
             $err = (Get-Content sa.err -ErrorAction SilentlyContinue) -join "`n"
-            if ($p.HasExited -and $err -match 'Failed to open audio output device') {
-              Write-Host 'stamped rust-server-audio executes (reached its audio-device probe: no sound device on this runner, as expected)'
+            if ($p.HasExited -and $err -match 'could not initialize audio output') {
+              Write-Host 'stamped mstream-player executes (reached its audio-device open: no sound device on this runner, as expected)'
             } else {
-              Write-Host "::error::stamped rust-server-audio neither served /status nor reached its audio-device probe (exited=$($p.HasExited))"
+              Write-Host "::error::stamped mstream-player neither served /status nor reached its audio-device open (exited=$($p.HasExited))"
               Get-Content sa.out, sa.err -ErrorAction SilentlyContinue | Select-Object -Last 10
               exit 1
             }
@@ -645,6 +1127,24 @@ jobs:
       #   ASC_ISSUER_ID        issuer UUID (team keys only; empty for
       #                        individual keys — notarytool forbids --issuer
       #                        with those)
+      # ── Pristine installer payload (win-x64) ────────────────────────────
+      # The smoke steps below BOOT the staged bundle in place: they write
+      # boot logs and a smoke config into the stage dir, and each booted
+      # server's ffmpeg bootstrap downloads into <stage>/bin/ffmpeg
+      # (dataRoot == appRoot on a writable dir). The setup.exe must wrap the
+      # bytes the ZIP shipped — not that residue, whose exact contents vary
+      # with runner speed (up to a truncated mid-download ffmpeg). Snapshot
+      # now, after staging + the VersionInfo assert and before any smoke;
+      # the ISCC step compiles from this copy.
+      - name: Snapshot installer payload (win-x64)
+        if: matrix.key == 'win-x64'
+        shell: pwsh
+        run: |
+          $stage = (Get-Item dist/stage/mStream-*-win-x64).FullName
+          $snap = Join-Path $env:RUNNER_TEMP 'installer-stage'
+          Copy-Item $stage $snap -Recurse
+          Write-Host "snapshot: $snap ($((Get-ChildItem -Recurse $snap | Measure-Object).Count) entries)"
+
       - name: Sign, notarize, staple (${{ matrix.key }})
         if: startsWith(matrix.key, 'darwin')
         env:
@@ -925,6 +1425,12 @@ jobs:
           D=$(ls -d dist/stage/mStream-*-"$KEY")
           APP="$D/mStream.app"
           [ -d "$APP" ] || { echo "::error::no .app staged at $APP"; exit 1; }
+          # One component. The bundled Ghostty console that was the pkg's
+          # second (io.mstream.console) left with player v0.12.0, whose
+          # desktop build opens the wizard and Quick Connect in the player's
+          # own window; a console/ in the stage would mean the bundler grew
+          # one back.
+          test ! -e "$D/console" || { echo "::error::the staged bundle carries a console/ - nothing ships one since player v0.12.0"; exit 1; }
           mkdir -p dist/installer pkgwork
           PKG="dist/installer/mStream-$VER-$KEY.pkg"
 
@@ -939,9 +1445,22 @@ jobs:
           # plist); ditto preserves the signed bundle bit-exactly.
           rm -rf pkgwork/root && mkdir -p pkgwork/root
           ditto "$APP" pkgwork/root/mStream.app
+          # postinstall (build/pkg-postinstall.sh): every install ends with
+          # mStream running as the console user. A RUNNING mStream is
+          # restarted into the freshly installed copy — terminate the
+          # launcher by exact path (the supervision pipe stops its server
+          # gracefully), relaunch with --takeover — because without it the
+          # pkg is a pure payload swap and the old version keeps serving
+          # until a manual Quit + reopen. One that was not running is
+          # started: --autostarted (tray only) when the user's data home
+          # holds the launcher's launcher.json, a plain first-run launch
+          # when not; never while something already listens on the app
+          # server's port, nor for a user with no GUI session.
+          mkdir -p pkgwork/scripts
+          install -m 755 build/pkg-postinstall.sh pkgwork/scripts/postinstall
           pkgbuild --analyze --root pkgwork/root pkgwork/component.plist
           /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" pkgwork/component.plist
-          pkgbuild --root pkgwork/root --component-plist pkgwork/component.plist --install-location /Applications --identifier io.mstream.server --version "$VER" pkgwork/component.pkg
+          pkgbuild --root pkgwork/root --component-plist pkgwork/component.plist --scripts pkgwork/scripts --install-location /Applications --identifier io.mstream.server --version "$VER" pkgwork/component.pkg
           case "$KEY" in
             darwin-arm64) ARCHS="arm64" ;;
             *)            ARCHS="x86_64,arm64" ;;   # x64 payload runs under Rosetta
@@ -1049,8 +1568,105 @@ jobs:
           set -euo pipefail
           VER=$(node -pe "require('./package.json').version")
           PKG="dist/installer/mStream-$VER-darwin-arm64.pkg"
+          # Seed a RUNNING "old version" at the exact path the payload
+          # replaces, so the postinstall's restart path (terminate old,
+          # relaunch new as the console user) is proven here; its
+          # nothing-running launch is proven by a second install further
+          # down. A COMPILED stub, never a copied system
+          # binary: AMFI SIGKILLs a platform-signed binary run from inside a
+          # foreign .app (measured — a copied /bin/sleep dies at exec with
+          # 137, which would make this whole seed silently vacuous).
+          printf '#include <unistd.h>\nint main(void){for(;;)sleep(9);return 0;}\n' | cc -x c - -o old-stub
+          sudo mkdir -p /Applications/mStream.app/Contents/MacOS
+          sudo cp old-stub /Applications/mStream.app/Contents/MacOS/mStream
+          /Applications/mStream.app/Contents/MacOS/mStream &
+          OLD_PID=$!
+          sleep 1
+          kill -0 "$OLD_PID" 2>/dev/null || { echo "::error::the seeded old instance is not running - the restart-path test would be vacuous"; exit 1; }
+          # Seed what a pkg through the previous release left behind: its
+          # io.mstream.console component's Ghostty at the system path. The
+          # postinstall (build/pkg-postinstall.sh) removes it on every
+          # install now that the pages open in the player's own window, and
+          # the pkg itself carries no such component any more. The receipt
+          # list goes through a file: under pipefail a grep -q that closes
+          # the pipe early would hand pkgutil a SIGPIPE and the test a
+          # wrong answer.
+          CONSOLE_DIR="/Library/Application Support/mStream/console"
+          sudo mkdir -p "$CONSOLE_DIR/Ghostty.app/Contents/MacOS"
           sudo installer -pkg "$PKG" -target /
           test -d /Applications/mStream.app || { echo "::error::pkg install did not produce /Applications/mStream.app"; exit 1; }
+          test ! -e "$CONSOLE_DIR" || { echo "::error::the postinstall left the old bundled console at $CONSOLE_DIR"; exit 1; }
+          pkgutil --pkgs > "$RUNNER_TEMP/pkgs.txt"
+          if grep -q io.mstream.console "$RUNNER_TEMP/pkgs.txt"; then
+            echo "::error::the pkg still installs an io.mstream.console component"; exit 1
+          fi
+          echo "the previous release's console install is gone and the pkg carries no console component"
+          if kill -0 "$OLD_PID" 2>/dev/null; then
+            echo "::error::postinstall left the old running instance alive"; exit 1
+          fi
+          NEW=0
+          for i in $(seq 1 15); do
+            pgrep -f "^/Applications/mStream.app/Contents/MacOS/mStream" >/dev/null 2>&1 && { NEW=1; break; }
+            sleep 1
+          done
+          [ "$NEW" = "1" ] || { echo "::error::postinstall did not relaunch mStream"; exit 1; }
+          echo "postinstall restarted the running instance into the new app"
+          # Quiet the relaunched app before the next install (its server
+          # would otherwise boot on the runner's default port).
+          pkill -f "^/Applications/mStream.app/Contents/MacOS/" 2>/dev/null || true
+          sleep 2
+          pkill -9 -f "^/Applications/mStream.app/Contents/MacOS/" 2>/dev/null || true
+          # The nothing-running path: installing again with nothing up must
+          # START mStream (the owner's 2026-10-03 report — an upgrade over a
+          # quit app left nothing running). CI's console user is the runner
+          # user, so the postinstall's launch lands in this very GUI session,
+          # which is why it is observable here at all: the runner logs in
+          # automatically, so its gui/<uid> domain exists and the
+          # postinstall's no-GUI-session guard lets the launch through. The
+          # launcher's own marker is pinned first so the arm under test is
+          # the quit-upgrade one (--autostarted, which keeps the first-run
+          # setup wizard off the runner's screen). The postinstall reads that
+          # arm from launcher.json, never from the data home folder alone;
+          # the relaunch above normally wrote it already (a run that is not
+          # --autostarted records the login-item default there), but one
+          # killed before that line would not have.
+          SUPPORT="$HOME/Library/Application Support/mStream"
+          mkdir -p "$SUPPORT"
+          [ -f "$SUPPORT/launcher.json" ] || echo '{}' > "$SUPPORT/launcher.json"
+          for i in $(seq 1 5); do
+            pgrep -f "^/Applications/mStream.app/Contents/MacOS/" >/dev/null 2>&1 \
+              || sudo lsof -nP -t -iTCP:3000 -sTCP:LISTEN >/dev/null 2>&1 || break
+            sleep 1
+          done
+          if pgrep -f "^/Applications/mStream.app/Contents/MacOS/" >/dev/null 2>&1; then
+            echo "::error::mStream is still running before the nothing-running install - it would take the restart path and prove nothing"; exit 1
+          fi
+          # The postinstall also stands down while anything listens on the
+          # port the app's server would take (3000 here: nothing on the
+          # runner configures another), so that port must be free for this
+          # launch to be expected. sudo, because the postinstall runs as
+          # root and sees every user's sockets.
+          if sudo lsof -nP -iTCP:3000 -sTCP:LISTEN; then
+            echo "::error::something listens on :3000 before the nothing-running install - the postinstall would rightly start nothing"
+            exit 1
+          fi
+          sudo installer -pkg "$PKG" -target /
+          NEW=0
+          for i in $(seq 1 15); do
+            pgrep -f "^/Applications/mStream.app/Contents/MacOS/mStream" >/dev/null 2>&1 && { NEW=1; break; }
+            sleep 1
+          done
+          [ "$NEW" = "1" ] || { echo "::error::postinstall did not start mStream when nothing was running"; exit 1; }
+          if ! pgrep -f "^/Applications/mStream.app/Contents/MacOS/mStream .*--autostarted" >/dev/null 2>&1; then
+            echo "::error::the quit-upgrade launch did not carry --autostarted"
+            pgrep -lf "^/Applications/mStream.app/Contents/MacOS/" || true
+            exit 1
+          fi
+          echo "postinstall started mStream (--autostarted) with nothing running"
+          # Quiet it the same way before the deterministic half below.
+          pkill -f "^/Applications/mStream.app/Contents/MacOS/" 2>/dev/null || true
+          sleep 2
+          pkill -9 -f "^/Applications/mStream.app/Contents/MacOS/" 2>/dev/null || true
           test -e /Applications/mStream.app/Contents/MacOS/webapp/index.html || { echo "::error::webapp symlink broken after pkg install"; exit 1; }
           OUT=$(/Applications/mStream.app/Contents/MacOS/mstream-server -V)
           echo "installed server -V -> $OUT"
@@ -1078,8 +1694,12 @@ jobs:
       # self-dispatch boots the x64 Bun binary far enough that JavaScriptCore
       # must JIT — the class of failure `codesign --verify` cannot see. Runs
       # on unsigned builds too (no secrets): still proves the x64 Bun blob
-      # executes, at ~2s cost. (iroh-selftest would be wrong here — darwin-x64
-      # ships without an iroh .node, an upstream prebuilt gap.)
+      # executes, at ~2s cost. A second self-dispatch is this leg's stand-in
+      # for the native legs' "Smoke test iroh native binding" step: the x64
+      # server must dlopen the iroh .node the source-build step above made
+      # (IROH_OK). On a signed build that also proves the binding passed
+      # hardened-runtime library validation — i.e. the sign step's find walk
+      # signed it with the same identity as the server.
       - name: Smoke x64 binary under Rosetta (darwin-x64)
         if: matrix.key == 'darwin-x64'
         shell: bash
@@ -1090,7 +1710,28 @@ jobs:
           OUT=$("$BIN" --mstream-worker=scanner '{}' 2>&1) || true
           echo "$OUT" | grep -q dbPath || { echo "::error::x64 mstream-server did not run under Rosetta (hardened-runtime/entitlement or Bun-blob problem)"; echo "$OUT" | head -20; exit 1; }
           echo "OK: x64 binary executes under Rosetta (JIT path exercised)"
+          OUT=$("$BIN" --mstream-worker=iroh-selftest '{}' 2>&1) || true
+          echo "$OUT" | grep -q IROH_OK || { echo "::error::x64 mstream-server did not load bin/iroh/iroh.darwin-x64.node under Rosetta — Intel-Mac Quick Connect would ship dead"; echo "$OUT" | head -20; exit 1; }
+          echo "OK: x64 binary loaded the source-built iroh binding under Rosetta"
 
+      # NOTE: this step's `run:` scalar sits just under GitHub's 21000-byte
+      # expression limit (it contains ${{ }} expressions, so the whole script
+      # is one expression). Keep explanatory prose OUT of it — put it here.
+      #
+      # The scan asserts below require the SHIPPED Rust scanner to have run.
+      # Two capability gates in task-queue.js can refuse the committed
+      # binaries and fall back to the JS scanner; both print "refusing it to
+      # protect …" and both fail this smoke on purpose:
+      #   - hash generation ("… track identities"): a stale binary that
+      #     stamps another hashing scheme;
+      #   - schema contract ("… album identities", V71+): the binaries predate
+      #     a scanner write-contract bump in THIS PR. That is the expected
+      #     state of a contract-bumping PR until its binaries are rebuilt —
+      #     dispatch build-rust-parser AND build-rust-parser-musl on the PR
+      #     branch, wait for their "ci: update pre-built rust-parser binaries"
+      #     commits (bot-pushed: re-run this workflow / re-label the PR, they
+      #     trigger nothing themselves), and this leg re-runs green. Never
+      #     loosen the assert to the JS fallback instead.
       - name: Smoke test (self-dispatch + boot + serve + scan)
         if: matrix.smoke
         shell: bash
@@ -1264,7 +1905,7 @@ jobs:
             # close()+listen() it. On Windows a live child (here: the ffmpeg
             # download's PowerShell extractor, alive at this point on a fast
             # runner) holds an inherited handle to the old listen socket under
-            # Bun <= 1.3.14 (oven-sh/bun#36936), so a relisten sits in
+            # Bun <= 1.3.14 (oven-sh/bun#36936; fixed in 1.4.0), so a relisten sits in
             # EADDRINUSE until that child exits — this exact step used to die
             # of it intermittently. Positive proof, not just survival.
             if ! grep -q "keeping the listening socket" "$RUN/boot.log"; then
@@ -1313,7 +1954,7 @@ jobs:
             # open-ended, backed-off retry, but a shorter wait would still pass
             # against a regression of the coalescing itself). Note this step
             # CHANGES the bind (address), so it exercises the recycle path: a
-            # relisten here — and, on Windows/Bun <= 1.3.14, a few EADDRINUSE
+            # relisten here — and, on Windows/Bun <= 1.3.14 (fixed in 1.4.0), a few EADDRINUSE
             # retries while a child still holds the old socket — is expected.
             sleep 10
             curl -sf --max-time 5 -o /dev/null "http://127.0.0.1:3399/api/v1/ping" || CONCURRENT_OK=0
@@ -1391,7 +2032,8 @@ jobs:
               fi
               # The OLD bind must be gone. Refused or timed out both pass —
               # under Bun <= 1.3.14 on Windows an inherited handle can leave
-              # the old socket accepting-but-unanswered (oven-sh/bun#36936);
+              # the old socket accepting-but-unanswered (oven-sh/bun#36936,
+              # fixed in 1.4.0);
               # only a live HTTP 200 means two servers, which is the failure.
               OLD6=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:3399/api/v1/ping" 2>/dev/null)
               if [ "$OLD6" = "200" ]; then
@@ -1413,8 +2055,8 @@ jobs:
           #   - fallback/DOA/capability markers: it did not limp there;
           #   - ">= 1 files processed": it parsed the fixture, not a 0-file walk.
           grep -qF "File scan started (Rust)" "$RUN/boot.log" || { echo "FAIL: no 'File scan started (Rust)' — the shipped Rust scanner never ran"; echo "--- boot.log ---"; cat "$RUN/boot.log"; exit 1; }
-          if grep -qE "JS fallback|died on arrival|refusing it to protect track identities|retrying with the portable static-musl" "$RUN/boot.log"; then
-            echo "FAIL: the scan degraded (fallback/DOA/capability-refusal marker in boot.log) — the Rust scanner is broken in this bundle"
+          if grep -qE "JS fallback|died on arrival|refusing it to protect |retrying with the portable static-musl" "$RUN/boot.log"; then
+            echo "FAIL: the scan degraded (fallback/DOA/capability-refusal marker in boot.log) — the Rust scanner is broken or stale in this bundle"
             echo "--- boot.log ---"; cat "$RUN/boot.log"; exit 1
           fi
           grep -qE "Scan complete: [1-9][0-9]* files processed" "$RUN/boot.log" || { echo "FAIL: scan processed 0 files — the fixture wav was not parsed"; echo "--- boot.log ---"; cat "$RUN/boot.log"; exit 1; }
@@ -1423,6 +2065,113 @@ jobs:
           if [ "$BINDCHANGE_OK" != "1" ]; then echo "FAIL: the bind-change reboot did not recycle onto the new bind"; echo "--- boot.log ---"; cat "$RUN/boot.log"; exit 1; fi
           echo "SMOKE OK: $BIN booted, served 200, Rust-scanned the fixture, and survived a soft reboot, overlapping reboots, and a bind change"
 
+      # The staged mstream-player (server audio) must EXECUTE on this leg —
+      # staged from its pinned release, sha-verified at bundle time, and
+      # --version is its one-shot self-test (no audio device needed, which
+      # the runner doesn't have; the engine opens audio only in serve
+      # mode). On darwin this runs the SIGNED copy. A separate step, not
+      # part of the big smoke above: that step's run block is a single
+      # GitHub expression, and it sits near the 21000-char expression cap.
+      - name: Smoke test staged mstream-player (--version)
+        if: matrix.smoke
+        shell: bash
+        run: |
+          D=$(ls -d dist/stage/mStream-*-${{ matrix.key }})
+          case "${{ matrix.key }}" in
+            darwin-*) B="$D/mStream.app/Contents/MacOS/bin" ;;
+            *)        B="$D/bin" ;;
+          esac
+          PL=$(ls "$B"/mstream-player/mstream-player-* 2>/dev/null | head -1)
+          [ -n "$PL" ] || { echo "::error::no mstream-player staged in the bundle (bin/mstream-player empty)"; exit 1; }
+          OUT=$("$PL" --version 2>/dev/null)
+          echo "$OUT" | grep -Eq '^mstream-player [0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::staged mstream-player --version produced no/invalid output"; echo "$OUT"; exit 1; }
+          echo "OK: staged mstream-player executes ($(basename "$PL"))"
+          # The second line is the launcher's page gate (rust-launcher
+          # paths.rs PlayerProbe): a desktop build names its window there,
+          # and from player v0.12.0 its pages too - exactly `features: window
+          # window-pages` - which is what sends Setup and Quick Connect to
+          # the player's own window instead of a terminal. The bundle stages
+          # the desktop binary under the TERMINAL file name
+          # (scripts/mstream-player-asset.mjs), so only this line can tell
+          # which one shipped, and without the word the tray would route the
+          # pages to a terminal with nothing to say so. Gated on the pin: a
+          # tag before v0.12.0 promises no pages, so the assertion waits for
+          # the pin to move and a notice says so; a leg whose manifest pins
+          # no desktop binary (arm Linux) stages the terminal one, which has
+          # no second line to hold.
+          case "${{ matrix.key }}" in
+            win-x64)      PKEY="win32-x64"; PEXT=".exe" ;;
+            linux-arm64*) PKEY="linux-arm64"; PEXT="" ;;
+            linux-x64*)   PKEY="linux-x64"; PEXT="" ;;
+            *)            PKEY="${{ matrix.key }}"; PEXT="" ;;
+          esac
+          GATE=$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { choosePlayerAsset } from "./scripts/mstream-player-asset.mjs";
+            const [manifest, pkey, ext] = process.argv.slice(1);
+            const m = JSON.parse(readFileSync(manifest, "utf8"));
+            const [plat, arch] = pkey.split("-");
+            const pick = choosePlayerAsset(m, { plat, arch, ext });
+            const have = String(m.tag).replace(/^v/, "").split(".").map((n) => Number(n) || 0);
+            let older = false;
+            for (const [i, want] of [0, 12, 0].entries()) {
+              if (have[i] !== want) { older = have[i] < want; break; }
+            }
+            if (older) console.log(`skip:the pin is ${m.tag}, before v0.12.0`);
+            else if (!pick || pick.family !== "desktop") console.log(`skip:this leg stages the terminal family (${pick ? pick.key : "no pin for " + pkey})`);
+            else console.log("assert");
+          ' "$B/mstream-player/manifest.json" "$PKEY" "$PEXT")
+          case "$GATE" in
+            assert)
+              LINE2=$(printf '%s\n' "$OUT" | sed -n 2p)
+              [ "$LINE2" = "features: window window-pages" ] || { echo "::error::staged mstream-player --version line 2 is '$LINE2', not 'features: window window-pages' - the launcher would keep Setup and Quick Connect in a terminal"; exit 1; }
+              echo "OK: staged mstream-player names window-pages"
+              ;;
+            skip:*) echo "::notice::window-pages assertion skipped - ${GATE#skip:}" ;;
+            *) echo "::error::window-pages gate produced '$GATE'"; exit 1 ;;
+          esac
+
+      - name: Smoke test first-run invitation (fresh boot)
+        # The first-boot wizard invitation (server.js onListening): a
+        # pristine install must print the "not set up yet" browser line
+        # and - where the staged player can actually load - the exact
+        # runnable `"<player>" setup --server` command. Runs on a COPY of
+        # the staged bundle: the smoke battery above boots the bundle in
+        # place, so its save/ is no longer pristine. Kept as its own step
+        # on purpose - the main smoke's run block sits near the workflow
+        # expression cap.
+        if: matrix.smoke
+        shell: bash
+        run: |
+          D=$(ls -d dist/stage/mStream-*-${{ matrix.key }})
+          cp -R "$D" "$RUNNER_TEMP/inv"
+          rm -rf "$RUNNER_TEMP/inv/save" "$RUNNER_TEMP/inv/mStream.app/Contents/MacOS/save"   # DB-pristine on BOTH layouts: darwin's dataRoot lives inside the .app
+          case "${{ matrix.key }}" in
+            darwin-*) SRV="$RUNNER_TEMP/inv/mStream.app/Contents/MacOS/mstream-server" ;;
+            win-*)    SRV="$RUNNER_TEMP/inv/mstream-server.exe" ;;
+            *)        SRV="$RUNNER_TEMP/inv/mstream-server" ;;
+          esac
+          printf '{ "port": 3123, "address": "127.0.0.1" }' > "$RUNNER_TEMP/inv-config.json"
+          L="$RUNNER_TEMP/inv-boot.log"
+          "$SRV" -j "$RUNNER_TEMP/inv-config.json" > "$L" 2>&1 &
+          SPID=$!
+          for i in $(seq 1 40); do grep -q "Access mStream locally" "$L" 2>/dev/null && break; sleep 1; done
+          kill $SPID 2>/dev/null || true
+          grep -q "Access mStream locally: http://localhost:3123" "$L" || { echo "::error::fresh boot never listened"; tail -40 "$L"; exit 1; }
+          grep -q "not set up yet" "$L" || { echo "::error::first-run line missing on a pristine boot"; tail -40 "$L"; exit 1; }
+          WANT_WIZARD=yes
+          case "${{ matrix.key }}" in
+            linux-*) ldconfig -p 2>/dev/null | grep -q libasound.so.2 || WANT_WIZARD=no ;;
+          esac
+          if [ "$WANT_WIZARD" = yes ]; then
+            grep -q 'setup --server http://localhost:3123' "$L" || { echo "::error::wizard invitation missing (player staged and loadable)"; tail -40 "$L"; exit 1; }
+            PL=$(sed -n 's/.*Run: "\(.*\)" setup --server.*/\1/p' "$L" | head -1)
+            [ -f "$PL" ] || { echo "::error::printed wizard path does not exist: $PL"; exit 1; }
+            echo "OK: invitation printed a real player at $PL"
+          else
+            grep -q 'setup --server' "$L" && { echo "::error::wizard line printed but this runner has no libasound"; exit 1; }
+            echo "OK: no libasound on this runner - wizard line correctly suppressed"
+          fi
       - name: Smoke test desktop launcher (spawn + supervise + no-orphan)
         # The launcher IS the bundle's double-click face now. Prove the
         # integrated shape on each native leg: launcher finds its
@@ -1586,7 +2335,8 @@ jobs:
         # Proves the standalone binary can dlopen the bundled @number0/iroh .node
         # (bin/iroh/, staged by build-bun.mjs) via NAPI_RS_NATIVE_LIBRARY_PATH —
         # remote access silently degrades if it can't, so assert it loudly. Only
-        # the native (non-cross) targets can run here, same as the boot smoke.
+        # the native (non-cross) targets can run here, same as the boot smoke
+        # (darwin-x64 gets the same assertion inside its Rosetta smoke above).
         if: matrix.smoke
         shell: bash
         run: |
@@ -1600,12 +2350,15 @@ jobs:
           echo "OK: iroh native binding loaded from the bundled .node"
 
       # ── Windows installer (Inno Setup) ──────────────────────────────────
-      # Compiled LAST — after the VersionInfo assert and every smoke — so the
-      # setup.exe wraps exactly the bytes that were proven. ISCC ships on the
-      # windows-latest image. Per-user install to {localappdata}\Programs\
-      # mStream (same location install.ps1 uses); design notes live in
-      # build/windows-installer.iss. When SignPath lands, PE signing slots in
-      # before this step and setup.exe signing after it.
+      # Compiled from the PRISTINE payload snapshot taken before the smokes
+      # (see "Snapshot installer payload" above): the smoked stage dir
+      # accretes logs and an in-flight ffmpeg download the installer must
+      # never ship. Still compiled last so a failed smoke means no installer
+      # artifact at all. ISCC ships on the windows-latest image; per-user
+      # install to {localappdata}\Programs\mStream (same location
+      # install.ps1 uses); design notes live in build/windows-installer.iss.
+      # When SignPath lands, PE signing slots in before the snapshot and
+      # setup.exe signing after this step.
       - name: Build Windows installer (win-x64)
         if: matrix.key == 'win-x64'
         shell: pwsh
@@ -1615,7 +2368,17 @@ jobs:
           if (-not (Test-Path $iscc)) { Write-Host '::error::Inno Setup 6 not found on this runner'; exit 1 }
           $ver = node -pe "require('./package.json').version"
           $ver4 = node --input-type=module -e "import {windowsVersion} from './scripts/win-versioninfo.mjs'; import {readFileSync} from 'node:fs'; console.log(windowsVersion(JSON.parse(readFileSync('package.json','utf8')).version))"
-          $stage = (Get-Item dist/stage/mStream-*-win-x64).FullName
+          $stage = Join-Path $env:RUNNER_TEMP 'installer-stage'
+          if (-not (Test-Path $stage)) { Write-Host '::error::pristine payload snapshot missing - was the snapshot step reordered?'; exit 1 }
+          # Belt for future reordering: smoke residue in the SNAPSHOT means
+          # it was taken too late, and the installer must not ship. bin\ffmpeg
+          # itself is legitimate now (the pin manifest ships there), so the
+          # sentinel is the smoke's DOWNLOADED binaries, not the directory.
+          foreach ($bad in 'boot.log','default-boot.log','portable-boot.log','smoke-config.json','post1.code','post2.code','bin\ffmpeg\ffmpeg.exe','bin\ffmpeg\ffprobe.exe') {
+            if (Test-Path (Join-Path $stage $bad)) { Write-Host "::error::smoke residue '$bad' inside the installer payload snapshot"; exit 1 }
+          }
+          $ffx = Get-ChildItem (Join-Path $stage 'bin\ffmpeg') -File | Where-Object { $_.Name -ne 'manifest.json' }
+          if ($ffx) { Write-Host "::error::unexpected files beside the manifest in bin\ffmpeg: $($ffx.Name -join ', ')"; exit 1 }
           $out = Join-Path $PWD 'dist/installer'
           & $iscc "/DAppVersion=$ver" "/DAppVersion4=$ver4" "/DStageDir=$stage" "/O$out" 'build/windows-installer.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1756,7 +2519,7 @@ jobs:
             # Belt over the zip's unix attrs: the spawn paths need +x.
             chmod +x "$tree/mstream-server" 2>/dev/null || true
             chmod +x "$tree/mstream-desktop" 2>/dev/null || true
-            chmod +x "$tree"/bin/rust-parser/* "$tree"/bin/rust-server-audio/* 2>/dev/null || true
+            chmod +x "$tree"/bin/rust-parser/* "$tree"/bin/mstream-player/* 2>/dev/null || true
             mv "$tree" "pkg/tree-$key"
           done
           test -x pkg/tree-linux-x64/mstream-desktop || { echo "::error::linux-x64 bundle has no launcher — the desktop package would be a lie"; exit 1; }
@@ -1819,10 +2582,10 @@ jobs:
             compression: xz
           overrides:
             deb:
-              depends: [libc6]
+              depends: ["libc6 (>= $GLIBC_FLOOR)"]
               recommends: [libgtk-3-0, libayatana-appindicator3-1, libasound2]
             rpm:
-              depends: [glibc]
+              depends: ["glibc >= $GLIBC_FLOOR"]
               recommends: [gtk3, libayatana-appindicator-gtk3, alsa-lib]
           EOF
 
@@ -1851,10 +2614,10 @@ jobs:
             compression: xz
           overrides:
             deb:
-              depends: [libc6]
+              depends: ["libc6 (>= $GLIBC_FLOOR)"]
               recommends: [libasound2]
             rpm:
-              depends: [glibc]
+              depends: ["glibc >= $GLIBC_FLOOR"]
               recommends: [alsa-lib]
           EOF
 
@@ -1993,11 +2756,12 @@ jobs:
             exit 1
           fi
           # The Windows setup.exe and the Linux deb/rpm packages ride the
-          # same artifact download into bundles/ (manifest.json stays
-          # zips-only by design — the install scripts and the future
-          # auto-updater consume zips; native installers are direct-download
-          # assets, and the manifest generator's mStream-*.zip glob never
-          # sees them).
+          # same artifact download into bundles/. manifest.json lists the
+          # zips (what the install scripts and the updater's managed staging
+          # consume) PLUS the setup.exe/.pkg installers — the in-app updater
+          # verifies those hashes before offering/launching them on Inno and
+          # pkg installs. deb/rpm stay unlisted: their integrity story is the
+          # package manager's.
           gh release upload "$TAG" bundles/*.zip bundles/manifest.json \
             bundles/mStream-*-win-x64-setup.exe \
             bundles/mstream_*.deb bundles/mstream-*.rpm \

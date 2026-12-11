@@ -1,8 +1,8 @@
 name: Build Rust Launcher
 
 # Two duties, mirroring build-rust-parser.yml:
-#   - PR check (build + clippy on all three desktop OSes) so the crate can't
-#     bit-rot between phases.
+#   - PR check (build + test + clippy on all three desktop OSes) so the crate
+#     can't bit-rot between phases.
 #   - On master pushes touching the crate: build the four shipped launcher
 #     binaries, self-test each, and COMMIT them to bin/rust-launcher/ — the
 #     bundler (scripts/build-bun.mjs) stages the launcher from there as the
@@ -55,6 +55,12 @@ on:
       - 'build/mstream-logo-cut.ico'
       - 'build/icon.png'
       - '.github/workflows/build-rust-launcher.yml'
+      # The check job RUNS these against the binary it builds — a smoke
+      # edit must re-run the job that executes it.
+      - 'test/smoke/update-watchdog-smoke.sh'
+      - 'test/smoke/update-watchdog-smoke.ps1'
+      - 'test/smoke/update-apply-smoke.sh'
+      - 'test/smoke/player-open-smoke.sh'
 
 # One run at a time per ref: two master pushes touching the crate write the
 # SAME four binary paths, and binaries can't be content-merged, so runs must
@@ -99,9 +105,82 @@ jobs:
         working-directory: rust-launcher
         run: cargo build --release --locked
 
+      # Per-OS on purpose, and --release so the build step's artifacts are
+      # reused: the boot-watchdog rollback module (rollback.rs) is cfg'd per
+      # target — junction re-point via mklink on Windows, atomic symlink swap
+      # on unix, the ~/Applications shape on macOS — so a test run on one
+      # platform proves little about the others. Before this step NOTHING in
+      # CI ran the launcher's tests at all: the windows junction arm had
+      # never executed anywhere, and a linux-only dead-code error shipped to
+      # a PR unseen by a mac-side cargo test.
+      - name: Test
+        working-directory: rust-launcher
+        run: cargo test --release --locked
+
       - name: Clippy
         working-directory: rust-launcher
         run: cargo clippy --release --locked -- -D warnings
+
+      # ── Process-level smokes with the binary this job just built. ────────
+      # The unit tests above pin the DECISIONS (rollback plan matrix, apply
+      # tokens, failure caps); these prove the PROCESSES — real spawn, lock
+      # handoff, takeover relaunch, `current` re-point — per OS. Two flows:
+      #   watchdog: crash-at-boot version rolls back + holds
+      #     (test/smoke/update-watchdog-smoke.{sh,ps1})
+      #   apply: an armed status file applies the staged version, and the
+      #     fresh launcher does NOT re-apply off the stale arm
+      #     (test/smoke/update-apply-smoke.sh; ~2.5min — the launcher's
+      #     60s update poll twice)
+      #   player: `--player` opens the bundled player's GUI face in a real
+      #     terminal once the server is up (a desktop build: in its own
+      #     window, and back to the terminal when that window cannot open),
+      #     and the version gate degrades
+      #     an older player to the web player — Linux only, where xterm
+      #     under xvfb is an emulator the launcher's chain knows (macOS
+      #     would pop Terminal.app on the runner)
+      #     (test/smoke/player-open-smoke.sh)
+      # Linux needs a display (the desktop face refuses headless) and the
+      # gtk runtime already pulled in by the build deps; the tray itself may
+      # degrade ("tray unavailable") — the smokes assert on processes and
+      # files, never the tray.
+      # xterm is the emulator the player smoke's terminal chain lands on;
+      # xfonts-base guarantees its core "fixed" font under a bare Xvfb.
+      - name: Install xvfb + xterm (linux smokes)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y xvfb xterm xfonts-base
+
+      - name: Update watchdog smoke
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a sh test/smoke/update-watchdog-smoke.sh
+          else
+            sh test/smoke/update-watchdog-smoke.sh
+          fi
+
+      - name: Update apply smoke
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a sh test/smoke/update-apply-smoke.sh
+          else
+            sh test/smoke/update-apply-smoke.sh
+          fi
+
+      - name: Desktop player smoke
+        if: runner.os == 'Linux'
+        shell: bash
+        run: xvfb-run -a sh test/smoke/player-open-smoke.sh
+
+      # Windows: the watchdog smoke (rustc-compiled stubs; the runner has
+      # the toolchain). It exercises the junction re-point + DETACHED_PROCESS
+      # takeover — the same takeover machinery the apply path uses.
+      - name: Update watchdog smoke (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File test\smoke\update-watchdog-smoke.ps1
 
   # ── Shipped binaries: build, self-test, commit (master pushes). ───────────
   build:
@@ -143,11 +222,24 @@ jobs:
       # Container leg first: the checkout action and rustup both need these,
       # and a debian container starts bare (root, no sudo — none needed).
       # zstd keeps actions/cache on its fast path inside the container.
+      # bullseye's LTS ended 2026-08-31 (first red master run: 2026-09-05).
+      # deb.debian.org still serves the bullseye-security INDEX (expired, so
+      # apt-get update exits 100 on Valid-Until) but has pruned its POOL, and
+      # archive.debian.org does not carry the suite yet (checked 2026-09-08:
+      # main + updates are there, security 404s). The suite can be neither
+      # dropped nor left as is: the image ships security-updated libc6 /
+      # perl-base / libsepol1 whose -dev twins live only there ("held broken
+      # packages" without it). So read it from snapshot.debian.org frozen at
+      # the LTS-end date, and stop enforcing Valid-Until on the expired
+      # Release files (signatures are still verified). Swap the host for
+      # archive.debian.org/debian-security once it appears there; the real
+      # fix is a newer glibc floor for this leg.
       - name: Install container build deps
         if: matrix.container
         run: |
-          apt-get update
-          apt-get install -y curl ca-certificates git build-essential pkg-config zstd \
+          sed -i 's|http://deb.debian.org/debian-security|http://snapshot.debian.org/archive/debian-security/20260901T000000Z|' /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y curl ca-certificates git build-essential pkg-config zstd \
             libgtk-3-dev libayatana-appindicator3-dev
 
       - uses: actions/checkout@v6

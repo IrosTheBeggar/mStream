@@ -9,7 +9,9 @@
  * all over QUIC with the x-federation-key header stamped by fedFetch.
  *
  * Also pins: bridge reuse (second fetch, same conn), testPeer's status
- * caching, and closePeerBridge + redial self-healing.
+ * caching, closePeerBridge + redial self-healing, and a bridge whose
+ * listener is handed ports fetch refuses (the OS played; the rest of that is
+ * in test/unit/federation-client-bridge.test.mjs, without iroh).
  *
  * Skips when @number0/iroh has no prebuilt binary here (both sides need it).
  */
@@ -21,6 +23,9 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../helpers/server.mjs';
+import { waitForFederationEndpoint } from '../helpers/federation-endpoint.mjs';
+import { fetchRefuses } from '../helpers/free-port.mjs';
+import { whileTheOsHandsOut } from '../helpers/fake-os-ports.mjs';
 
 let available = true;
 try { await import('@number0/iroh'); } catch { available = false; }
@@ -39,6 +44,9 @@ describe('federation dial side (B reads A over iroh)', { skip: available ? false
       extraFolders: { shared: sharedDir },
       extraConfig: { federation: { enabled: true } },
     });
+    // A starts its endpoint after it starts listening: a key minted before
+    // then comes back without a ticket.
+    await waitForFederationEndpoint(srvA, { name: 'server A' });
 
     // Public mode on A — mint without a token.
     const mint = await fetch(`${srvA.baseUrl}/api/v1/admin/federation/keys`, {
@@ -129,6 +137,21 @@ describe('federation dial side (B reads A over iroh)', { skip: available ? false
     fedClient.closePeerBridge(peer.id);
     const res = await fedClient.fedFetch(peer, '/api/v1/federation/health');
     assert.equal(res.status, 200);
+  });
+
+  // Node's fetch refuses some ports before it connects
+  // (src/util/fetch-ports.js), and an OS whose range starts low hands them
+  // out. Two in a row used to fail the request: the bridge on the first was
+  // dropped, and the redial landed on the second.
+  test('a bridge handed ports fetch refuses moves off them before its first request', async () => {
+    fedClient.closePeerBridge(peer.id);
+    const { result: res, handed } = await whileTheOsHandsOut([6665, 6666], () => fedClient.fedFetch(peer, '/api/v1/federation/health'));
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).libraries, ['shared']);
+    assert.deepEqual(handed.map((h) => h.said), [6665, 6666], 'the listener was handed both');
+    assert.ok(handed.every((h) => h.closed), 'and gave both back');
+    const { port } = await fedClient.getPeerBridge(peer);
+    assert.equal(fetchRefuses(port), false, `the bridge settled on ${port}`);
   });
 
   test('a peer with a revoked key reports unreachable and caches the failure', async () => {

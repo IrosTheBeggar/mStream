@@ -38,10 +38,12 @@ export function lookupPlaylist(playlistId) {
 
 export function setupBeforeSecurity(mstream) {
   mstream.get('/shared/:playlistId', async (req, res) => {
+    // the page is at the path without a slash at the end
     if (req.path.endsWith('/')) {
-      const matchEnd = req.path.match(/(\/)+$/g);
-      const queryString = req.url.match(/(\?.*)/g) === null ? '' : req.url.match(/(\?.*)/g);
-      return res.redirect(301, req.path.slice(0, (matchEnd[0].length) * -1) + queryString[0]);
+      // the query string goes along as it came
+      const queryStart = req.url.indexOf('?');
+      const queryString = queryStart === -1 ? '' : req.url.slice(queryStart);
+      return res.redirect(301, req.path.slice(0, -1) + queryString);
     }
 
     if (!req.params.playlistId) { throw new WebError('Validation Error', 400); }

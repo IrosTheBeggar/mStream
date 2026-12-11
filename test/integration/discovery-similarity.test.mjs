@@ -83,7 +83,7 @@ async function api(route, body, user = 'admin') {
 }
 
 function openDiscovery() {
-  return new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'));
+  return new DatabaseSync(path.join(server.tmpDir, 'db', 'discovery.db'), { timeout: 5000 });
 }
 
 before(async () => {
@@ -240,7 +240,7 @@ describe('POST /api/v1/discovery/local/similar/tracks', () => {
 
   test('bpmRange filters on LIVE tracks.bpm; null bpm excluded', async () => {
     // Give 'Rise' a live bpm inside the range and 'Highway' one outside.
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
       mdb.prepare("UPDATE tracks SET bpm = 120 WHERE title = 'Rise'").run();
       mdb.prepare("UPDATE tracks SET bpm = 60 WHERE title = 'Highway'").run();
@@ -473,9 +473,8 @@ describe('resolveVisible probe semantics', () => {
   const seedPath = 'testlib/Icarus/Be Somebody/01 - Be Somebody.mp3';
 
   test('genres reach results via the single-track enrichment path', async () => {
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
-      mdb.exec('PRAGMA busy_timeout = 5000');
       mdb.prepare("INSERT OR IGNORE INTO genres (name) VALUES ('Probe Genre')").run();
       const gid = mdb.prepare("SELECT id FROM genres WHERE name = 'Probe Genre'").get().id;
       const rise = mdb.prepare("SELECT id FROM tracks WHERE title = 'Rise'").get();
@@ -496,9 +495,8 @@ describe('resolveVisible probe semantics', () => {
     // (audio-hash.js always writes file_hash), so stash the originals and
     // restore them explicitly — deriving the restore from the mutated row
     // would permanently NULL the scanner's whole-file hash.
-    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'));
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { timeout: 5000 });
     try {
-      mdb.exec('PRAGMA busy_timeout = 5000');
       const orig = mdb.prepare("SELECT id, audio_hash, file_hash FROM tracks WHERE title = 'Neon'").get();
       assert.ok(orig?.audio_hash, 'fixture must have a Neon row with an audio_hash');
       try {
@@ -512,5 +510,100 @@ describe('resolveVisible probe semantics', () => {
           .run(orig.audio_hash, orig.file_hash, orig.id);
       }
     } finally { mdb.close(); }
+  });
+});
+
+// ── artist identity = name_key ───────────────────────────────────────────────
+
+describe('artist identity follows the library, not the catalogue spelling', () => {
+  // Catalogue rows keep the spelling a track had when it was embedded; the
+  // library's artist name is a consensus that 6.28 merged across spellings,
+  // and the scanner has since re-split "Feat." credits. Embed three
+  // unembedded fixture tracks under DRIFTED spellings: two Icarus tracks as
+  // 'ICARUS' / ' icarus', one Vosto track as 'VOSTO' — the Vosto one closest
+  // to the Icarus sound, so it must become Vosto's first doorway. Then a
+  // fourth Icarus track under a whole CREDIT string no spelling fold reaches
+  // ('Icarus Feat. Wex' — the library says the track is Icarus's), and an
+  // ORPHAN row whose file is gone (no library track owns its hash), spelled
+  // 'icarus', which folds to Icarus by its catalogue spelling alone.
+  const drifted = [
+    ['Return', 'ICARUS', vec(0.97, 0.243, 0, 0)],
+    ['Descent', ' icarus', vec(0.93, 0.368, 0, 0)],
+    ['Static', 'VOSTO', vec(0.9, 0.436, 0, 0)],
+  ];
+
+  before(() => {
+    const mdb = new DatabaseSync(path.join(server.tmpDir, 'db', 'mstream.db'), { readOnly: true });
+    const ddb = openDiscovery();
+    try {
+      const hashOf = mdb.prepare(`
+        SELECT COALESCE(t.audio_hash, t.file_hash) AS hash FROM tracks t WHERE t.title = ?
+      `);
+      const ins = ddb.prepare(`
+        INSERT INTO discovery_tracks
+          (audio_hash, updated_at, export_id, artist, title, duration, model_id, model_version, embedding)
+        VALUES (?, 200, ?, ?, ?, 120, 'test-fake', '1', ?)
+      `);
+      for (const [title, spelling, v] of drifted) {
+        const t = hashOf.get(title);
+        assert.ok(t?.hash, `fixture track '${title}' must exist with a hash`);
+        ins.run(t.hash, `anon:${title.toLowerCase()}`, spelling, title, blob(v));
+      }
+      const orbit = hashOf.get('Orbit');
+      assert.ok(orbit?.hash, 'fixture track Orbit must exist with a hash');
+      ins.run(orbit.hash, 'anon:orbit-credit', 'Icarus Feat. Wex', 'Orbit', blob(vec(0.99, 0.141, 0, 0)));
+      ins.run('feedfacefeedfacefeedfacefeedface', 'anon:orphan', 'icarus', 'Long Gone', blob(vec(0.96, 0.28, 0, 0)));
+      ddb.prepare("UPDATE discovery_meta SET value = '200' WHERE key = 'row_seq'").run();
+      ddb.prepare("INSERT OR REPLACE INTO discovery_meta (key, value) VALUES ('index_epoch', '200')").run();
+    } finally { ddb.close(); mdb.close(); }
+  });
+
+  after(() => {
+    const ddb = openDiscovery();
+    try {
+      ddb.prepare("DELETE FROM discovery_tracks WHERE title IN ('Return', 'Descent', 'Static', 'Orbit', 'Long Gone')").run();
+      ddb.prepare("UPDATE discovery_meta SET value = '201' WHERE key = 'row_seq'").run();
+      ddb.prepare("INSERT OR REPLACE INTO discovery_meta (key, value) VALUES ('index_epoch', '201')").run();
+    } finally { ddb.close(); }
+  });
+
+  test('one centroid per artist: drifted spellings, a re-split credit and an orphan all count, and the library names the results', async () => {
+    const { status, body } = await api('/api/v1/discovery/local/similar/artists', { artist: 'Icarus' });
+    assert.equal(status, 200);
+    assert.equal(body.notAnalyzed, false);
+    assert.equal(body.seed.analyzedCount, 6,
+      "2 exact + 2 drifted spellings + the 'Icarus Feat. Wex' credit (the library owns that track) + the orphan spelled 'icarus'");
+
+    // The credit string names Wex, but the track is Icarus's: nothing is Wex's.
+    const wex = await api('/api/v1/discovery/local/similar/artists', { artist: 'Wex' });
+    assert.equal(wex.status, 200);
+    assert.equal(wex.body.notAnalyzed, true, 'a "Feat." credit does not hand the track to the featured artist');
+
+    assert.deepEqual(body.results.map((r) => r.artist), ['Zed', 'Vosto'],
+      'no phantom ICARUS / icarus / VOSTO artists — and Zed (0.9) still beats the Vosto centroid');
+    const vosto = body.results.find((r) => r.artist === 'Vosto');
+    assert.equal(vosto.analyzedCount, 3, "the 'VOSTO' row is Vosto's");
+    assert.deepEqual(vosto.entryPoints.map((e) => e.metadata.title), ['Static', 'Highway'],
+      "the 'VOSTO'-spelled track is the doorway closest to the Icarus sound");
+  });
+
+  test('a seed in any spelling resolves, and the seed echoes the library name', async () => {
+    for (const spelling of ['ICARUS', ' icarus ', 'Icarus']) {
+      const { status, body } = await api('/api/v1/discovery/local/similar/artists', { artist: spelling });
+      assert.equal(status, 200, spelling);
+      assert.equal(body.notAnalyzed, false, spelling);
+      assert.equal(body.seed.artist, 'Icarus', `seed spelled ${JSON.stringify(spelling)} answers under the library's name`);
+      assert.equal(body.seed.analyzedCount, 6, spelling);
+      assert.deepEqual(body.results.map((r) => r.artist), ['Zed', 'Vosto'], spelling);
+    }
+  });
+
+  test('a spelling that exists nowhere verbatim still finds the artist', async () => {
+    // Library 'Vosto', catalogue 'Vosto' + 'VOSTO'; the client says 'vosto'.
+    const { status, body } = await api('/api/v1/discovery/local/similar/artists', { artist: 'vosto' });
+    assert.equal(status, 200);
+    assert.equal(body.seed.artist, 'Vosto');
+    assert.equal(body.seed.analyzedCount, 3);
+    assert.equal(body.notAnalyzed, false);
   });
 });

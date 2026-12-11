@@ -11,10 +11,6 @@
 // export snapshot carries a (model_id, model_version) pin, and the worker
 // re-embeds rows whose pin doesn't match the active model. Adding an engine
 // = one registry entry + (if it's a new kind) one embedder factory below.
-// The project may yet trade the current Apache-licensed CLAP for a
-// non-commercial-licensed model with better music quality (MTG Discogs-
-// EffNet / MERT) if the commercial angle is dropped — this registry is what
-// makes that a config change instead of a rewrite.
 //
 // The default engine is MTG's Discogs-EffNet — the strongest music-specific
 // embedding model available, adopted after the project dropped all
@@ -26,12 +22,36 @@
 // silently vanishing off HF. Bonus: the same inference emits 400 Discogs
 // style activations, which become free genre tags per track.
 //
-// LAION-CLAP (music_and_speech, Apache-2.0) stays selectable for operators
-// who want a permissively-licensed dataset or (future) text→audio queries.
+// ⚠ THE NON-COMMERCIAL LICENSE IS NOW THE ONLY OPTION, DELIBERATELY.
+// LAION-CLAP (music_and_speech, Apache-2.0) used to be selectable here as a
+// permissively-licensed alternative, and was removed — nobody ran it, and it
+// was the sole reason `@huggingface/transformers` was a dependency, which
+// dragged in ~174 MB (onnxruntime-web + sharp + protobufjs) and a high-severity
+// sharp CVE that no published parent allowed us to patch. (onnxruntime-web is
+// back today ON PURPOSE, as a direct dependency and the portable runtime —
+// see embedding-runtime.js; sharp was the problem.) Consequences worth
+// knowing BEFORE you need them:
 //
-// All heavy runtimes are OPTIONAL dependencies imported lazily per model
-// kind — a failed native install must never break the music server; the
-// worker surfaces a clean error instead.
+//   • Every exported discovery dataset now inherits CC BY-NC-SA 4.0 —
+//     non-commercial AND share-alike. If mStream (or an instance, or a
+//     partner) ever needs commercially-usable discovery data, that is a
+//     MODEL decision, not a licensing footnote: a permissive model has to
+//     come back into this registry first.
+//   • CLAP was also the only text↔audio model here — its shared embedding
+//     space is what natural-language search ("dreamy 80s synth ballad")
+//     would have been built on. Only the audio tower was ever wired up, so
+//     nothing regressed, but the capability left with it.
+//
+// If either need shows up, prefer bringing the runtime back as a Rust
+// sidecar (the rust-parser / p2p-sidecar pattern) rather than re-adding the
+// npm chain — that gets the model without re-importing sharp.
+//
+// Runtimes are imported lazily, per model kind, only when there is work.
+// EffNet runs on ONNX Runtime — native (the OPTIONAL onnxruntime-node addon)
+// where it loads, the bundled WebAssembly build (onnxruntime-web) everywhere
+// else; the selection, its reasons and its platform history live in
+// embedding-runtime.js. A failed optional install must never break the
+// music server; the worker surfaces a clean error instead.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -39,6 +59,7 @@ import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { decodePcmF32 } from './audio-analysis-lib.js';
+import { loadEmbeddingRuntime } from './embedding-runtime.js';
 
 // ── Registry ─────────────────────────────────────────────────────────────────
 //
@@ -57,6 +78,15 @@ import { decodePcmF32 } from './audio-analysis-lib.js';
 //                at a fraction of the cost).
 const MODELS_RELEASE_BASE =
   'https://github.com/IrosTheBeggar/mStream/releases/download/discovery-models-1';
+
+// One of MTG's classification heads for Discogs-EffNet, mirrored next to
+// the weights. `positive` is the index of the class the score reports —
+// the files disagree on class order (mood_party is [non_party, party],
+// mood_happy is [happy, non_happy]).
+function effnetHead(key, essentiaName, positive, sha256) {
+  const filename = `${essentiaName}-discogs-effnet-1.onnx`;
+  return { key, positive, file: { filename, url: `${MODELS_RELEASE_BASE}/${filename}`, sha256 } };
+}
 
 export const EMBEDDING_MODELS = {
   // MTG-UPF's Discogs-EffNet (trained on 4M Discogs releases / 400 styles).
@@ -96,18 +126,31 @@ export const EMBEDDING_MODELS = {
     // Style activations >= this probability become genre_tags (top-K).
     tagThreshold: 0.1,
     tagTopK: 5,
-  },
-  'clap-music-and-speech': {
-    kind: 'transformers-clap',
-    hfRepo: 'Xenova/larger_clap_music_and_speech',   // base weights: laion/larger_clap_music_and_speech (Apache-2.0, verified 2026-07-01)
-    version: '1',
-    dim: 512,
-    sampleRate: 48000,
-    segmentSeconds: 10,
-    segmentPositions: [0.25, 0.5, 0.75],
-    dtype: 'fp32',
-    license: 'Apache-2.0',
-    attribution: 'LAION-CLAP (larger_clap_music_and_speech), ONNX conversion by Xenova',
+    // Mood / character heads (essentia.upf.edu/models, classification-
+    // heads): two-class softmax MLPs, ~0.5 MB each, trained on THIS model's
+    // per-patch embeddings — so they run on the same inference's patches
+    // and a track's moods cost no extra decode. Same license and
+    // attribution as the weights. A track's score is the patch average, as
+    // in essentia; the pooled track vector is L2-normalized and is NOT
+    // what the heads were trained on.
+    // `version` is OUR pin for the set (discovery_tracks.mood_version):
+    // bump it when heads are added, removed or replaced, and the worker
+    // re-analyses every embedded track once to catch up.
+    moods: {
+      version: '1',
+      // Score at or above which a label joins mood_tags.
+      tagThreshold: 0.5,
+      heads: [
+        effnetHead('danceable', 'danceability', 0, '9ce9b8c44f1dd5df5ffc124e5d41d67acf254232c1b90c7e057e079ab7cead73'),
+        effnetHead('happy', 'mood_happy', 0, '0ca322819ef137b4b87e9866bffe7370a630e6f1165184ec106326cef6f81e06'),
+        effnetHead('sad', 'mood_sad', 1, '1a50d11c23181bdfdeabc7d6032a2dad829dfc19c3776d2ee57ef1724cb08805'),
+        effnetHead('relaxed', 'mood_relaxed', 1, '8ba6515a1e5943a72b3b475e3a25fc7a2ff04142c3eaa6aa0716fca371efdfff'),
+        effnetHead('aggressive', 'mood_aggressive', 0, 'de36550b5d1660791ad732ed6de6ebfdc3e65dcf50b928b2578ddf103dbfb400'),
+        effnetHead('party', 'mood_party', 1, 'c50ac2106ec2f209dd04ad48756582df0e3f3512235310d1a4a3fcc453745f04'),
+        effnetHead('acoustic', 'mood_acoustic', 0, '56b02abf772b9c1cf528e4d6521d6e09515cedccce47895ee5de8de33fbdf848'),
+        effnetHead('instrumental', 'voice_instrumental', 0, '20155e4c439714b0c45c08644b73c8e12d9dccb173bd4ab9934bf1e5aee837ca'),
+      ],
+    },
   },
   // Deterministic, dependency-free pseudo-embedder. Exists for two reasons:
   // it lets the whole worker/task-queue/export pipeline be tested without a
@@ -122,10 +165,32 @@ export const EMBEDDING_MODELS = {
     segmentPositions: [0.5],
     license: 'GPL-3.0',   // it's just mStream code
     attribution: 'mStream test fixture',
+    // File-less mood heads: scores derived from the vector, so the worker's
+    // mood path (re-pass selection, the mood pin, the mood columns) runs in
+    // tests without the real heads.
+    moods: {
+      version: '1',
+      tagThreshold: 0.5,
+      heads: [{ key: 'danceable' }, { key: 'happy' }],
+    },
   },
 };
 
 export const DEFAULT_EMBEDDING_MODEL = 'effnet-discogs';
+
+// Registry keys that USED to be valid. `scanOptions.discoveryModel` is
+// validated with Joi .valid(...Object.keys(EMBEDDING_MODELS)) and config
+// validation THROWS, so simply deleting a key would turn any config still
+// naming it into a server that refuses to boot — including an operator who
+// tried the model once and left the line in. src/state/config.js coerces
+// these back to the default (and persists) before validation runs.
+// Keep entries here forever; they cost nothing and the alternative is a
+// dead server on upgrade.
+export const RETIRED_EMBEDDING_MODELS = {
+  'clap-music-and-speech':
+    'the LAION-CLAP engine was removed (it required the @huggingface/transformers '
+    + 'runtime, which carried an unpatchable sharp advisory)',
+};
 
 export function getModelSpec(key) {
   const spec = EMBEDDING_MODELS[key];
@@ -239,54 +304,115 @@ export async function ensureModelFile({ filename, url, sha256 }, modelCacheDir) 
   return dest;
 }
 
+/**
+ * The model's mood heads with their files on disk (downloaded once, like
+ * the weights): [{ key, positive, path }], path null for file-less heads.
+ * Throws when a file can't be had — the worker calls this BEFORE picking
+ * work, so a missing mirror only turns moods off for that run instead of
+ * re-selecting the whole library every pass.
+ */
+export async function ensureMoodHeadFiles(spec, modelCacheDir) {
+  const heads = [];
+  for (const head of spec.moods?.heads ?? []) {
+    heads.push({
+      key: head.key,
+      positive: head.positive,
+      path: head.file ? await ensureModelFile(head.file, modelCacheDir) : null,
+    });
+  }
+  return heads;
+}
+
+/**
+ * The mood pin discovery rows should carry under these scanOptions — null
+ * when analyzeMoods is off or the active model has no heads. What the
+ * enqueue pre-check and the status counts compare mood_version against.
+ */
+export function activeMoodVersion(scanOptions) {
+  if (scanOptions?.analyzeMoods === false) { return null; }
+  return EMBEDDING_MODELS[scanOptions?.discoveryModel]?.moods?.version ?? null;
+}
+
+/** Labels whose score reaches the set's threshold, strongest first. */
+export function moodTagsOf(scores, spec) {
+  if (!scores || !spec.moods) { return null; }
+  const tags = Object.entries(scores)
+    .filter(([, p]) => p >= spec.moods.tagThreshold)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k]) => k);
+  return tags.length ? tags : null;
+}
+
 // ── Embedder factories ───────────────────────────────────────────────────────
 
 // Every factory returns { analyzeSignal(Float32Array) → Promise<{
 //   embedding: Float32Array (spec.dim, L2-normalized),
-//   genreTags: string[] | null      // model-derived style tags, when the
-// }> }                              // model has a classification head
+//   genreTags: string[] | null,     // model-derived style tags, when the
+//                                   // model has a classification head
+//   moods: { [key]: number } | null // mood head scores (0–1), when asked
+// }> }                              // for with { moods: true }
 //
-// MTG's Discogs-EffNet through onnxruntime-node, fed by the pure-JS mel
-// front-end in effnet-mel.js — a parity-exact reimplementation of essentia's
+// MTG's Discogs-EffNet through ONNX Runtime — the native onnxruntime-node
+// addon where it loads, the WebAssembly build (onnxruntime-web) otherwise;
+// embedding-runtime.js picks — fed by the pure-JS mel front-end in
+// effnet-mel.js, a parity-exact reimplementation of essentia's
 // TensorflowInputMusiCNN (the pipeline the model was trained on), ~20×
 // faster than the WASM-per-frame original and with no AGPL dependency in
 // this path. One inference yields both the 1280-d embedding and the
-// 400-style activations (→ genre tags).
-async function createEffnetEmbedder(spec, { modelCacheDir } = {}) {
-  let ort;
-  try {
-    // NOTE for Bun `--compile`: onnxruntime-node's loader requires a
-    // per-(platform,arch) .node binary that upstream doesn't ship for every
-    // target, so bundling it breaks cross-builds. It is marked `--external`
-    // in scripts/build-bun.mjs — concatenation tricks don't help because
-    // Bun's bundler constant-folds them. In a standalone binary this import
-    // fails at runtime and lands in the catch below.
-    ort = (await import('onnxruntime-node')).default;
-  } catch (err) {
-    // Distinguish "the package isn't there" from "it's there but this OS
-    // can't load it". onnxruntime ships glibc-only binaries; on musl they
-    // load through a glibc compat layer, and a modern one genuinely works —
-    // verified 2026-07 on Alpine 3.24 + gcompat (the linuxserver.io image,
-    // x64 and arm64): loads AND runs inference. The dlopen-failure hint
-    // below is for systems that still can't — no compat layer, or one too
-    // old to cover onnxruntime's fortified symbols.
-    const muslHint = /ld-linux|Error relocating|ERR_DLOPEN/i.test(`${err.message} ${err.code || ''}`)
-      ? ' — this system cannot load onnxruntime’s glibc binaries (on musl/Alpine, install or update the gcompat package; otherwise use a glibc-based image such as Debian/Ubuntu)'
-      : '';
-    const e = new Error(`onnxruntime-node is not available — the '${spec.weights.filename}' embedding model cannot run${muslHint} (${err.message})`);
-    e.dependencyMissing = true;
-    throw e;
-  }
+// 400-style activations (→ genre tags). `runtime` ('auto' | 'native' |
+// 'wasm') and `threads` come from scanOptions via the worker; `moods` adds
+// the mood heads, run on that inference's per-patch embeddings.
+async function createEffnetEmbedder(spec, { modelCacheDir, runtime = 'auto', threads, moods = false } = {}) {
   const { createMelExtractor } = await import('./effnet-mel.js');
   const { melFrames } = createMelExtractor();
 
   const modelPath = await ensureModelFile(spec.weights, modelCacheDir);
   const labelsPath = await ensureModelFile(spec.labels, modelCacheDir);
   const classes = JSON.parse(fs.readFileSync(labelsPath, 'utf8')).classes;
+  // Both runtimes take the model as bytes (the file was just read for its
+  // checksum anyway), and the wasm build can only open paths through fetch
+  // — bytes sidestep that on every platform.
+  const modelBytes = new Uint8Array(fs.readFileSync(modelPath));
 
-  const session = await ort.InferenceSession.create(modelPath);
+  // Loading the runtime AND building the session are one step so that a
+  // native install that imports but can't create a session still ends on
+  // the wasm build (auto mode). Failure of every candidate rejects with
+  // dependencyMissing — the worker's exit-4 contract. The model file on
+  // disk feeds the out-of-process probe of the native addon, so the probe
+  // exercises the same session build this process is about to attempt.
+  const loaded = await loadEmbeddingRuntime({
+    setting: runtime,
+    threads,
+    probeModelPath: modelPath,
+    createSession: (ort, sessionOptions) => ort.InferenceSession.create(modelBytes, sessionOptions),
+  });
+  const { ort, session } = loaded;
+
+  // The heads ride the runtime and session options the weights ended on.
+  // A head that won't load costs the moods, never the embeddings:
+  // hasMoods tells the worker which it got.
+  const moodHeads = [];
+  let moodError = null;
+  if (moods) {
+    try {
+      for (const head of await ensureMoodHeadFiles(spec, modelCacheDir)) {
+        const bytes = new Uint8Array(fs.readFileSync(head.path));
+        moodHeads.push({ ...head, session: await ort.InferenceSession.create(bytes, loaded.sessionOptions) });
+      }
+    } catch (err) {
+      moodHeads.length = 0;
+      moodError = err?.message || String(err);
+    }
+  }
 
   return {
+    hasMoods: moodHeads.length > 0,
+    moodError,
+    // Which runtime serves this embedder, how many threads, and which
+    // candidates were passed over (and why) — the worker reports all three.
+    runtime: loaded.runtime,
+    threads: loaded.threads,
+    skippedRuntimes: loaded.skipped,
     // Core path: pre-cut segments (either sliced from one decoded signal by
     // analyzeSignal below, or seek-decoded windows from analyzeFile).
     async analyzeSegments(segs) {
@@ -331,9 +457,26 @@ async function createEffnetEmbedder(spec, { modelCacheDir } = {}) {
         .slice(0, spec.tagTopK)
         .map((s) => s.name);
 
+      // One batch per head over every patch's raw embedding; the score is
+      // the patch average of the head's positive class.
+      let moodScores = null;
+      if (moodHeads.length) {
+        const input = new ort.Tensor('float32', out.embeddings.data, out.embeddings.dims);
+        moodScores = {};
+        for (const head of moodHeads) {
+          const res = await head.session.run({ [head.session.inputNames[0]]: input });
+          const act = res[head.session.outputNames[0]];
+          const k = act.dims[1];
+          let sum = 0;
+          for (let i = 0; i < act.dims[0]; i++) { sum += act.data[i * k + head.positive]; }
+          moodScores[head.key] = Math.round((sum / act.dims[0]) * 1e4) / 1e4;
+        }
+      }
+
       return {
         embedding: l2normalize(meanPool(perPatchEmb)),
         genreTags: genreTags.length ? genreTags : null,
+        moods: moodScores,
       };
     },
     // Whole-signal path (callers without a known duration): cut the fixed
@@ -345,52 +488,17 @@ async function createEffnetEmbedder(spec, { modelCacheDir } = {}) {
   };
 }
 
-// LAION-CLAP through transformers.js. The processor computes the model's mel
-// patches from a raw Float32Array directly — no essentia, no wav wrapping.
-// Model files download to `modelCacheDir` on first use (set it — the default
-// cache would land inside node_modules); loading takes ~20 s, so the worker
-// creates ONE embedder per run.
-async function createClapEmbedder(spec, { modelCacheDir } = {}) {
-  let transformers;
-  try {
-    // NOTE for Bun `--compile`: this package (via its onnxruntime-node
-    // dependency) requires per-platform .node binaries that upstream doesn't
-    // ship for every target, so bundling it breaks cross-builds. It is marked
-    // `--external` in scripts/build-bun.mjs — concatenation tricks don't help
-    // here because Bun's bundler constant-folds them. In a standalone binary
-    // this import fails at runtime and lands in the catch below.
-    transformers = await import('@huggingface/transformers');
-  } catch (err) {
-    // Optional dependency absent (install failed / pruned / not bundled).
-    // The worker turns this into a clean fatal event; the music server
-    // itself is unaffected.
-    const e = new Error(`@huggingface/transformers is not installed — the '${spec.hfRepo}' embedding model cannot run (${err.message})`);
-    e.dependencyMissing = true;
-    throw e;
-  }
-  const { AutoProcessor, ClapAudioModelWithProjection, env } = transformers;
-  if (modelCacheDir) { env.cacheDir = modelCacheDir; }
-
-  const processor = await AutoProcessor.from_pretrained(spec.hfRepo);
-  const model = await ClapAudioModelWithProjection.from_pretrained(spec.hfRepo, { dtype: spec.dtype });
-
-  return {
-    async analyzeSignal(signal) {
-      const segEmbeds = [];
-      for (const seg of segments(signal, spec)) {
-        const inputs = await processor(seg);
-        const { audio_embeds: audioEmbeds } = await model(inputs);
-        segEmbeds.push(Float32Array.from(audioEmbeds.data));
-      }
-      return { embedding: l2normalize(meanPool(segEmbeds)), genreTags: null };
-    },
-  };
-}
-
 // Deterministic pseudo-embedder: dim buckets of per-band RMS over the
 // segment. Same audio → same vector, on every platform, no dependencies.
-function createFakeEmbedder(spec) {
+// Its mood "heads" read the vector's leading components (non-negative, and
+// ≤ 1 after normalization).
+function createFakeEmbedder(spec, { moods = false } = {}) {
   return {
+    runtime: 'fake',
+    threads: null,
+    skippedRuntimes: [],
+    hasMoods: Boolean(moods && spec.moods),
+    moodError: null,
     // Not declared async (nothing to await) — callers `await` it anyway,
     // which is a no-op on a plain value, so the interface stays uniform
     // with the real embedders.
@@ -407,7 +515,12 @@ function createFakeEmbedder(spec) {
         }
         return v;
       });
-      return { embedding: l2normalize(meanPool(segEmbeds)), genreTags: null };
+      const embedding = l2normalize(meanPool(segEmbeds));
+      const moodScores = moods && spec.moods
+        ? Object.fromEntries(spec.moods.heads.map((h, i) =>
+          [h.key, Math.round(embedding[i % spec.dim] * 1e4) / 1e4]))
+        : null;
+      return { embedding, genreTags: null, moods: moodScores };
     },
   };
 }
@@ -422,8 +535,7 @@ export async function createEmbedder(key, opts = {}) {
   const spec = getModelSpec(key);
   switch (spec.kind) {
     case 'effnet-discogs': return { spec, ...(await createEffnetEmbedder(spec, opts)) };
-    case 'transformers-clap': return { spec, ...(await createClapEmbedder(spec, opts)) };
-    case 'fake': return { spec, ...createFakeEmbedder(spec) };
+    case 'fake': return { spec, ...createFakeEmbedder(spec, opts) };
     default: throw new Error(`no embedder factory for model kind '${spec.kind}'`);
   }
 }
@@ -440,7 +552,8 @@ export async function createEmbedder(key, opts = {}) {
  * to the original full decode, which is also the path for tracks short
  * enough to fit inside one window.
  *
- * @returns {Promise<{embedding: Float32Array, genreTags: string[]|null}>}
+ * @returns {Promise<{embedding: Float32Array, genreTags: string[]|null,
+ *   moods: Object<string, number>|null}>}
  */
 export async function analyzeFile(embedder, audioPath, ffmpegBin, { maxSeconds = 600, timeoutMs, durationSec } = {}) {
   const spec = embedder.spec;

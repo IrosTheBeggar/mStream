@@ -3,7 +3,8 @@
 **Status: implemented. The sidecar's source and releases live in
 [IrosTheBeggar/mstream-p2p-sidecar](https://github.com/IrosTheBeggar/mstream-p2p-sidecar);
 mStream keeps only committed text manifests that pin a release, and fetches
-on first use. rust-parser and rust-server-audio are outlined at the bottom
+on first use. mstream-player (server audio) now follows the same pattern;
+rust-parser is outlined at the bottom
 (later phases, not built).**
 
 ## The problem this solved
@@ -50,13 +51,22 @@ is fetched only when the discovery network is turned on.
    hash or probe deletes the download and the feature degrades with the
    cause in the log. `stop()` during the download window is handled by a
    start-generation gate so an aborted start can never orphan a sidecar.
-4. **Humans always win.** Resolution order: nested-clone dev build
-   (`p2p-sidecar/target/release/`, the directory is gitignored for exactly
-   this) → operator-placed binary in `bin/p2p-sidecar/` → managed install.
-   The fetcher records its own installs in `.fetched.json`; anything
-   without a receipt entry is operator property, never refreshed or
-   replaced. Receipted installs *are* refreshed when the manifest pins a
-   newer release.
+4. **One pinned sidecar everywhere; the dev build is the one override.**
+   Resolution order: nested-clone dev build (`p2p-sidecar/target/release/`,
+   gitignored for exactly this — the development loop, and the self-built
+   path for platforms the manifest doesn't pin) → `bin/p2p-sidecar/` →
+   managed install. Where the manifest pins this platform, whatever sits at
+   the non-dev paths must **hash to the pin**: a drifted binary — stale
+   fetch, hand-copied build, bit rot — is replaced with the pinned build
+   where the path is writable, or bypassed for the managed install where it
+   isn't (a bundle's read-only staging). If the pinned build can't be
+   fetched either, the start fails with the cause rather than running the
+   drifted binary; the boot-retry ladder keeps trying. This is deliberate:
+   provenance used to buy exemption ("operator property, never touched"),
+   which meant different install types could quietly run different sidecar
+   behaviour — and a stale binary could reintroduce a fixed bug. The
+   `.fetched.json` receipt remains as provenance only. Platforms with no
+   manifest entry keep the old behaviour: whatever exists is used untouched.
 5. **Release bundles don't use any of this**: they ship the sidecar staged
    next to the server at bundle-build time (fetched from the same release
    assets, sha256-verified, and Authenticode-signed on Windows along with
@@ -107,22 +117,36 @@ is fetched only when the discovery network is turned on.
   mirror serving the same asset files, or hand-place a binary (never
   touched).
 
-## Later phases (not built): rust-parser and rust-server-audio
+## Later phases: rust-parser (server audio: DONE)
 
-Both families are still CI-committed binaries in this repo (~1.6 GB of
-rust-parser history already), and both ARE staged into release bundles and
-tag-asserted, so their moves touch the release path:
+**Server audio moved (this pattern's second user):** the in-tree
+`rust-server-audio` crate turned out to be a stale fork of
+[IrosTheBeggar/mstream-terminal-player](https://github.com/IrosTheBeggar/mstream-terminal-player)
+(one binary, two faces: interactive terminal player + the headless engine
+mStream spawns via the legacy `--port` contract). mStream now pins that
+repo's releases in `bin/mstream-player/manifest.json`, fetches at bundle
+time (`scripts/build-bun.mjs`) and on first use for npm/source installs
+(`src/util/mstream-player-bootstrap.js`), and the `--version` one-shot is
+the execution probe. Deviations from the sidecar recipe, all deliberate:
+no musl build (server audio needs a sound device; musl bundles ship
+without it, as always), no manifest fragments (one release workflow
+publishes one complete `manifest.json`; the update script
+`scripts/update-mstream-player-manifest.mjs` filters it to the platform
+binaries and re-downloads + re-hashes each before pinning), and the
+upstream darwin binaries arrive Developer-ID-signed by the same team —
+mStream's bundle sign walk re-signs them like any other staged Mach-O.
+
+rust-parser (the whale — ~1.6 GB of history) is still CI-committed and
+remains the last family to move:
 
 - Same shape: crate to its own repo (or stay in-tree with a
-  binaries-to-release-assets move only — decide per family), versioned
-  releases with fragments, committed pins here.
+  binaries-to-release-assets move only), versioned releases with
+  fragments, committed pins here.
 - `scripts/build-bun.mjs` fetches manifest-pinned assets at bundle time
-  instead of copying `bin/` (the sidecar's Phase D staging is the
+  instead of copying `bin/` (the sidecar and player staging blocks are the
   template); Windows VersionInfo stamping is unaffected (it already stamps
   the staged copy).
 - build-bun's tag asserts move from the `.source-tree` stamps to the
   manifests' pins — and gain a per-binary hash check the stamps never had.
-- Runtime fallbacks (JS scanner, CLI players) already provide the
-  degradation net for a fetch-on-first-use path for npm/source users.
-- Sequence: let a few sidecar release cycles prove the ritual, then
-  rust-parser (the whale), then rust-server-audio.
+- The JS scanner already provides the degradation net for a
+  fetch-on-first-use path for npm/source users.

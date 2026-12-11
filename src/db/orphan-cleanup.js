@@ -50,7 +50,9 @@ const ORPHAN_CHUNK_SIZE = 500;
 // would-be beneficiary is the sleeping process itself.
 const YIELD_MIN_MS = 10;
 const YIELD_JITTER_MS = 11; // yield = 10..=20ms
-function chunkYield() {
+// Exported for the album aggregate refresh (src/db/album-aggregate.js),
+// which chunks its writes on the same cooperate-with-writers pattern.
+export function chunkYield() {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
     YIELD_MIN_MS + Math.floor(Math.random() * YIELD_JITTER_MS));
 }
@@ -217,15 +219,14 @@ const ORPHAN_GENRES_SQL = 'SELECT id FROM genres WHERE NOT EXISTS (SELECT 1 FROM
 // MOVE RE-HOMING (`moveRehome: { libraryId }`): a doomed candidate whose
 // content hash matches a LIVE row is a moved/renamed file, and the
 // path-keyed user references that would otherwise dangle forever —
-// playlist_tracks ("<vpath>/<rel>", see the Subsonic playlist join),
-// cue_points and play_events (rel + library_id) — are rewritten to the
-// survivor's path BEFORE the chunk's DELETE. That ordering is the crash
-// safety: dying between rewrite and delete leaves references pointing at
-// the live file and the old row still sweepable next scan (the rewrites
-// then no-op). Targets are every tracks row NOT itself a candidate: rows
-// the walk accounted for, rows inserted mid-scan, and rows of OTHER
-// libraries (a cross-library move heals when the destination library was
-// scanned first). Lookup tries audio_hash first (survives tag edits),
+// playlist_tracks ("<vpath>/<rel>") — are rewritten to the survivor's
+// path BEFORE the chunk's DELETE. That ordering is the crash safety:
+// dying between rewrite and delete leaves references pointing at the
+// live file and the old row still sweepable next scan (the rewrites then
+// no-op). Targets are every tracks row NOT itself a candidate: rows the
+// walk accounted for, rows inserted mid-scan, and rows of OTHER libraries
+// (a cross-library move heals when the destination library was scanned
+// first). Lookup tries audio_hash first (survives tag edits),
 // then file_hash (covers pre-audio_hash rows); ties resolve
 // deterministically — same library, then same basename, then lowest
 // (library_id, filepath) — so both scanners converge on one answer, and
@@ -422,26 +423,6 @@ export function deleteStaleTracks(db, candidates, expectedSchemaVersion = null,
         .run(...plPairs.flat(), ...plPairs.map(p => p[0]));
       movedRefs += r.changes;
     }
-
-    // cue_points / play_events key on (filepath, library_id). Every SET
-    // expression sees the PRE-update row, so both CASEs key off the
-    // original filepath value; batched per chunk so each table is
-    // scanned once, not once per pair (play_events has no filepath
-    // index and can be large).
-    for (const table of ['cue_points', 'play_events']) {
-      const r = db.prepare(
-        `UPDATE ${table} SET filepath = CASE filepath ${
-          pairs.map(() => 'WHEN ? THEN ?').join(' ')} ELSE filepath END,
-           library_id = CASE filepath ${
-          pairs.map(() => 'WHEN ? THEN ?').join(' ')} ELSE library_id END
-         WHERE library_id = ? AND filepath IN (${pairs.map(() => '?').join(',')})`)
-        .run(
-          ...pairs.flatMap(({ c, t }) => [c.filepath, t.filepath]),
-          ...pairs.flatMap(({ c, t }) => [c.filepath, t.library_id]),
-          rehome.libraryId,
-          ...pairs.map(({ c }) => c.filepath));
-      movedRefs += r.changes;
-    }
   };
 
   let total = 0;
@@ -494,13 +475,28 @@ export function deleteStaleTracks(db, candidates, expectedSchemaVersion = null,
       }
       const kind = listing.get(name);
       if (kind === KIND_FILE) {
-        survivors++;
+        // Walk-faithful presence also applies the walk's SIZE rule: a
+        // zero-byte file is never indexed (scanner.mjs collectFiles), so a
+        // row whose file is empty now — indexed before the rule, or
+        // truncated since — converges out like an unsupported extension.
+        // An unreadable stat is unverifiable: kept, like an unreadable
+        // listing.
+        let size;
+        try { size = fs.statSync(path.join(libraryRoot, c.filepath)).size; }
+        catch (_err) { size = null; }
+        if (size === null) { skipped++; }
+        else if (size === 0) { doomed.push(c); }
+        else { survivors++; }
       } else if (kind === KIND_SYMLINK && followSymlinks) {
         // Walk-faithful: a symlink the walk would follow counts as
-        // present only if its target resolves to a regular file now.
+        // present only if its target resolves to a regular, non-empty
+        // file now (the walk stats through the link and applies the same
+        // size rule).
         let present;
-        try { present = fs.statSync(path.join(libraryRoot, c.filepath)).isFile(); }
-        catch (err) {
+        try {
+          const st = fs.statSync(path.join(libraryRoot, c.filepath));
+          present = st.isFile() && st.size > 0;
+        } catch (err) {
           present = (err.code === 'ENOENT' || err.code === 'ENOTDIR') ? false : null;
         }
         if (present === null) { skipped++; }
@@ -554,6 +550,8 @@ export function deleteStaleTracks(db, candidates, expectedSchemaVersion = null,
       // the old per-chunk re-SELECT was immune by construction — this
       // keeps the property.) AUTOINCREMENT already guarantees ids are
       // never reused, so the pair is stable evidence.
+      // (V71: the albums these rows leave are flagged for the aggregate
+      // refresh by the tracks_ad_agg trigger — nothing to do here.)
       const r = db.prepare(
         `DELETE FROM tracks WHERE (id, filepath) IN (VALUES ${
           doomed.map(() => '(?, ?)').join(',')})`,

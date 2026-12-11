@@ -1,0 +1,20 @@
+{
+  "family": "yt-dlp",
+  "schema": 2,
+  "repo": "yt-dlp/yt-dlp",
+  "tag": "2026.11.23",
+  "release": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23",
+  "publishedAt": "2026-11-23T23:49:56Z",
+  "assets": {
+    "yt-dlp-linux-x64-musl": {
+      "file": "yt-dlp_musllinux",
+      "sha256": "2c8e854c85f713bee8fa654ba40f39952f0885d9581b90fe7c911ffa56ee2366",
+      "size": 41238000
+    },
+    "yt-dlp-linux-arm64-musl": {
+      "file": "yt-dlp_musllinux_aarch64",
+      "sha256": "af5ea01471dc4ba7df0093ab089c27c156fc2ee9d0210e2bb3a498c13b44f16b",
+      "size": 40544760
+    }
+  }
+}

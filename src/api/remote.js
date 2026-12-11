@@ -1,4 +1,3 @@
-import url from 'url';
 import path from 'path';
 import fs from 'fs/promises';
 import Joi from 'joi';
@@ -8,6 +7,7 @@ import { WebSocketServer } from 'ws';
 import winston from 'winston';
 import * as config from '../state/config.js';
 import * as db from '../db/manager.js';
+import { quoteForLog } from '../util/log-text.js';
 import { joiValidate } from '../util/validation.js';
 import WebError from '../util/web-error.js';
 
@@ -53,19 +53,58 @@ export function stop() {
   wss = null;
 }
 
+// Why a connection was turned away at the handshake. The message is the
+// reason, for the log, and never holds the token.
+class Refused extends Error {}
+
+// The claims of a token that may open a jukebox session on a server with
+// accounts: an account's own login token, for an account that still exists.
+// Throws Refused, with the reason, for everything else.
+//
+// That this server signed it is not enough to go on. Every kind of token the
+// server hands out carries the same signature: the one in a shared-playlist
+// link (api/shared.js), a federation guest's (state/federation-guest.js), and
+// the session token this handshake itself answers with, which goes to
+// whoever is given the remote. That session token reads everything its
+// account can (api/auth.js buildJukeboxUser). While any signed token was
+// taken here, a link to one playlist could be traded in for the sharer's
+// whole library, and a remote-control guest could open a session of their
+// own that outlived the one they were invited to.
+function loginClaims(token) {
+  if (!token) { throw new Refused('no token'); }
+  let claims;
+  try {
+    claims = jwt.verify(token, config.program.secret);
+  } catch (err) {
+    // The library's message can quote the token's text: quoted for the log,
+    // it stays on the line the refusal is written on.
+    throw new Refused(`a token that does not verify (${quoteForLog(err.message)})`);
+  }
+  if (claims === null || typeof claims !== 'object') { throw new Refused('a token that names nobody'); }
+  if (claims.jukebox === true) { throw new Refused('a remote-control guest token'); }
+  if (claims.shareToken === true) { throw new Refused('a shared-playlist token'); }
+  if (claims.federationGuest === true) { throw new Refused('a federation guest token'); }
+  if (typeof claims.username !== 'string' || claims.username === '') { throw new Refused('a token that names nobody'); }
+  if (!db.getUserByUsername(claims.username)) { throw new Refused('a token for an account that does not exist'); }
+  return claims;
+}
+
 export function setupAfterAuth(mstream, server) {
   wss = new WebSocketServer({ server: server, verifyClient: (info, cb) => {
     try {
       let decoded;
       const allUsers = db.getAllUsers ? db.getAllUsers() : [];
+      // A request target (`/?token=…&code=…`) needs a base to parse. Not
+      // url.parse(): it is deprecated (DEP0169), and Bun 1.4.4 warns at runtime.
+      const query = new URL(info.req.url, 'http://localhost').searchParams;
+      // A server with no accounts is open to everyone, and so is this door:
+      // the token is not looked at.
       if (allUsers.length !== 0) {
-        const token = url.parse(info.req.url, true).query.token;
-        if (!token) { throw new Error('Token Not Found'); }
-        decoded = jwt.verify(token, config.program.secret);
+        decoded = loginClaims(query.get('token'));
       }
 
-      info.req.code = url.parse(info.req.url, true).query.code;
-      if (info.req.code in clients) { throw new Error('Code In Use'); }
+      info.req.code = query.get('code');
+      if (info.req.code in clients) { throw new Refused('a code that is in use'); }
 
       info.req.jwt = jwt.sign({
         username: decoded !== undefined ? decoded.username : 'mstream-user',
@@ -73,7 +112,13 @@ export function setupAfterAuth(mstream, server) {
       }, config.program.secret);
       cb(true);
     }catch (err) {
-      winston.error('WS Connection Failed', { stack: err })
+      if (err instanceof Refused) {
+        // Someone turned away at a login gate is a probing signal, as at the
+        // auth wall: one line at warn, with the reason and never the token.
+        winston.warn(`Jukebox connection refused from ${info.req.socket?.remoteAddress}: ${err.message}`);
+      } else {
+        winston.error('WS Connection Failed', { stack: err })
+      }
       cb(false, 401, 'Unauthorized');
     }
   }});

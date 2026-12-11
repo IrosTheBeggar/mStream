@@ -15,6 +15,8 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { canonicalFields, stampWindowsVersionInfo } from './win-versioninfo.mjs';
+import { fetchBytesWithRetry } from './fetch-retry.mjs';
+import { choosePlayerAsset, playerFileDescription, stagedLine } from './mstream-player-asset.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -72,16 +74,18 @@ const winMeta = canonicalFields(pkg);
 const winVersion = winMeta.version;
 
 const buildArgs = ['build', '--compile', `--target=${t.bun}`];
-// The discovery feature's ML runtimes CANNOT be bundled: onnxruntime-node's
-// loader requires a per-(platform,arch) native binary that upstream doesn't
-// ship for every target (darwin-x64 has none at all), and Bun folds
-// process.platform/arch to the COMPILE TARGET's constants, so any target
-// missing its binary fails the build at resolve time. External = left as a
-// runtime import instead; in a standalone binary that import fails cleanly
-// and the discovery worker reports the model runtime as unavailable (the
-// dependencyMissing path in src/db/discovery-features-lib.js). Discovery in
-// Bun bundles awaits a sidecar-staging strategy like iroh's below.
-buildArgs.push('--external', '@huggingface/transformers', '--external', 'onnxruntime-node');
+// The discovery feature's NATIVE ML runtime cannot be bundled: onnxruntime-node
+// loads a per-(platform,arch) addon that upstream doesn't ship for every
+// target (darwin-x64 has none at all), and Bun folds process.platform/arch to
+// the COMPILE TARGET's constants, so any target missing its binary fails the
+// build at resolve time. External = left as a runtime import; and since Bun
+// 1.3.4 a standalone binary doesn't resolve external packages at all, so in a
+// bundle that import can never succeed (issue #999). That is by design now:
+// in a bundle the embedding worker never tries native and runs the
+// WebAssembly build of the same runtime (onnxruntime-web, a regular
+// dependency that bundles like any other JS), whose two runtime files are
+// staged into bin/onnxruntime-web below. Selection: src/db/embedding-runtime.js.
+buildArgs.push('--external', 'onnxruntime-node');
 if (t.win && process.platform === 'win32') {
   buildArgs.push(
     '--windows-icon=build/mstream-logo-cut.ico',
@@ -207,11 +211,13 @@ if (launcherSrc) {
 // bundle stages the glibc variants AND additionally the static -musl rust-parser
 // as a universal fallback — it's fully static and runs on ANY libc, and the
 // scanner self-heals to it when the shipped glibc parser is too new for an older
-// host glibc (needs GLIBC_2.34; see tryMuslRetry() in src/db/task-queue.js),
-// keeping native-speed scanning on older-glibc distros (RHEL/Rocky 8, Ubuntu
-// 20.04, Amazon Linux 2, Debian 11) instead of the ~16x-slower JS fallback.
-// rust-server-audio has no musl build, so musl bundles ship without it
-// (server-audio is opt-in). Each entry is skipped gracefully if not committed.
+// host glibc (the parser is linked against glibc 2.28 — build-rust-parser.yml —
+// see findRustParser()/tryMuslRetry() in src/db/task-queue.js), keeping
+// native-speed scanning on older-glibc distros (Ubuntu 18.04, Amazon Linux 2,
+// Debian 9) instead of the ~16x-slower JS fallback.
+// Each entry is skipped gracefully if not committed. (mstream-player — the
+// server-audio engine — is not in this list: like the p2p sidecar it left
+// git and is fetched from its pinned release below.)
 //
 // SIGN-LOAD-BEARING LAYOUT (darwin): build-bun.yml's sign step walks
 // Contents/MacOS for Mach-Os (these sidecars + the iroh .node), signs
@@ -221,8 +227,7 @@ if (launcherSrc) {
 // wiring — update that step in the same PR.
 const libc = t.musl ? '-musl' : '';
 const sidecars = [
-  ['rust-parser',       `rust-parser-${t.plat}-${t.arch}${libc}${t.ext}`],
-  ['rust-server-audio', `rust-server-audio-${t.plat}-${t.arch}${libc}${t.ext}`],
+  ['rust-parser', `rust-parser-${t.plat}-${t.arch}${libc}${t.ext}`],
 ];
 if (t.plat === 'linux' && !t.musl) {
   sidecars.push(['rust-parser', `rust-parser-${t.plat}-${t.arch}-musl`]);
@@ -242,8 +247,7 @@ if (t.plat === 'linux' && !t.musl) {
 // the pinned release assets, not from bin/ — but its Windows copy joins the
 // same stamped set and the same $known list.)
 const sidecarDescription = {
-  'rust-parser':       'mStream Library Scanner',
-  'rust-server-audio': 'mStream Server Audio',
+  'rust-parser': 'mStream Library Scanner',
 };
 for (const [dir, file] of sidecars) {
   const src = join(root, 'bin', dir, file);
@@ -267,6 +271,43 @@ for (const [dir, file] of sidecars) {
     }
   } else {
     console.warn(`  sidecar not found, skipping: bin/${dir}/${file}`);
+  }
+}
+
+// ONNX Runtime's WebAssembly build — the discovery-embedding worker's runtime
+// in every bundle (the native addon can't ship here; see the --external note
+// above). Two files from the onnxruntime-web package: the .wasm module and
+// the .mjs glue its worker threads import. They MUST be real files on disk —
+// the worker threads can't load from Bun's virtual filesystem — and the
+// server resolves them at appRoot/bin/onnxruntime-web (wasmRuntimeDir in
+// src/db/embedding-runtime.js). On macOS the real files live in
+// Contents/Resources with a relative symlink from MacOS/bin, exactly like
+// webapp/: codesign's nested-code scan rejects loose non-Mach-O files under
+// MacOS, and a symlink is sealed as a symlink. CI without the package = a
+// broken release (every bundle would silently lose recommendations), so fail
+// loud there; a local build without node_modules warns and ships without.
+{
+  const ortDist = join(root, 'node_modules', 'onnxruntime-web', 'dist');
+  const files = ['ort-wasm-simd-threaded.wasm', 'ort-wasm-simd-threaded.mjs'];
+  const missing = files.filter((f) => !existsSync(join(ortDist, f)));
+  if (missing.length) {
+    const why = `node_modules/onnxruntime-web/dist is missing ${missing.join(', ')} (run npm ci)`;
+    if (process.env.CI && !process.env.MSTREAM_ALLOW_MISSING_ORT_WASM) {
+      console.error(`  FATAL: ONNX Runtime wasm staging failed for ${key}: ${why} (set MSTREAM_ALLOW_MISSING_ORT_WASM=1 to bundle without it on purpose)`);
+      process.exit(1);
+    }
+    console.warn(`  onnxruntime-web runtime not staged (${why}) — this bundle cannot build recommendations`);
+  } else {
+    const realDir = isMac
+      ? join(stageDir, 'mStream.app', 'Contents', 'Resources', 'onnxruntime-web')
+      : join(contentRoot, 'bin', 'onnxruntime-web');
+    mkdirSync(realDir, { recursive: true });
+    for (const f of files) { cpSync(join(ortDist, f), join(realDir, f)); }
+    if (isMac) {
+      mkdirSync(join(contentRoot, 'bin'), { recursive: true });
+      symlinkSync(join('..', '..', 'Resources', 'onnxruntime-web'), join(contentRoot, 'bin', 'onnxruntime-web'));
+    }
+    console.log(`  staged ONNX Runtime wasm: bin/onnxruntime-web/{${files.join(',')}}`);
   }
 }
 
@@ -319,9 +360,7 @@ for (const [dir, file] of sidecars) {
     if (!bytes) {
       console.log(`  fetching p2p-sidecar: ${url}`);
       try {
-        const res = await fetch(url, { redirect: 'follow' });
-        if (!res.ok) { throw new Error(`HTTP ${res.status}`); }
-        bytes = Buffer.from(await res.arrayBuffer());
+        bytes = await fetchBytesWithRetry(url, { label: 'p2p-sidecar' });
       } catch (err) {
         bytes = null;
         skip(`download failed: ${err.message}`);
@@ -355,13 +394,152 @@ for (const [dir, file] of sidecars) {
   }
 }
 
+// Runtime-fetch pin manifests travel WITH the bundle. The ffmpeg bootstrap
+// (src/util/ffmpeg-bootstrap.js) deliberately downloads on first use — the
+// binaries are ~60-130 MB of GPL code we don't redistribute — and reads its
+// pin set from appRoot/bin/ffmpeg/manifest.json at runtime, so a bundle
+// without the file boots with ffmpeg permanently unavailable ("No pinned
+// ffmpeg build for <platform>", observed on the first post-pin bundle).
+// The p2p-sidecar manifest backs that family's runtime-fetch rung for
+// bundles built without the baked binary (MSTREAM_ALLOW_MISSING_SIDECAR /
+// offline local builds) — the "falls back to runtime fetch" promise above
+// holds only if the pins ship. yt-dlp is never baked: it is fetched on first
+// use and kept current daily (src/util/yt-dlp-bootstrap.js), so a bundle
+// only ever carries its pins. macOS: real file in Contents/Resources,
+// relative symlink from MacOS/bin/<family>/ — codesign's nested-code scan
+// rejects loose non-Mach-O files under MacOS (the same rule that put
+// webapp/ and install.sh in Resources), a symlink is sealed as a symlink,
+// and the runtime's appRoot-relative read resolves through it unchanged.
+for (const m of [
+  { family: 'ffmpeg', file: 'manifest.json' },
+  { family: 'p2p-sidecar', file: t.musl ? 'manifest-musl.json' : 'manifest.json' },
+  { family: 'yt-dlp', file: t.musl ? 'manifest-musl.json' : 'manifest.json' },
+  ...(t.musl ? [] : [{ family: 'mstream-player', file: 'manifest.json' }]),
+]) {
+  const src = join(root, 'bin', m.family, m.file);
+  const destDir = join(contentRoot, 'bin', m.family);
+  mkdirSync(destDir, { recursive: true });
+  if (isMac) {
+    const resRoot = join(stageDir, 'mStream.app', 'Contents', 'Resources');
+    const resName = `${m.family}-${m.file}`;
+    mkdirSync(resRoot, { recursive: true });
+    cpSync(src, join(resRoot, resName));
+    symlinkSync(join('..', '..', '..', 'Resources', resName), join(destDir, m.file));
+  } else {
+    cpSync(src, join(destDir, m.file));
+  }
+}
+
+// mstream-player (server audio): the crate left git for its own repo
+// (IrosTheBeggar/mstream-terminal-player — the in-tree rust-server-audio
+// was a stale fork of it) and bundles BAKE the target's binary in at build
+// time, fetched from the release assets the committed manifest pins (fetch
+// -> sha256+size verify -> stage; one download in CI instead of one per
+// user machine). The runtime resolver (src/api/server-playback.js) finds
+// it at appRoot/bin/mstream-player/<name>; npm/source installs keep
+// fetch-on-first-use. No musl build exists — server audio is opt-in and
+// needs a sound device — so musl bundles ship without it, exactly as they
+// always have. The Windows copy is VersionInfo-stamped (verify happens
+// BEFORE the stamp) and joins the same $known set. CI without the asset =
+// a broken release, fail loud; local/offline builds warn and ship without
+// — the runtime fetch is the fallback. MSTREAM_PLAYER_BASE mirrors apply
+// (pins still hold); MSTREAM_ALLOW_MISSING_PLAYER is the deliberate
+// escape hatch.
+//
+// Which family: the release pins two (scripts/mstream-player-asset.mjs).
+// Bundles take the DESKTOP binary (a strict CLI superset of the terminal
+// one that also opens the GUI in its own window on an empty argv) when the
+// manifest pins one for this target, else the terminal one (arm Linux has
+// no desktop build) — and stage it under the TERMINAL file name either way,
+// so the launcher's lookup (rust-launcher/src/paths.rs), the server's
+// resolver and the CI checks see one name. npm/source/Docker installs keep
+// the terminal binary (the runtime fetch reads the terminal key only).
+if (!t.musl) {
+  const plName = `mstream-player-${t.plat}-${t.arch}${t.ext}`;
+  const plManifest = join(root, 'bin', 'mstream-player', 'manifest.json');
+  const skip = (why) => {
+    if (process.env.CI && !process.env.MSTREAM_ALLOW_MISSING_PLAYER) {
+      console.error(`  FATAL: mstream-player staging failed for ${key}: ${why} (set MSTREAM_ALLOW_MISSING_PLAYER=1 to bundle without it on purpose)`);
+      process.exit(1);
+    }
+    console.warn(`  mstream-player not staged (${why}) — bundle falls back to runtime fetch`);
+  };
+  let entry = null;
+  let pick = null;
+  try {
+    const m = JSON.parse(readFileSync(plManifest, 'utf8'));
+    pick = choosePlayerAsset(m, { plat: t.plat, arch: t.arch, ext: t.ext, prefer: 'desktop' });
+    entry = pick ? { ...pick.entry, repo: m.repo, tag: m.tag } : null;
+  } catch (_err) {
+    // unreadable/absent manifest = the same no-entry skip below
+  }
+  if (!entry) {
+    skip(`no manifest entry for ${plName} (nor its desktop twin)`);
+  } else {
+    console.log(`  mstream-player: ${pick.note}`);
+    // Same URL shape the runtime fetch uses — one derivation, no drift.
+    const { deriveAssetUrl } = await import('../src/util/mstream-player-bootstrap.js');
+    const base = (process.env.MSTREAM_PLAYER_BASE || '').replace(/\/+$/, '');
+    const url = base ? `${base}/${entry.file}` : deriveAssetUrl(entry);
+    const cacheDir = join(root, 'dist', 'player-cache');
+    mkdirSync(cacheDir, { recursive: true });
+    const cached = join(cacheDir, `${entry.sha256.slice(0, 12)}-${pick.key}`);
+    let bytes = null;
+    if (existsSync(cached)) {
+      bytes = readFileSync(cached);
+      if (createHash('sha256').update(bytes).digest('hex') !== entry.sha256) { bytes = null; }
+    }
+    if (!bytes) {
+      console.log(`  fetching mstream-player: ${url}`);
+      try {
+        bytes = await fetchBytesWithRetry(url, { label: 'mstream-player' });
+      } catch (err) {
+        bytes = null;
+        skip(`download failed: ${err.message}`);
+      }
+    }
+    if (bytes) {
+      const gotSha = createHash('sha256').update(bytes).digest('hex');
+      if (gotSha !== entry.sha256 || bytes.length !== entry.size) {
+        // A hash mismatch is NEVER skippable — wrong bytes must not ship,
+        // and must not poison the cache.
+        console.error(`  FATAL: mstream-player ${pick.key} failed verification (sha ${gotSha.slice(0, 12)}… vs pinned ${entry.sha256.slice(0, 12)}…, ${bytes.length} vs ${entry.size} bytes)`);
+        process.exit(1);
+      }
+      writeFileSync(cached, bytes);
+      mkdirSync(join(contentRoot, 'bin', 'mstream-player'), { recursive: true });
+      const dest = join(contentRoot, 'bin', 'mstream-player', plName);
+      writeFileSync(dest, bytes);
+      if (t.plat !== 'win32') { chmodSync(dest, 0o755); }
+      console.log(`  ${stagedLine({ family: pick.family, key: pick.key, tag: entry.tag, stagedName: plName, size: entry.size })}`);
+      if (t.plat === 'win32') {
+        // FileDescription = what Task Manager (and, for the desktop family,
+        // its own window) shows; check-win-versioninfo.ps1 asserts it
+        // non-empty only, so either family passes.
+        try {
+          const fileDescription = playerFileDescription(pick.family);
+          await stampWindowsVersionInfo(dest, { ...winMeta, fileDescription });
+          console.log(`  stamped VersionInfo: bin/mstream-player/${plName} (${winMeta.productName} ${winMeta.version}, FileDescription '${fileDescription}')`);
+        } catch (err) {
+          const msg = `VersionInfo stamp failed for bin/mstream-player/${plName}: ${err.message}`;
+          if (process.env.CI) { console.error(`  FATAL: ${msg}`); process.exit(1); }
+          console.warn(`  WARN: ${msg}`);
+        }
+      }
+    }
+  }
+}
+
 // Iroh remote-access tunnel: @number0/iroh ships as a NAPI-RS *native addon*
 // (prebuilt .node), not a spawned exe like the rust sidecars. A Bun standalone
 // binary can't resolve it from node_modules, so we stage the target's .node next
 // to the binary and point the loader at it at runtime via
 // NAPI_RS_NATIVE_LIBRARY_PATH (see src/state/iroh.js). Best-effort: a build that
 // can't obtain the .node still ships — remote access just stays unavailable,
-// exactly as on an unsupported platform.
+// exactly as on an unsupported platform. The exception is darwin-x64, which
+// has no npm prebuilt to obtain (upstream gap): CI cross-builds the binding
+// from iroh-ffi's pinned source and pre-places it in bin/iroh/ before running
+// this script, and a CI bundle without it is a build error, not a warning.
 stageIroh(t, contentRoot);
 
 // App icon. Windows embeds it in the .exe at compile time (--windows-icon
@@ -386,6 +564,21 @@ if (isMac) {
 // headless entry. The launcher is a GTK3 tray app and can't even LOAD on a
 // bare server box, so the box can't explain itself — this file has to.
 writeFileSync(join(stageDir, 'README.txt'), bundleReadme(pkg.version, t, launcherStaged, serverName));
+
+// The installer script travels WITH the bundle: the in-app updater
+// (src/util/update-check.js) stages a new version by running exactly the
+// code that installed this one, pinned at build time and covered by the
+// bundle's own sha256 — never a fetch of a mutable script URL at update
+// time. macOS: Contents/Resources — it is a data file, and codesign's
+// nested-code scan rejects loose scripts under Contents/MacOS (same rule
+// that put webapp/ in Resources above).
+if (t.plat === 'win32') {
+  cpSync(join(root, 'install.ps1'), join(contentRoot, 'install.ps1'));
+} else if (isMac) {
+  cpSync(join(root, 'install.sh'), join(stageDir, 'mStream.app', 'Contents', 'Resources', 'install.sh'));
+} else {
+  cpSync(join(root, 'install.sh'), join(contentRoot, 'install.sh'));
+}
 
 const archivePath = join(root, 'dist', `${bundleName}.zip`);
 rmSync(archivePath, { force: true });
@@ -561,14 +754,50 @@ function napiTriple(target) {
 }
 
 // Stage @number0/iroh's prebuilt .node for `target` into <contentRoot>/bin/iroh/.
-// Native targets reuse the host-installed platform package (npm install picks
-// the host triple); cross targets fetch the matching package from npm via
+// A binding pre-placed in the checkout's bin/iroh/ wins; otherwise native
+// targets reuse the host-installed platform package (npm install picks the
+// host triple) and cross targets fetch the matching package from npm via
 // `npm pack` (which ignores os/cpu, unlike `npm install`). Best-effort — warns
-// and returns on any miss so the bundle still ships without remote access.
+// and returns on any miss so the bundle still ships without remote access —
+// except where the miss can only be a broken pipeline (see darwin-x64 below).
 function stageIroh(target, dest) {
   const triple = napiTriple(target);
   const file = `iroh.${triple}.node`;
   const destDir = join(dest, 'bin', 'iroh');
+
+  // 0) A binding pre-placed in bin/iroh/ (gitignored) — how the darwin-x64
+  // bundle ships Quick Connect at all, and how the Linux glibc bundles ship
+  // one that loads on glibc 2.28 hosts. Upstream publishes no darwin-x64
+  // platform package (x86_64-apple-darwin isn't in @number0/iroh's napi
+  // target list; its macOS CI is Apple-silicon only), and its linux gnu
+  // prebuilts need glibc 2.34, so build-bun.yml builds iroh-ffi's own
+  // iroh-js crate at the tag pinned in bin/iroh/iroh-ffi-pin.json for those
+  // legs and drops the result here before invoking this script (its floor
+  // assert catches a leg that fell through to the npm rung). The same path
+  // serves a local cross-bundle, or a self-built binding for any triple
+  // (bin/iroh/README.md). Matched by the full triple
+  // filename, so a darwin-x64 .node left behind by a local cross-bundle is
+  // never staged into an arm64 one.
+  const prePlaced = join(root, 'bin', 'iroh', file);
+  if (existsSync(prePlaced)) {
+    mkdirSync(destDir, { recursive: true });
+    cpSync(prePlaced, join(destDir, file));
+    console.log(`  iroh: staged ${file} (pre-built, bin/iroh/)`);
+    return;
+  }
+  if (triple === 'darwin-x64') {
+    // Nothing below can help this triple (no npm package exists), and a
+    // bundle without the .node ships Intel Macs a dead Quick Connect — under
+    // CI that means the cross-build step didn't run, so fail here rather than
+    // in the Rosetta smoke (which would also catch it) with a clear cause.
+    const msg = `iroh: no bin/iroh/${file} — upstream ships no darwin-x64 prebuilt; build-bun.yml's "Build iroh native binding" step must pre-place one (see bin/iroh/README.md)`;
+    if (process.env.CI && !process.env.MSTREAM_ALLOW_MISSING_IROH) {
+      console.error(`  FATAL: ${msg} (set MSTREAM_ALLOW_MISSING_IROH=1 to bundle without remote access on purpose)`);
+      process.exit(1);
+    }
+    console.warn(`  WARN: ${msg} — remote access unavailable in this bundle`);
+    return;
+  }
 
   // 1) Host-matching prebuilt already installed by `npm ci` (native targets).
   const installed = join(root, 'node_modules', `@number0/iroh-${triple}`, file);
