@@ -1088,7 +1088,159 @@ describe('the genre kind on the wire', () => {
     });
     const peers = await E.fns._federatedPeers();
     assert.deepEqual(peers.map((p) => [p.id, p.version]), [[7, '6.33.1'], [8, null], [9, null], [10, null]]);
-    assert.deepEqual(peers[0], { id: 7, name: 'a', modelId: 'm1', version: '6.33.1' });
+    assert.deepEqual(peers[0], { id: 7, name: 'a', modelId: 'm1', version: '6.33.1', autoDj: null });
     assert.equal(peers[2].modelId, null, 'a failed health sits the session out');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// 11. the mix-ins on the wire (Mix in frequently played / recently added)
+// ─────────────────────────────────────────────────────────────────────
+
+describe('the mix-ins on the wire', () => {
+  const MIX = ['mixFrequentlyPlayed', 'mixRecentlyAdded'];
+
+  test('absent by default, even on a server that takes them', async () => {
+    const { E } = makeEngine({ server: { autoDj: 2 } });
+    const { body } = await E.fns._buildAutoDjBody({});
+    for (const key of MIX) { assert.equal(key in body, false, key); }
+    assert.equal(AUTODJ.state.djMixFrequentEnabled, false);
+    assert.equal(AUTODJ.state.djMixRecentEnabled, false);
+    assert.equal(AUTODJ.state.djMixFrequentWeight, 0.25, 'the default weight');
+    assert.equal(AUTODJ.state.djMixRecentWeight, 0.25);
+  });
+
+  test('each rides with its stored weight while on, from picker generation 2', async () => {
+    const { E, api } = makeEngine({ server: { autoDj: 2 } });
+    const build = async () => (await E.fns._buildAutoDjBody({})).body;
+    AUTODJ.setState({ djMixFrequentEnabled: true, djMixFrequentWeight: 0.4 });
+    let body = await build();
+    assert.equal(body.mixFrequentlyPlayed, 0.4);
+    assert.equal('mixRecentlyAdded' in body, false, 'only the one switched on');
+    AUTODJ.setState({ djMixRecentEnabled: true, djMixRecentWeight: 0.1 });
+    body = await build();
+    assert.equal(body.mixFrequentlyPlayed, 0.4);
+    assert.equal(body.mixRecentlyAdded, 0.1);
+    api.currentServer.autoDj = 3;
+    assert.equal((await build()).mixRecentlyAdded, 0.1, 'a later generation too');
+    // off again: absent, never 0; the weight stays stored
+    AUTODJ.setState({ djMixFrequentEnabled: false });
+    body = await build();
+    assert.equal('mixFrequentlyPlayed' in body, false);
+    assert.equal(AUTODJ.state.djMixFrequentWeight, 0.4);
+    // a weight of 0 left in state sends nothing
+    AUTODJ.setState({ djMixRecentWeight: 0 });
+    assert.equal('mixRecentlyAdded' in await build(), false);
+  });
+
+  test('absent on a server below generation 2, or before the ping answers', async () => {
+    const { E, api } = makeEngine({ server: { autoDj: 1 } });
+    AUTODJ.setState({ djMixFrequentEnabled: true, djMixRecentEnabled: true });
+    const build = async () => (await E.fns._buildAutoDjBody({})).body;
+    for (const autoDj of [1, 0, undefined, '2x', null]) {
+      if (autoDj === undefined) { delete api.currentServer.autoDj; } else { api.currentServer.autoDj = autoDj; }
+      const body = await build();
+      for (const key of MIX) { assert.equal(key in body, false, `${key} at ${autoDj}`); }
+    }
+  });
+
+  test('the mix-ins ride with every other option', async () => {
+    const { E } = makeEngine({ server: { autoDj: 2 } });
+    AUTODJ.setState({ sonicEnabled: true, bpmContinuity: true, djMixFrequentEnabled: true, djMixRecentEnabled: true, djMixRecentWeight: 0.5 });
+    lane();
+    SEEDS.add('more', song('a'));
+    SEEDS.add('less', song('b'));
+    const { body } = await E.fns._buildAutoDjBody({});
+    assert.deepEqual(body.similarTo, ['music/a.mp3']);
+    assert.deepEqual(body.lessLike, ['music/b.mp3']);
+    assert.equal(body.requireBpm, true);
+    assert.equal(body.mixFrequentlyPlayed, 0.25);
+    assert.equal(body.mixRecentlyAdded, 0.5);
+  });
+
+  test('the weights are stored on the 5% scale, and survive a reload and reset()', () => {
+    assert.equal(AUTODJ.cleanMixWeight(0.15), 0.15);
+    assert.equal(AUTODJ.cleanMixWeight(0.149), 0.15, 'snapped to the step');
+    assert.equal(AUTODJ.cleanMixWeight(0.3 + 0.05), 0.35, 'no float tail');
+    assert.equal(AUTODJ.cleanMixWeight(0), 0.05, 'the floor');
+    assert.equal(AUTODJ.cleanMixWeight(7), 1, 'the ceiling');
+    for (const junk of ['x', null, undefined, true, NaN, {}]) { assert.equal(AUTODJ.cleanMixWeight(junk), 0.25, String(junk)); }
+
+    AUTODJ.setState({ djMixFrequentEnabled: true, djMixFrequentWeight: 0.6, djMixRecentEnabled: true, djMixRecentWeight: 0.05 });
+    assert.equal(_store.get('mstream-dj-djMixFrequentEnabled'), 'true');
+    assert.equal(_store.get('mstream-dj-djMixFrequentWeight'), '0.6');
+    assert.equal(_store.get('mstream-dj-djMixRecentWeight'), '0.05');
+    AUTODJ.reset();
+    AUTODJ._internals.rehydrate();
+    assert.equal(AUTODJ.state.djMixFrequentEnabled, true, 'a preference: reset() leaves it');
+    assert.equal(AUTODJ.state.djMixFrequentWeight, 0.6);
+    assert.equal(AUTODJ.state.djMixRecentEnabled, true);
+    assert.equal(AUTODJ.state.djMixRecentWeight, 0.05);
+    // junk in storage: off, and the default weight
+    _store.set('mstream-dj-djMixFrequentEnabled', JSON.stringify('yes'));
+    _store.set('mstream-dj-djMixFrequentWeight', JSON.stringify('lots'));
+    _store.set('mstream-dj-djMixRecentWeight', JSON.stringify(0.333));
+    AUTODJ._internals.rehydrate();
+    assert.equal(AUTODJ.state.djMixFrequentEnabled, false);
+    assert.equal(AUTODJ.state.djMixFrequentWeight, 0.25);
+    assert.equal(AUTODJ.state.djMixRecentWeight, 0.35);
+  });
+
+  test('the fan-out: both to the local ask, never mixFrequentlyPlayed to a peer, mixRecentlyAdded only to a peer known to take it', async () => {
+    const eng = makeEngine({ server: { federationBrowse: true, autoDj: 2 } });
+    const { api } = eng;
+    api.federationPeers = resolving(() => ({ peers: [{ id: 7, name: 'New' }, { id: 8, name: 'Old' }, { id: 9, name: 'Unknown' }] }));
+    api.peer.health = resolving((id) => ({
+      discovery: { modelId: 'm1' },
+      ...(id === 7 ? { autoDj: 2 } : id === 8 ? { autoDj: 1 } : {}),
+    }));
+    api.discoveryEmbeddings = resolving(() => ({ model: { id: 'm1' }, dim: 2, tracks: [{ embedding: AUTODJ.encodeWireVector([1, 0]) }] }));
+    const ans = (name) => ({ songs: [{ filepath: `music/${name}.mp3`, metadata: { title: name, artist: `${name} band` } }], ignoreList: [], sonic: { similarities: [0.5] } });
+    api.getRandomSong = resolving((body) => { eng.asked.push({ to: 'local', body }); return ans('l'); });
+    api.peer.randomSongs = resolving((id, body) => { eng.asked.push({ to: id, body }); return ans(`p${id}`); });
+    AUTODJ.setState({ sonicEnabled: true, federatedEnabled: true, djMixFrequentEnabled: true, djMixFrequentWeight: 0.3, djMixRecentEnabled: true, djMixRecentWeight: 0.2 });
+    lane();
+    SEEDS.add('more', song('seed'));
+
+    assert.equal(await eng.E.fns._autoDjFederatedPick(null), true);
+    const body = (to) => eng.asked.find((a) => a.to === to).body;
+    assert.equal(body('local').mixFrequentlyPlayed, 0.3);
+    assert.equal(body('local').mixRecentlyAdded, 0.2);
+    for (const id of [7, 8, 9]) { assert.equal('mixFrequentlyPlayed' in body(id), false, `peer ${id}: no play counts`); }
+    assert.equal(body(7).mixRecentlyAdded, 0.2, 'a peer at generation 2');
+    assert.equal('mixRecentlyAdded' in body(8), false, 'a peer at generation 1');
+    assert.equal('mixRecentlyAdded' in body(9), false, 'a peer whose generation is unknown');
+  });
+
+  test('the fan-out from a server below generation 2 sends neither key anywhere', async () => {
+    const eng = makeEngine({ server: { federationBrowse: true, autoDj: 1 } });
+    const { api } = eng;
+    api.federationPeers = resolving(() => ({ peers: [{ id: 7, name: 'New' }] }));
+    api.peer.health = resolving(() => ({ discovery: { modelId: 'm1' }, autoDj: 2 }));
+    api.discoveryEmbeddings = resolving(() => ({ model: { id: 'm1' }, dim: 2, tracks: [{ embedding: AUTODJ.encodeWireVector([1, 0]) }] }));
+    const ans = { songs: [{ filepath: 'music/x.mp3', metadata: { title: 'x', artist: 'x band' } }], ignoreList: [], sonic: { similarities: [0.5] } };
+    api.getRandomSong = resolving((b) => { eng.asked.push({ to: 'local', body: b }); return ans; });
+    api.peer.randomSongs = resolving((id, b) => { eng.asked.push({ to: id, body: b }); return ans; });
+    AUTODJ.setState({ sonicEnabled: true, federatedEnabled: true, djMixFrequentEnabled: true, djMixRecentEnabled: true });
+    lane();
+    SEEDS.add('more', song('seed'));
+    assert.equal(await eng.E.fns._autoDjFederatedPick(null), true);
+    assert.equal(eng.asked.length, 2);
+    for (const a of eng.asked) {
+      for (const key of MIX) { assert.equal(key in a.body, false, `${key} to ${a.to}`); }
+    }
+  });
+
+  test("_federatedPeers keeps each peer's picker generation (federation health's autoDj)", async () => {
+    const { E, api } = makeEngine();
+    api.federationPeers = resolving(() => ({ peers: [{ id: 7, name: 'a' }, { id: 8, name: 'b' }, { id: 9, name: 'c' }, { id: 10, name: 'd' }] }));
+    api.peer.health = resolving((id) => {
+      if (id === 9) { throw new Error('unreachable'); }
+      if (id === 10) { return { autoDj: '2', discovery: { modelId: 'm1' } }; }
+      return id === 7 ? { autoDj: 2, discovery: { modelId: 'm1' } } : { discovery: { modelId: 'm1' } };
+    });
+    const peers = await E.fns._federatedPeers();
+    assert.deepEqual(peers.map((p) => [p.id, p.autoDj]), [[7, 2], [8, null], [9, null], [10, null]]);
+    assert.deepEqual(peers.map((p) => AUTODJ.takesMixIns(p)), [true, false, false, false]);
   });
 });

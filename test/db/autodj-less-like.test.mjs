@@ -213,7 +213,7 @@ describe('lessLikeThreshold', () => {
     ];
     for (const [m, t] of cases) { assert.equal(random.lessLikeThreshold(m), t, `minSimilarity ${m}`); }
     assert.equal(random.LESS_LIKE_MAX, 8);
-    assert.equal(random.AUTO_DJ_GENERATION, 1);
+    assert.equal(random.AUTO_DJ_GENERATION, 2);
   });
 });
 

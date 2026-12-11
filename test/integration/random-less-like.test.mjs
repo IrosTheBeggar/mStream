@@ -611,14 +611,14 @@ describe('less-like resolution', () => {
 // ── the flag ────────────────────────────────────────────────────────────────
 
 describe('autoDj flag', () => {
-  test('I13: GET /api/ features, ping and /federation/health all say 1', async () => {
+  test('I13: GET /api/ features, ping and /federation/health all say 2', async () => {
     const headers = { 'x-access-token': tokens.bob };
     const api = await (await fetch(`${server.baseUrl}/api/`, { headers })).json();
-    assert.equal(api.features.autoDj, 1);
+    assert.equal(api.features.autoDj, 2);
     const ping = await (await fetch(`${server.baseUrl}/api/v1/ping`, { headers })).json();
-    assert.equal(ping.autoDj, 1);
+    assert.equal(ping.autoDj, 2);
     const health = await fetch(`${server.baseUrl}/api/v1/federation/health`, { headers });
     assert.equal(health.status, 200);
-    assert.equal((await health.json()).autoDj, 1);
+    assert.equal((await health.json()).autoDj, 2);
   });
 });
