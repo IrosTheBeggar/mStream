@@ -67,6 +67,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## 独特功能
+
+* **基于 Iroh 的快速连接 (Quick Connect)** - 无需配置端口转发、SSL 证书、DNS 等，即可连接服务器和客户端。
+* **P2P 音乐推荐** - 基于 Iroh Gossip 网络协议构建。获取其他 mStream 用户的音乐推荐。
+* **联合 (Federation)** - 将多个 mStream 服务器连接在一起
+* **Auto DJ** - 无限播放列表，可以从联合网络中的任意服务器获取音乐。它使用本地运行的 Discogs effNet 深度学习 AI 模型来寻找听起来相似的曲目。
+
+
 ## 移动客户端
 
 [<img src="../../webapp/assets/img/play-store-logo.png" alt="在 Google Play 获取 mStream" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="../../webapp/assets/img/app-store-logo.png" alt="在 App Store 获取 mStream" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -88,15 +96,21 @@ irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 |
 
 ## MP3 播放器
 
-即将推出！
+<p align="center">
+  <img src="../designs/mp3-player/gallery-front-now-playing.webp" alt="正在播放界面" height="200" />
+  <img src="../designs/mp3-player/gallery-angled-dance.webp" alt="显示跳舞界面的 mStream DAP" height="200" />
+  <img src="../designs/mp3-player/expansion-core2.webp" alt="M5Stack Core2 主板及其扩展插槽" height="200" />
+</p>
 
+mStream DAP [可在此购买](https://mstream.io/mp3-player/)。
 
-## 独特功能
+mStream DAP 是一款运行在 M5Stack Core2 上的[开源固件](https://github.com/IrosTheBeggar/mstream-mp3-player)。它是一台小巧的 MP3 播放器，却拥有强大的功能：
 
-* **基于 Iroh 的快速连接 (Quick Connect)** - 无需配置端口转发、SSL 证书、DNS 等，即可连接服务器和客户端。
-* **P2P 音乐推荐** - 基于 Iroh Gossip 网络协议构建。获取其他 mStream 用户的音乐推荐。
-* **联合 (Federation)** - 将多个 mStream 服务器连接在一起
-* **Auto DJ** - 无限播放列表，可以从联合网络中的任意服务器获取音乐。它使用本地运行的 Discogs effNet 深度学习 AI 模型来寻找听起来相似的曲目。
+* 支持最大 2TB 的 SD 卡
+* 记录播放统计并与你的服务器同步
+* 经典蓝牙（兼容所有耳机和蓝牙音箱）
+* [桌面应用](#桌面客户端)可以更新播放器固件，并将你的音乐库同步到 SD 卡
+* 配有扩展插槽，便于将来升级电池和 DAC
 
 
 ## 更多功能

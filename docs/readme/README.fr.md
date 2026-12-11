@@ -67,6 +67,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## Fonctionnalités uniques
+
+* **Connexion rapide (Quick Connect) via Iroh** - Connectez votre serveur et vos clients sans configurer de redirection de ports, de certificats SSL, de DNS, etc.
+* **Recommandations musicales P2P** - Basées sur le protocole réseau Iroh Gossip. Recevez des recommandations musicales d'autres utilisateurs de mStream.
+* **Fédération** - connectez plusieurs serveurs mStream entre eux
+* **Auto DJ** - des listes de lecture sans fin qui peuvent puiser de la musique sur n'importe quel serveur d'un réseau fédéré. Il utilise le modèle d'IA local d'apprentissage profond Discogs effNet pour trouver des morceaux au son similaire.
+
+
 ## Clients mobiles
 
 [<img src="../../webapp/assets/img/play-store-logo.png" alt="mStream sur Google Play" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="../../webapp/assets/img/app-store-logo.png" alt="mStream sur l'App Store" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -88,15 +96,21 @@ L'application de bureau est [open source](https://github.com/IrosTheBeggar/mstre
 
 ## Lecteur MP3
 
-Bientôt disponible !
+<p align="center">
+  <img src="../designs/mp3-player/gallery-front-now-playing.webp" alt="Écran de lecture" height="200" />
+  <img src="../designs/mp3-player/gallery-angled-dance.webp" alt="Le mStream DAP affichant l’écran de danse" height="200" />
+  <img src="../designs/mp3-player/expansion-core2.webp" alt="La carte M5Stack Core2 et son emplacement d’extension" height="200" />
+</p>
 
+Le mStream DAP est [disponible ici](https://mstream.io/mp3-player/).
 
-## Fonctionnalités uniques
+Le mStream DAP est un [firmware open source](https://github.com/IrosTheBeggar/mstream-mp3-player) conçu pour fonctionner sur le M5Stack Core2. C’est un petit lecteur MP3 aux grandes fonctionnalités :
 
-* **Connexion rapide (Quick Connect) via Iroh** - Connectez votre serveur et vos clients sans configurer de redirection de ports, de certificats SSL, de DNS, etc.
-* **Recommandations musicales P2P** - Basées sur le protocole réseau Iroh Gossip. Recevez des recommandations musicales d'autres utilisateurs de mStream.
-* **Fédération** - connectez plusieurs serveurs mStream entre eux
-* **Auto DJ** - des listes de lecture sans fin qui peuvent puiser de la musique sur n'importe quel serveur d'un réseau fédéré. Il utilise le modèle d'IA local d'apprentissage profond Discogs effNet pour trouver des morceaux au son similaire.
+* Prend en charge les cartes SD jusqu’à 2 To
+* Enregistre les statistiques d’écoute et les synchronise avec votre serveur
+* Bluetooth Classic (fonctionne avec tous les casques et enceintes Bluetooth)
+* L’[application de bureau](#client-de-bureau) peut mettre à jour le firmware du lecteur et synchroniser votre bibliothèque sur la carte SD
+* Dispose d’un emplacement d’extension pour de futures améliorations de batterie et de DAC
 
 
 ## Autres fonctionnalités

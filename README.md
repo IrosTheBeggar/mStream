@@ -66,6 +66,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## Unique Features
+
+* **Quick Connect over Iroh** - Connect your server and clients without setting up port-forwarding, SSL certs, DNS, etc.  
+* **P2P Music Recommendations** - Built on the Iroh Gossip network protocol.  Get music recommendations from other mStream users.
+* **Federation** - connect multiple mStream servers together
+* **Auto DJ** - endless playlists that can pull in music from any server in a federated network. It uses the Discogs effNet deep learning local AI model to find tracks that sound similar.
+
+
 ## Mobile Clients
 
 [<img src="webapp/assets/img/play-store-logo.png" alt="Get mStream on Google Play" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="webapp/assets/img/app-store-logo.png" alt="Get mStream on the App Store" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -87,15 +95,21 @@ The desktop app is [open source](https://github.com/IrosTheBeggar/mstream-termin
 
 ## MP3 Player
 
-Coming Soon!
+<p align="center">
+  <img src="docs/designs/mp3-player/gallery-front-now-playing.webp" alt="Now playing screen" height="200" />
+  <img src="docs/designs/mp3-player/gallery-angled-dance.webp" alt="The mStream DAP showing the dance screen" height="200" />
+  <img src="docs/designs/mp3-player/expansion-core2.webp" alt="The M5Stack Core2 board and its expansion slot" height="200" />
+</p>
 
+The mStream DAP is [available here](https://mstream.io/mp3-player/).
 
-## Unique Features
+The mStream DAP is an [open source firmware](https://github.com/IrosTheBeggar/mstream-mp3-player) built to run on the M5Stack Core2. It's a small MP3 player with some big features:
 
-* **Quick Connect over Iroh** - Connect your server and clients without setting up port-forwarding, SSL certs, DNS, etc.  
-* **P2P Music Recommendations** - Built on the Iroh Gossip network protocol.  Get music recommendations from other mStream users.
-* **Federation** - connect multiple mStream servers together
-* **Auto DJ** - endless playlists that can pull in music from any server in a federated network. It uses the Discogs effNet deep learning local AI model to find tracks that sound similar.
+* Supports up to 2TB SD cards
+* Tracks playback stats and syncs with your server
+* Bluetooth Classic (works with all headphones and Bluetooth speakers)
+* The [Desktop app](#desktop-client) can update the player firmware and sync your library to your SD card
+* Has an expansion slot for future battery and DAC upgrades
 
 
 ## More Features
