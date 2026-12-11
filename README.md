@@ -66,6 +66,14 @@ curl -fsSL https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/instal
 irm https://raw.githubusercontent.com/IrosTheBeggar/mStream/master/install.ps1 | iex
 ```
 
+## Unique Features
+
+* **Quick Connect over Iroh** - Connect your server and clients without setting up port-forwarding, SSL certs, DNS, etc.  
+* **P2P Music Recommendations** - Built on the Iroh Gossip network protocol.  Get music recommendations from other mStream users.
+* **Federation** - connect multiple mStream servers together
+* **Auto DJ** - endless playlists that can pull in music from any server in a federated network. It uses the Discogs effNet deep learning local AI model to find tracks that sound similar.
+
+
 ## Mobile Clients
 
 [<img src="webapp/assets/img/play-store-logo.png" alt="Get mStream on Google Play" width="200" />](https://play.google.com/store/apps/details?id=mstream.music&pcampaignid=MKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)[<img src="webapp/assets/img/app-store-logo.png" alt="Get mStream on the App Store" width="200" />](https://apps.apple.com/gb/app/mstream-music/id1455309629)
@@ -102,14 +110,6 @@ The mStream DAP is an [open source firmware](https://github.com/IrosTheBeggar/ms
 * Bluetooth Classic (works with all headphones and Bluetooth speakers)
 * The [Desktop app](#desktop-client) can update the player firmware and sync your library to your SD card
 * Has an expansion slot for future battery and DAC upgrades
-
-
-## Unique Features
-
-* **Quick Connect over Iroh** - Connect your server and clients without setting up port-forwarding, SSL certs, DNS, etc.  
-* **P2P Music Recommendations** - Built on the Iroh Gossip network protocol.  Get music recommendations from other mStream users.
-* **Federation** - connect multiple mStream servers together
-* **Auto DJ** - endless playlists that can pull in music from any server in a federated network. It uses the Discogs effNet deep learning local AI model to find tracks that sound similar.
 
 
 ## More Features
