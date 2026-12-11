@@ -33,22 +33,27 @@ and `cargo build --release`), which also covers self-built binaries for
 platforms the manifests don't pin.
 
 Release bundles are different: they ship the sidecar staged next to the
-server at build time (and signed on Windows), verified against the same
-pins their manifest symlink carries. The fetch path exists for npm,
-source-checkout, and Docker installs.
+server at build time, verified against the same pins their manifest
+carries, and then change its bytes on purpose: the Windows copy is
+VersionInfo-stamped and Authenticode-signed, the macOS copy codesigned. So
+the staged copy never hashes to the pin, and those bundles also ship
+`staged.json` here: the pin the release asset was verified against before
+its bytes changed. The server uses the bundle's own staged copy as-is
+while that pin is the manifest's; anything else (a marker naming another
+pin, a copy that is not the bundle's own, any install that is not a
+compiled bundle) is held to the pin by hash. The fetch path exists for
+npm, source-checkout, and Docker installs.
 
 ## Doing it yourself instead
-
-The fetch never second-guesses a binary a human put here:
 
 - **Dev builds win outright**: clone the sidecar repo into this checkout as
   `p2p-sidecar/` (the directory is gitignored) and `cargo build --release`
   — the server prefers `p2p-sidecar/target/release/` over anything in this
   directory.
 - **Manual placement**: drop a `p2p-sidecar-{platform}-{arch}[-musl][.exe]`
-  into this directory and it is used as-is (never auto-updated — only
-  binaries the fetcher installed itself, recorded in `.fetched.json`, are
-  refreshed when the manifest moves).
+  into this directory. Where a manifest pins this platform it must be the
+  pinned build (anything else is replaced, as above); on a platform the
+  manifests don't pin it is used as-is.
 - **Pre-fetch for Docker images / air-gapped installs**:
   `npm run fetch-p2p-sidecar` downloads and verifies this platform's binary
   ahead of time (zero runtime egress afterwards).

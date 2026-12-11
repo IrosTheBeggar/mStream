@@ -59,7 +59,8 @@ is fetched only when the discovery network is turned on.
    the non-dev paths must **hash to the pin**: a drifted binary — stale
    fetch, hand-copied build, bit rot — is replaced with the pinned build
    where the path is writable, or bypassed for the managed install where it
-   isn't (a bundle's read-only staging). If the pinned build can't be
+   isn't (a read-only appRoot). The one copy held to the pin another way is
+   a release bundle's own staged sidecar (item 5). If the pinned build can't be
    fetched either, the start fails with the cause rather than running the
    drifted binary; the boot-retry ladder keeps trying. This is deliberate:
    provenance used to buy exemption ("operator property, never touched"),
@@ -72,6 +73,18 @@ is fetched only when the discovery network is turned on.
    assets, sha256-verified, and Authenticode-signed on Windows along with
    the rest of the bundle — which is what keeps Smart App Control happy).
    The runtime fetch exists for npm, source-checkout, and Docker installs.
+   The bundle changes the staged bytes after verifying them (Windows:
+   VersionInfo stamp, then Authenticode; macOS: codesign), so that copy
+   can't hash to the pin. The bundler therefore writes
+   `bin/p2p-sidecar/staged.json` beside it, recording the pin the release
+   asset matched BEFORE its bytes changed (never a hash of the final bytes:
+   signing comes after the bundler). A compiled bundle runs its own staged
+   copy as-is while that marker names the manifest's current pin
+   (`acquireSidecar` in `src/util/p2p-sidecar-bootstrap.js`); every other
+   case falls back to item 4. Linux bundles ship the asset byte for byte
+   and need no marker. From v6.24.0 (the hash gate) until the marker, the
+   Windows and macOS bundles failed that hash check and swapped in an
+   unsigned download, or could not start the sidecar offline.
 
 ### Trust model
 

@@ -40,7 +40,11 @@
  *     hand-copies don't). The ONE deliberate override left is the dev cargo
  *     build at p2p-sidecar/target/release/ — src/state/discovery-p2p.js
  *     prefers it before this module is consulted — which also covers
- *     self-built binaries for platforms the manifest doesn't pin.
+ *     self-built binaries for platforms the manifest doesn't pin. And one
+ *     copy is held to the pin by a different proof than its hash: a release
+ *     bundle's own staged sidecar, which the bundle stamps and signs after
+ *     verifying it (acquireSidecar below has the staging marker that
+ *     vouches for it).
  *   - The probe: --print-id is the sidecar's one-shot CI mode — create a
  *     throwaway identity, print the derived endpoint id (64 hex chars),
  *     exit. No sockets, no network (the build workflows lean on the same
@@ -51,7 +55,11 @@
  * the MSTREAM_FFMPEG_MIRROR precedent.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import winston from 'winston';
 import { computeFileChecksum } from './ffmpeg-bootstrap.js';
+import { isBunStandalone } from './esm-helpers.js';
 import { createPinnedBinary, deriveAssetUrl } from './pinned-binary.js';
 
 const sidecar = createPinnedBinary({
@@ -67,10 +75,6 @@ const sidecar = createPinnedBinary({
   noun: 'binary',
   unpublishedMeans: 'the discovery network stays unavailable until one is',
 });
-
-// Re-exported for discovery-p2p.js's read-only-root pin check (a bundle's
-// staged binary can't be replaced in place, so acquire verifies it here).
-export { computeFileChecksum };
 
 // Mirrors src/state/discovery-p2p.js's resolveSidecarBinary() naming exactly:
 // the manifest is keyed by the full binary filename, so there is zero mapping
@@ -121,6 +125,133 @@ export { deriveAssetUrl };
  * own spawn path.
  */
 export const ensureSidecar = sidecar.ensure;
+
+// ── A release bundle's staged copy ───────────────────────────────────────────
+//
+// Release bundles bake this platform's sidecar in at build time
+// (scripts/build-bun.mjs): fetch the pinned release asset, verify it against
+// the manifest pin, and stage it beside the manifest as bin/p2p-sidecar/<key>.
+// Then the bundle CHANGES those bytes, on purpose: the Windows copy is
+// VersionInfo-stamped right there, and CI signs it afterwards (Authenticode
+// on Windows, codesign on macOS) — Smart App Control blocks unsigned code,
+// and signing wants every binary to carry mStream's own product metadata.
+// So the staged copy never hashes to the pin, and nothing at runtime can
+// hash its way back to the release asset. The bundler therefore records
+// what it verified, in a staging marker beside the binary: the pin the
+// release asset matched BEFORE its bytes changed. It records no hash of the
+// final bytes, deliberately: signing happens after the bundler is done.
+// Bundles whose staged bytes stay the release asset's (Linux) get no marker;
+// the hash check covers them.
+
+// The marker's file name, in the bundle's bin/p2p-sidecar/ (beside the
+// manifest and the binary it vouches for).
+export const STAGED_MARKER = 'staged.json';
+
+// The pin fields a marker records, and the ones the runtime compares.
+function pinFields({ repo, tag, file, sha256, size }) {
+  return { repo, tag, file, sha256, size };
+}
+
+// The marker document the bundler writes for the copy it staged as `key`
+// from the release asset pinned by `entry` (the manifest's repo/tag plus that
+// asset's file/sha256/size). `extra` adds informational fields, such as which
+// build staged it; only the pin fields are ever compared.
+export function stagedMarker(key, entry, extra = {}) {
+  return {
+    about: 'Written by scripts/build-bun.mjs. The binary beside this file was staged from the release asset '
+      + 'pinned below and verified against that sha256 BEFORE the bundle changed its bytes (Windows VersionInfo '
+      + 'stamp, then code signing), so the binary itself does not hash to it. The server uses it as-is while '
+      + 'this pin matches the manifest beside it.',
+    staged: { [key]: { ...extra, ...pinFields(entry) } },
+  };
+}
+
+// Does the staging marker in `dir` say the copy beside it, `key`, was staged
+// from exactly the pin `entry`? A missing marker is the ordinary answer no
+// (a bundle that changes no bytes, an older bundle, any non-bundle install);
+// an unreadable or malformed one, or one naming another pin, is a no that is
+// worth a line in the log.
+function markerVouchesFor({ dir, key, entry }) {
+  const file = path.join(dir, STAGED_MARKER);
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      winston.warn(`[p2p-sidecar] could not read the staging marker ${file} (${err.message}) — checking the staged copy against the pin instead`);
+    }
+    return false;
+  }
+  let recorded;
+  try {
+    recorded = JSON.parse(raw)?.staged?.[key];
+  } catch (err) {
+    winston.warn(`[p2p-sidecar] the staging marker ${file} is not valid JSON (${err.message}) — checking the staged copy against the pin instead`);
+    return false;
+  }
+  if (!recorded || typeof recorded !== 'object') { return false; }
+  const pinned = pinFields(entry);
+  if (Object.keys(pinned).every((field) => recorded[field] === pinned[field])) { return true; }
+  winston.warn(`[p2p-sidecar] the staged ${key} was verified against ${String(recorded.tag)} `
+    + `(${String(recorded.sha256).slice(0, 12)}…) when its bundle was built, not against the manifest's `
+    + `${entry.tag} pin (${entry.sha256.slice(0, 12)}…) — checking it against the pin instead`);
+  return false;
+}
+
+/**
+ * Pick the sidecar binary to spawn. `candidate` is what
+ * src/state/discovery-p2p.js resolveSidecarBinary() found on disk, or null —
+ * never the dev cargo build, which the caller returns before asking (the one
+ * deliberate pin override). Where the manifest pins this platform, the
+ * answer is always the pinned build:
+ *
+ *   1. A compiled bundle's own staged copy — the one beside the manifest —
+ *      whose staging marker records the manifest's CURRENT pin: used as-is.
+ *      It was verified against that pin when the bundle was built and
+ *      stamped and signed since, so hashing it could only ever say
+ *      "mismatch" (and would throw the signed copy away for an unsigned
+ *      download). Nothing else is vouched for this way: not a marker for
+ *      another pin or another key, not the managed install, not any copy
+ *      outside a compiled bundle (a Node-run install never trusts a marker).
+ *   2. A copy outside the managed install dir (a read-only appRoot: a
+ *      bundle without a marker, a system-prefix install) can't be replaced
+ *      in place: used as-is if it hashes to the pin, else bypassed for (3).
+ *   3. The managed install: ensureSidecar — pin-is-law: hash-verified, and
+ *      fetched or replaced to the pin, or a throw with the cause.
+ *
+ * Platforms the manifest doesn't pin run whatever is on disk. Resolves with
+ * the path to spawn, or null when nothing is on disk and nothing is pinned.
+ * `bundle` (is this a compiled release bundle?), `manifestDir`, `installDir`,
+ * `key` and `probe` are injectable for the unit tests.
+ */
+export async function acquireSidecar({
+  candidate = null,
+  bundle = isBunStandalone,
+  manifestDir = defaultManifestDir(),
+  installDir = managedSidecarDir(),
+  key = sidecarKey(),
+  probe,
+} = {}) {
+  const entry = manifestEntry({ manifestDir, key });
+
+  if (candidate && entry && bundle && candidate === path.join(manifestDir, key)
+      && markerVouchesFor({ dir: manifestDir, key, entry })) {
+    winston.info(`[p2p-sidecar] using the bundle's own ${key}: verified against the ${entry.tag} pin when the bundle was built `
+      + '(stamped and signed since, so it is not meant to hash to the pin)');
+    return candidate;
+  }
+
+  if (candidate && candidate !== path.join(installDir, key)) {
+    if (!entry) { return candidate; } // nothing pinned for this platform — nothing to enforce
+    const actual = await computeFileChecksum(candidate);
+    if (actual === entry.sha256) { return candidate; }
+    winston.warn(`[p2p-sidecar] staged binary at ${candidate} does not match the manifest pin `
+      + `(${actual.slice(0, 12)}… vs ${entry.sha256.slice(0, 12)}…) — using the managed install instead`);
+  }
+
+  const ensured = await ensureSidecar({ manifestDir, installDir, key, probe });
+  return ensured || candidate;
+}
 
 // Test hook: forget the in-flight ensure (mirrors ffmpeg-bootstrap.reset()).
 export const reset = sidecar.reset;
