@@ -1,6 +1,6 @@
 {
   "name": "mstream",
-  "version": "6.36.0",
+  "version": "6.36.1",
   "description": "music streaming server",
   "type": "module",
   "main": "cli-boot-wrapper.js",
