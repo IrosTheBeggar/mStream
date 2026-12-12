@@ -2473,6 +2473,26 @@ jobs:
             if (-not ($sig.Status -eq 'Valid' -or $signedButUntrustedRoot)) { Write-Host "::error::installer signature is $($sig.Status) - expected a test-signed installer (Valid, or UnknownError with a signer)"; exit 1 }
           }
 
+      # The release job's signature gate (scripts/assert-win-signed.mjs), run
+      # here on the exact files about to be uploaded: the recut zip's contents
+      # and the signed setup.exe. On a tag this is a second look before the
+      # release job's own; on a signing dispatch (which never reaches the
+      # release job) it is what proves that gate against real SignPath output.
+      - name: Signature gate on the upload set (win-x64)
+        if: matrix.key == 'win-x64' && steps.collect-pes.outputs.policy != 'skip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signer = if ('${{ steps.collect-pes.outputs.policy }}' -eq 'release-signing') { 'SIGNPATH FOUNDATION' } else { "Test certificate for 'mStream [OSS]'" }
+          $zip = (Get-Item dist/mStream-*-win-x64.zip).FullName
+          $setup = (Get-Item dist/installer/mStream-*-win-x64-setup.exe).FullName
+          $out = Join-Path $env:RUNNER_TEMP 'win-zip-gate'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $zip -C $out
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::could not extract $zip ($LASTEXITCODE)"; exit 1 }
+          node scripts/assert-win-signed.mjs --signer $signer $setup $out
+          exit $LASTEXITCODE
+
       - name: Upload bundle artifact
         uses: actions/upload-artifact@v4
         with:
@@ -2735,10 +2755,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      # ONLY the shipping artifacts (every one is named mStream-*). The win-x64
+      # leg also uploads the files it hands to SignPath (win-pes-unsigned,
+      # win-installer-unsigned) and merge-multiple flattens everything into
+      # one directory: the unsigned setup.exe shares the signed one's file
+      # name, so an unfiltered download let it overwrite the signed copy -
+      # v6.36.0 shipped an unsigned installer exactly that way. The signature
+      # gate below backs this up.
       - name: Download all bundles
         uses: actions/download-artifact@v4
         with:
           path: bundles
+          pattern: mStream-*
           merge-multiple: true
 
       # manifest.json: the release's own inventory (scripts/release-manifest.sh
@@ -2750,9 +2778,32 @@ jobs:
       - name: Check out (for scripts/release-manifest.sh)
         uses: actions/checkout@v6
         with:
-          sparse-checkout: scripts/release-manifest.sh
+          sparse-checkout: |
+            scripts/release-manifest.sh
+            scripts/assert-win-signed.mjs
           sparse-checkout-cone-mode: false
           path: src
+
+      # Last gate before attaching: the Windows setup.exe and every PE inside
+      # the Windows zip must carry an Authenticode signature from the
+      # Foundation certificate. Tags always sign with release-signing (a tag
+      # with the SignPath token missing fails on the win-x64 leg), so the
+      # signer here is always SIGNPATH FOUNDATION. Checks presence + signer
+      # only; the win-x64 leg already verified each signature cryptographically.
+      - name: Assert the Windows downloads are signed
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          setup=(bundles/mStream-*-win-x64-setup.exe)
+          zip=(bundles/mStream-*-win-x64.zip)
+          if [ ${#setup[@]} -ne 1 ] || [ ${#zip[@]} -ne 1 ]; then
+            echo "::error::expected one win-x64 setup.exe and one win-x64 zip in bundles/, found ${#setup[@]} and ${#zip[@]}"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/win-zip"
+          unzip -q "${zip[0]}" -d "$RUNNER_TEMP/win-zip"
+          node src/scripts/assert-win-signed.mjs --signer "SIGNPATH FOUNDATION" "${setup[0]}" "$RUNNER_TEMP/win-zip"
 
       - name: Generate sha256 manifest
         shell: bash
