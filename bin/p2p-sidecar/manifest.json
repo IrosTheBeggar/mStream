@@ -2,39 +2,39 @@
   "family": "p2p-sidecar",
   "schema": 2,
   "repo": "IrosTheBeggar/mstream-p2p-sidecar",
-  "tag": "v1.4.1",
-  "builtFrom": "e9bf22cdc09a14ab1619847e8d81ca2da64ce548",
-  "workflowRun": "https://github.com/IrosTheBeggar/mstream-p2p-sidecar/actions/runs/42224493941",
+  "tag": "v1.4.2",
+  "builtFrom": "55dc9da328b2d49f0ceb254f2c270192628ae21d",
+  "workflowRun": "https://github.com/IrosTheBeggar/mstream-p2p-sidecar/actions/runs/48934869242",
   "assets": {
     "p2p-sidecar-win32-x64.exe": {
       "file": "p2p-sidecar-win32-x64.exe",
-      "sha256": "98182a7256303ceb503794c8cd1d5b75de168787a031a19c288dda339c50e823",
-      "size": 6903296
+      "sha256": "ad1c7667916f573e05d3c47b16d50b4d3cf2441d30db17fe6d3e10d8f8bb0681",
+      "size": 6907392
     },
     "p2p-sidecar-darwin-x64": {
       "file": "p2p-sidecar-darwin-x64",
-      "sha256": "efb522858292fb1fc5a3322083155799dee33d282fe5e622f460a4fdb0bb23b5",
-      "size": 7266800
+      "sha256": "26798243f0d9c6a4c0bdee98e4958ffac63ea037562d69134cba2056ad26b81a",
+      "size": 7258616
     },
     "p2p-sidecar-darwin-arm64": {
       "file": "p2p-sidecar-darwin-arm64",
-      "sha256": "7287c0ec4250b55f623dae6d1878a6a224d99bc9fb5585b6cd5fcfe6f745455e",
-      "size": 6179152
+      "sha256": "d097545ad0930ec704726b9336c1cc89431a73d4700f115707141f11220693cd",
+      "size": 6179072
     },
     "p2p-sidecar-linux-x64": {
       "file": "p2p-sidecar-linux-x64",
-      "sha256": "d2726444bf67300ed18e9a8484dad87b204c8fecd27aed6d90a63e7a55121abf",
-      "size": 8838952
+      "sha256": "95e1ff5c1646f660ba90db289b4d31b61df9960a60a1f8d2867894e8c4257f10",
+      "size": 8838720
     },
     "p2p-sidecar-linux-arm64": {
       "file": "p2p-sidecar-linux-arm64",
-      "sha256": "24a2f067da54990a9e5ce690887eaeef3e0912b807995e618c5954ecac2b4f64",
-      "size": 7765352
+      "sha256": "9a80afa72e6fab593956af699e77baa2e2e30cabdecc8be2a5c76923bf2f8e81",
+      "size": 7773544
     },
     "p2p-sidecar-linux-arm": {
       "file": "p2p-sidecar-linux-arm",
-      "sha256": "f541db207756f4a790796eaa8fb701a8a36e97bfa6b34ca8013c404c0dda58cb",
-      "size": 7557640
+      "sha256": "4c1135cf960472337c3b7955c481ccba206b7817dc9f2208d05abb26df6c08c5",
+      "size": 7561736
     }
   }
 }

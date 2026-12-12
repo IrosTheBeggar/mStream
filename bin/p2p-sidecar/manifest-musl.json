@@ -2,24 +2,24 @@
   "family": "p2p-sidecar",
   "schema": 2,
   "repo": "IrosTheBeggar/mstream-p2p-sidecar",
-  "tag": "v1.4.1",
-  "builtFrom": "e9bf22cdc09a14ab1619847e8d81ca2da64ce548",
-  "workflowRun": "https://github.com/IrosTheBeggar/mstream-p2p-sidecar/actions/runs/42224493754",
+  "tag": "v1.4.2",
+  "builtFrom": "55dc9da328b2d49f0ceb254f2c270192628ae21d",
+  "workflowRun": "https://github.com/IrosTheBeggar/mstream-p2p-sidecar/actions/runs/48934869247",
   "assets": {
     "p2p-sidecar-linux-x64-musl": {
       "file": "p2p-sidecar-linux-x64-musl",
-      "sha256": "6a7f15179bdc0d7d4f108cdcbf702c2129d9832475b4779997778e7250c17a1c",
-      "size": 8949024
+      "sha256": "cf4dd89ffbaf80ea556953a52c0e0439c47795bb25b83d657fd7fb454b4b8c64",
+      "size": 8948992
     },
     "p2p-sidecar-linux-arm64-musl": {
       "file": "p2p-sidecar-linux-arm64-musl",
-      "sha256": "ecaa46d33af67468d00d475c90a0881b52c37f1e8da93dd5bf4936fa49264eb9",
-      "size": 7514760
+      "sha256": "02a1d50a6c60533d8251b746862a0cb570915064fae138da0955a3167c840ad9",
+      "size": 7518864
     },
     "p2p-sidecar-linux-arm-musl": {
       "file": "p2p-sidecar-linux-arm-musl",
-      "sha256": "4f6cd8505aeda7dfeac07117a3ea01a9abaf16b23051131afaf8e3d8bf0f04f5",
-      "size": 7491596
+      "sha256": "6b8dd1dec2ee7c6956d5ab48eaa1f6c1df912871944ce1ed56669ab4373d4c18",
+      "size": 7495692
     }
   }
 }
