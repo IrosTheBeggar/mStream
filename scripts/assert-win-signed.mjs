@@ -13,8 +13,8 @@
 //
 // What it checks, per file: a valid PE header; a certificate table in the
 // security data directory that lies inside the file; a WIN_CERTIFICATE of
-// revision 2.0 and type PKCS_SIGNED_DATA; and the signer string somewhere in
-// that PKCS#7 blob (certificate subjects are stored as plain ASCII).
+// revision 2.0 and type PKCS_SIGNED_DATA; and a certificate commonName in
+// that PKCS#7 blob containing the signer string.
 //
 // What it does NOT check: that the signature's hash matches the file's bytes,
 // or the certificate chain. The win-x64 leg verifies both with
@@ -29,6 +29,45 @@ const PE_EXTENSIONS = new Set(['.exe', '.dll', '.node']);
 const IMAGE_DIRECTORY_ENTRY_SECURITY = 4;
 const WIN_CERT_REVISION_2_0 = 0x0200;
 const WIN_CERT_TYPE_PKCS_SIGNED_DATA = 0x0002;
+
+// Every commonName (OID 2.5.4.3) in a DER blob, decoded: the PKCS#7 carries
+// the signer's certificate plus its chain and the timestamp authority's, and
+// each subject/issuer CN appears as `06 03 55 04 03 <string>`. Certificates
+// encode those strings differently - PrintableString/UTF8String are plain
+// bytes, but BMPString is UTF-16BE - so decode by tag rather than
+// byte-matching (a raw ASCII search missed SignPath's test certificate).
+const OID_COMMON_NAME = Buffer.from([0x06, 0x03, 0x55, 0x04, 0x03]);
+const TAG_BMP_STRING = 0x1e;
+const TAG_UNIVERSAL_STRING = 0x1c;
+function commonNames(der) {
+  const names = new Set();
+  for (let at = der.indexOf(OID_COMMON_NAME); at !== -1; at = der.indexOf(OID_COMMON_NAME, at + 1)) {
+    let p = at + OID_COMMON_NAME.length;
+    if (p + 2 > der.length) { break; }
+    const tag = der[p];
+    let len = der[p + 1];
+    p += 2;
+    if (len & 0x80) {
+      const bytes = len & 0x7f;
+      if (bytes === 0 || bytes > 2 || p + bytes > der.length) { continue; }
+      len = 0;
+      for (let k = 0; k < bytes; k++) { len = len * 256 + der[p + k]; }
+      p += bytes;
+    }
+    if (p + len > der.length) { continue; }
+    const raw = der.subarray(p, p + len);
+    let name;
+    if (tag === TAG_BMP_STRING) {
+      name = Buffer.from(raw).swap16().toString('utf16le');
+    } else if (tag === TAG_UNIVERSAL_STRING) {
+      name = String.fromCodePoint(...Array.from({ length: raw.length >> 2 }, (_, k) => raw.readUInt32BE(k * 4)));
+    } else {
+      name = raw.toString('utf8');
+    }
+    names.add(name);
+  }
+  return [...names];
+}
 
 function readAt(fd, offset, length) {
   const buf = Buffer.alloc(length);
@@ -74,8 +113,9 @@ function signatureProblem(file, signer) {
       return `unexpected certificate entry (revision 0x${revision.toString(16)}, type 0x${type.toString(16)})`;
     }
     if (length < 8 || length > certSize) { return `certificate entry length ${length} does not fit the table (${certSize})`; }
-    if (!table.subarray(8, length).includes(Buffer.from(signer, 'utf8'))) {
-      return `signed, but not by "${signer}"`;
+    const names = commonNames(table.subarray(8, length));
+    if (!names.some((name) => name.includes(signer))) {
+      return `signed, but not by "${signer}" (certificate names: ${names.length ? names.map((n) => JSON.stringify(n)).join(', ') : 'none found'})`;
     }
     return null;
   } finally {
