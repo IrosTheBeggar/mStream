@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { buildId3v2Tag, id3Frame, id3TextBody } from '../helpers/id3.mjs';
 
 let tmpDir;
 let libDir;
@@ -148,5 +149,20 @@ describe('plugin downloads data access', () => {
     assert.equal(byPlugin['federation-copy'], 1);
     assert.equal(byPlugin.ytdl, 1);
     assert.ok(s.every((r) => Number.isInteger(r.bytes)));
+  });
+});
+
+describe('insertDownloadedTrack', () => {
+  test('an ID3v2.3 artist with a slash stays one name', async () => {
+    const file = path.join(libDir, 'slash.mp3');
+    // The tag, then two silent MPEG-1 Layer III frames (128 kbps, 44.1 kHz).
+    const frame = Buffer.alloc(417);
+    Buffer.from([0xff, 0xfb, 0x90, 0x00]).copy(frame);
+    fs.writeFileSync(file, Buffer.concat([
+      buildId3v2Tag([id3Frame('TIT2', id3TextBody('Hells Bells')), id3Frame('TPE1', id3TextBody('AC/DC'))]), frame, frame,
+    ]));
+    const { relativePath } = await insertDownloadedTrack({ filePath: file, vpath: VPATH, basePath: libDir, source: 'plugin:unit', log: 'unit' });
+    const row = manager.getDB().prepare('SELECT t.title, ar.name AS artist FROM tracks t JOIN artists ar ON ar.id = t.artist_id WHERE t.filepath = ?').get(relativePath);
+    assert.deepEqual({ ...row }, { title: 'Hells Bells', artist: 'AC/DC' });
   });
 });

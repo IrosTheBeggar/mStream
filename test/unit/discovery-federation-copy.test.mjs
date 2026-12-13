@@ -649,7 +649,7 @@ describe('collection destination · file name and target', () => {
   });
 
   test('tagsForLayout: the file\'s tags first, the recommendation\'s where it has none', () => {
-    assert.deepEqual(tagsForLayout({ artist: 'A', album: 'B', year: 2019, genre: ['Dub', 'Techno'], albumartist: 'VA' }, { artist: 'X', title: 'T' }),
+    assert.deepEqual(tagsForLayout({ artist: 'A', album: 'B', year: 2019, genres: ['Dub', 'Techno'], albumArtist: 'VA' }, { artist: 'X', title: 'T' }),
       { artist: 'A', album: 'B', title: 'T', year: 2019, genre: 'Dub', albumartist: 'VA' });
     assert.deepEqual(tagsForLayout({}, { artist: 'X', album: 'Y', title: 'T', year: 2001 }),
       { artist: 'X', album: 'Y', title: 'T', year: 2001, genre: null, albumartist: null });
@@ -661,8 +661,8 @@ describe('collection destination · file name and target', () => {
     const at = (common, rec) => renderTarget({ destination, peerName: 'Sam', fileName: 'x.mp3', tags: tagsForLayout(common, rec) }).relDir;
     const featured = { artist: 'Boukmanflow feat. Ola', album: 'Borrowed Tapes' };
     // the file's own tag wins over any credit
-    assert.equal(tagsForLayout({ ...featured, albumartist: 'Tape Club' }, { albumArtist: 'Boukmanflow' }).albumartist, 'Tape Club');
-    assert.equal(at({ ...featured, albumartist: 'Tape Club' }, { albumArtist: 'Boukmanflow' }), 'Tape Club/Borrowed Tapes');
+    assert.equal(tagsForLayout({ ...featured, albumArtist: 'Tape Club' }, { albumArtist: 'Boukmanflow' }).albumartist, 'Tape Club');
+    assert.equal(at({ ...featured, albumArtist: 'Tape Club' }, { albumArtist: 'Boukmanflow' }), 'Tape Club/Borrowed Tapes');
     // no tag: the album's credit — the featured song lands with its album
     assert.equal(tagsForLayout(featured, { artist: 'Boukmanflow feat. Ola', albumArtist: 'Boukmanflow' }).albumartist, 'Boukmanflow');
     assert.equal(at(featured, { albumArtist: 'Boukmanflow' }), 'Boukmanflow/Borrowed Tapes');

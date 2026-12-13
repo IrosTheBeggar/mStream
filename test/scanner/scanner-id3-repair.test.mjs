@@ -17,20 +17,18 @@
  *   - a frame whose declared size overruns the tag;
  *   - a URL frame written with an encoding byte before the URL (lofty 0.25
  *     stops reading the tag there; the frames after it must survive);
- *   - ID3v2.4 frame sizes written as plain numbers (both libraries read
- *     them as syncsafe and lose every frame after the first long one;
- *     both scanners now re-encode them first);
+ *   - ID3v2.4 frame sizes written as plain numbers (lofty reads them as
+ *     syncsafe and loses every frame after the first long one; the rust
+ *     scanner re-encodes them first, music-metadata 13 reads them);
  *   - an album artist carried only as TXXX:ALBUM ARTIST (TPE2 stays first);
  *   - the fields an ID3v2 tag lacks filled from the file's ID3v1 tag, and
  *     an ID3v1-only file's space-padded fields trimmed — what
  *     music-metadata does, and now the rust scanner too;
  *   - an APE tag whose cover-art key is cased "Cover Art (front)": lofty
  *     matches its picture keys case-sensitively and dropped the picture.
- *   - and the mirror image on the JS side: ID3v2.3 with the tag-level
- *     unsynchronisation flag (the WHOLE tag stuffed), which lofty reads
- *     and music-metadata does not de-stuff — the JS scanner now does it
- *     before handing the file over, so the picture and the frames after
- *     it survive there too.
+ *   - ID3v2.3 with the tag-level unsynchronisation flag (the WHOLE tag
+ *     stuffed): the picture and the frames after it survive in lofty and
+ *     in music-metadata 13 (12 did not de-stuff it).
  *
  * Skipped (like scanner-parity.test.mjs) when ffmpeg or the rust binary
  * is unavailable.

@@ -147,7 +147,7 @@ describe('creditValuesFromParsed — the primary tag, the way lofty reads it', (
 
   test('ID3v2 primary: raw frames win; without them the pre-split v2.3 view is re-joined (degraded)', () => {
     const parsed = { format: { container: 'MPEG', tagTypes: ['ID3v2.3'] }, native: { 'ID3v2.3': [] },
-      common: { artist: 'AC', artists: ['AC', 'DC'], composer: ['Comp A', 'Comp B'], conductor: ['Cond'] } };
+      common: { artist: 'AC', artists: ['AC', 'DC'], composers: ['Comp A', 'Comp B'], conductors: ['Cond'] } };
     assert.equal(id3IsPrimary(parsed), true);
     const raw = creditValuesFromParsed(parsed, { TPE1: ['AC/DC'], TCOM: ['Comp A / Comp B'] });
     assert.deepEqual(raw.trackArtists, ['AC/DC']);
@@ -175,8 +175,8 @@ describe('extractArtists', () => {
   test('music-metadata view: arrays are plural, scalars are split, roles are read', () => {
     const ai = extractArtists({
       artist: 'A feat. B', artists: ['A feat. B'],
-      albumartist: 'A', albumartists: ['A'],
-      composer: ['C1 / C2'], conductor: ['Cond'], remixer: ['Rmx'], lyricist: ['Lyr'],
+      albumArtist: 'A', albumArtists: ['A'],
+      composers: ['C1 / C2'], conductors: ['Cond'], remixers: ['Rmx'], lyricists: ['Lyr'],
       compilation: false,
     });
     assert.deepEqual(ai.trackArtists, ['A', 'B']);
@@ -193,17 +193,17 @@ describe('extractArtists', () => {
   });
 
   test('split exceptions reach every credit list', () => {
-    const ai = extractArtists({ artists: ['AC / DC feat. Bon'], composer: ['AC / DC'] }, { splitExceptions: ['AC / DC'] });
+    const ai = extractArtists({ artists: ['AC / DC feat. Bon'], composers: ['AC / DC'] }, { splitExceptions: ['AC / DC'] });
     assert.deepEqual(ai.trackArtists, ['AC / DC', 'Bon']);
     assert.deepEqual(ai.roleCredits.composer, ['AC / DC']);
   });
 
   test('MusicBrainz artist ids joined with "/" (Picard, ID3v2.3) align like separate values', () => {
-    const ai = extractArtists({ artists: ['Betamaxnomates feat. Junia-T'], musicbrainz_artistid: ['4755f284-f2a0-483e-b77e-29af4c663fba/ffee77a9-fa8a-4fda-936a-2c78b8de44ca'] });
+    const ai = extractArtists({ artists: ['Betamaxnomates feat. Junia-T'], mbArtistId: ['4755f284-f2a0-483e-b77e-29af4c663fba/ffee77a9-fa8a-4fda-936a-2c78b8de44ca'] });
     assert.deepEqual(ai.trackArtists, ['Betamaxnomates', 'Junia-T']);
     assert.deepEqual(ai.trackArtistMbids, ['4755f284-f2a0-483e-b77e-29af4c663fba', 'ffee77a9-fa8a-4fda-936a-2c78b8de44ca']);
     // Count mismatch still yields nothing.
-    assert.deepEqual(extractArtists({ artists: ['Solo'], musicbrainz_artistid: ['a/b'] }).trackArtistMbids, []);
+    assert.deepEqual(extractArtists({ artists: ['Solo'], mbArtistId: ['a/b'] }).trackArtistMbids, []);
   });
 
   test('no credits at all', () => {

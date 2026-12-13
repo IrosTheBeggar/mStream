@@ -18,7 +18,7 @@ import fs from 'fs/promises';
 import crypto from 'crypto';
 import mime from 'mime-types';
 import winston from 'winston';
-import { parseFile } from 'music-metadata';
+import { parseAudioFile } from './parse-audio.js';
 import * as config from '../state/config.js';
 import * as db from './manager.js';
 import { refreshDirtyAlbums } from './album-aggregate.js';
@@ -26,7 +26,7 @@ import { refreshDirtyArtists } from './artist-aggregate.js';
 import { invalidateIdentityCache } from './discovery-novelty.js';
 import { generateThumbnails } from '../util/image-thumbs.js';
 
-const EMPTY_TAGS = { track: { no: null, of: null }, disk: { no: null, of: null } };
+const EMPTY_TAGS = {};
 
 /**
  * @param {object} opts
@@ -58,7 +58,8 @@ export async function insertDownloadedTrack({ filePath, vpath, basePath, source,
   // its album's total ran short.
   let duration = null;
   try {
-    const parsed = await parseFile(filePath, { skipCovers: skipImg });
+    // id3v23Separator '': an ID3v2.3 "AC/DC" is one name, not two (as in the scanner)
+    const parsed = await parseAudioFile(filePath, { skipCovers: skipImg, id3v23Separator: '' });
     metadata = parsed.common;
     duration = (parsed.format && parsed.format.duration) || null;
   } catch (err) {
@@ -94,8 +95,8 @@ export async function insertDownloadedTrack({ filePath, vpath, basePath, source,
     album: userMeta.album || (metadata.album ? String(metadata.album) : null),
     filepath: relativePath,
     format: format || path.extname(filePath).slice(1).toLowerCase() || null,
-    track: metadata.track?.no || null,
-    disk: metadata.disk?.no || null,
+    track: metadata.trackNumber || null,
+    disk: metadata.discNumber || null,
     modified: stat.mtime.getTime(),
     hash,
     audioHash,
@@ -106,7 +107,7 @@ export async function insertDownloadedTrack({ filePath, vpath, basePath, source,
     // (the stale sweep keys on the scanner's in-memory seen tracking, not
     // this column). Provenance lives in tracks.source (V36).
     sID: null,
-    replaygainTrackDb: metadata.replaygain_track_gain ? metadata.replaygain_track_gain.dB : null,
+    replaygainTrackDb: metadata.replayGainTrackGain ? metadata.replayGainTrackGain.dB : null,
   };
 
   // Extract and save album art from the embedded picture
