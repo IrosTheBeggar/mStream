@@ -208,7 +208,7 @@ describe('the locale files', () => {
 
   test('Auto DJ is translated everywhere: every autoDJ.* and moods.* key en.json has, and the pick banner\'s Cancel and the peer refusal, is in all twelve files, not empty', () => {
     const adj = Object.keys(EN).filter((k) => k.startsWith('autoDJ.'));
-    assert.equal(adj.length, 76, 'en.json has the panel\'s and drawers\' words: 67 kept, 9 new (the Genres drawer)');
+    assert.equal(adj.length, 80, 'en.json has the panel\'s and drawers\' words: 67 kept, 9 new (the Genres drawer), 4 new (Mix in)');
     const keys = Object.keys(EN).filter((k) => k.startsWith('autoDJ.') || k.startsWith('moods.')).concat(['sonicPath.cancelPick', 'sonicPath.federatedTrack']);
     keys.forEach((k) => assert.ok(hasOwn(EN, k), `en.json ${k}`));
     const blank = (v) => formsOf(v).some((s) => typeof s !== 'string' || !s.trim());

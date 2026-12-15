@@ -7,7 +7,8 @@
  *     moodFilters), Genres, Rating, Length, Skip words; Match: Sonic
  *     similarity, then its indented sub-items Learn from skips, Seeds and
  *     (only with federationBrowse) Play from federated servers, then Beat
- *     matching, Harmonic mixing and Similar artists, the card's last row —
+ *     matching, Harmonic mixing and Similar artists; Mix-ins: Mix in
+ *     frequently played and Mix in recently added, the card's last row —
  *     with the renamed labels, and no hero, status or hint line and no
  *     retired locale key;
  *   - every switch is a role=switch checkbox inside its row's <label>; a
@@ -27,6 +28,13 @@
  *   - Learn from skips reads "Needs a newer server" (dimmed, inert) when
  *     the ping's autoDj is below 1, its hint from 1, and is inert with no
  *     reason before the ping answers;
+ *   - Mix in frequently played / recently added: off by default, each
+ *     switch's weight line (5–100 in steps of 5, its value a percentage)
+ *     shown only while it is on, the weight stored on its scale and kept
+ *     when the switch goes off, and persisted; below picker generation 2
+ *     both rows read "Needs a newer server" (disabled, the stored switch
+ *     still showing, no weight line, no handler), and before the ping
+ *     answers they are inert with no reason;
  *   - the Seeds row opens the drawer through autoDjSeedsOpen (aria-haspopup
  *     dialog), draws the three newest More like covers, newest leftmost
  *     (a peer row's through the art proxy), redraws them in place on a
@@ -244,7 +252,7 @@ function makeDom() {
 }
 
 const FNS = ['escapeHtml', 'moodLevel', 'moodFilterBody', 'moodPanelHtml', 'autoDjSeedArtUrl', 'autoDjSecToMin',
-  'autoDjChipsHtml', 'autoDjGenresValue', 'autoDjSwitchRowHtml', 'autoDjSubState', 'autoDjSeedsTilesHtml', 'autoDjSubRowsHtml', 'autoDjPanelHtml',
+  'autoDjChipsHtml', 'autoDjGenresValue', 'autoDjSwitchRowHtml', 'autoDjSubState', 'autoDjSeedsTilesHtml', 'autoDjSubRowsHtml', 'autoDjMixInRowsHtml', 'autoDjPanelHtml',
   'autoDjApplySonicDim', 'autoDjRenderTiles', 'autoDjRenderToggle', 'autoDjPanel'];
 
 // One stubbed app around the sliced panel.
@@ -353,6 +361,7 @@ describe('the Auto DJ panel: rows', () => {
       'Sources', 'Batch',
       'h4:autoDJ.sectionFilters', 'dj-mood-on', 'Genres', 'Rating', 'dj-duration-on', 'dj-duration-unknown', 'dj-filter-on',
       'h4:autoDJ.sectionMatch', 'dj-sonic-on', 'dj-skips-on', 'Seeds', 'dj-federated-on', 'dj-bpm-cont', 'dj-harmonic', 'dj-similar',
+      'h4:autoDJ.sectionMixIn', 'dj-mix-frequent-on', 'dj-mix-recent-on',
     ]);
     // one library, no mood filters, no federation: no Sources, no Smart
     // filters, no federated sub-item
@@ -361,6 +370,7 @@ describe('the Auto DJ panel: rows', () => {
       'Batch',
       'h4:autoDJ.sectionFilters', 'Genres', 'Rating', 'dj-duration-on', 'dj-duration-unknown', 'dj-filter-on',
       'h4:autoDJ.sectionMatch', 'dj-sonic-on', 'dj-skips-on', 'Seeds', 'dj-bpm-cont', 'dj-harmonic', 'dj-similar',
+      'h4:autoDJ.sectionMixIn', 'dj-mix-frequent-on', 'dj-mix-recent-on',
     ]);
     // the renamed labels
     const html = draw(full);
@@ -376,6 +386,8 @@ describe('the Auto DJ panel: rows', () => {
       'dj-bpm-cont': 'autoDJ.beatMatchingLabel',
       'dj-harmonic': 'autoDJ.harmonicMixingLabel',
       'dj-similar': 'autoDJ.similarLabel',
+      'dj-mix-frequent-on': 'autoDJ.mixFrequentLabel',
+      'dj-mix-recent-on': 'autoDJ.mixRecentLabel',
     });
     assert.match(html, /<label class="dj-field-label" for="dj-limit">autoDJ\.batchLabel<\/label>/);
     assert.match(html, /<label class="dj-field-label" for="dj-min-rating">autoDJ\.ratingLabel<\/label>/);
@@ -387,10 +399,12 @@ describe('the Auto DJ panel: rows', () => {
     assert.match(html, /<div class="dj-sub" id="dj-sub-skips"><label class="dj-row dj-sub-row">/);
     assert.match(html, /<div class="dj-sub" id="dj-sub-seeds"><button type="button" id="dj-seeds-btn"/);
     assert.match(html, /<div class="dj-sub" id="dj-sub-federated"><label class="dj-row">/);
-    // Similar artists is the card's last row (it drops the rule: spa.css)
+    // Mix in recently added is the card's last row (its block drops the
+    // rule: spa.css), its weight line closing it
     const last = switchRows(html).pop();
-    assert.equal(last.id, 'dj-similar');
-    assert.ok(html.endsWith('</label></div></div>'), 'nothing after Similar artists but the card\'s and the root\'s close');
+    assert.equal(last.id, 'dj-mix-recent-on');
+    assert.ok(decode(html).endsWith('id="dj-mix-recent-weight-val" aria-hidden="true">autoDJ.mixWeightValue{"pct":25}</span></div></div></div></div>'),
+      'nothing after Mix in recently added but its block\'s, the card\'s and the root\'s close');
     // Start/Stop leads, before the card
     const tags = tagsOf(html);
     assert.equal(tags[0].attrs.class, 'pad-6 autodj-root');
@@ -427,23 +441,26 @@ describe('the Auto DJ panel: switches and editors', () => {
     const sb = makeSandbox({ server: { vpaths: ['Music', 'Live'], moodFilters: true, federationBrowse: true } });
     const html = draw(sb);
     const boxes = tagsOf(html).filter((el) => el.tag === 'input' && el.attrs.type === 'checkbox');
-    assert.equal(boxes.length, 10);
+    assert.equal(boxes.length, 12);
     for (const box of boxes) {
       assert.equal(box.attrs.role, 'switch', box.attrs.id);
       const row = rowOf(html, box.attrs.id);
       assert.ok(row, `${box.attrs.id} sits in a <label class="dj-row">`);
       // the switch takes its name from the wrapping label: no aria-labelledby,
-      // except Learn from skips, named and described by its title and subtext
-      if (box.attrs.id === 'dj-skips-on') {
-        assert.equal(box.attrs['aria-labelledby'], 'dj-skips-t');
-        assert.equal(box.attrs['aria-describedby'], 'dj-skips-d');
+      // except Learn from skips, named and described by its title and
+      // subtext, and the Mix in rows while they read "Needs a newer server"
+      // (this server's autoDj is 1)
+      const described = { 'dj-skips-on': 'dj-skips', 'dj-mix-frequent-on': 'dj-mix-frequent', 'dj-mix-recent-on': 'dj-mix-recent' }[box.attrs.id];
+      if (described) {
+        assert.equal(box.attrs['aria-labelledby'], `${described}-t`);
+        assert.equal(box.attrs['aria-describedby'], `${described}-d`);
       } else {
         assert.ok(!('aria-labelledby' in box.attrs), box.attrs.id);
       }
     }
     // the switch itself is a span: labels can't nest
     assert.ok(!html.includes('<label class="toggle-sw"'));
-    assert.equal(tagsOf(html).filter((el) => el.tag === 'span' && el.attrs.class === 'toggle-sw').length, 10);
+    assert.equal(tagsOf(html).filter((el) => el.tag === 'span' && el.attrs.class === 'toggle-sw').length, 12);
     // a disabled row looks it (Similar artists without a Last.fm key)
     const noKey = rowOf(draw(sb, { lastfmAvailable: false }), 'dj-similar');
     assert.ok(noKey.disabled && !noKey.checked && noKey.rowClass.includes('is-disabled'));
@@ -629,6 +646,112 @@ describe('the Auto DJ panel: Needs a newer server', () => {
     assert.equal(learn.desc, 'autoDJ.learnFromSkipsHint', 'no reason before the ping answers');
     assert.ok(learn.disabled);
     assert.ok(classesOf(byId(html, 'dj-sub-skips')).has('is-dim'));
+  });
+});
+
+describe('the Auto DJ panel: Mix in', () => {
+  const KEYS = [['frequent', 'djMixFrequentEnabled', 'djMixFrequentWeight', 'autoDJ.mixFrequentLabel'],
+    ['recent', 'djMixRecentEnabled', 'djMixRecentWeight', 'autoDJ.mixRecentLabel']];
+
+  test('off by default: two plain switch rows under their heading, no weight line', () => {
+    const html = draw(makeSandbox({ server: { autoDj: 2 } }));
+    assert.match(html, /<h4 class="autodj-section-heading">autoDJ\.sectionMixIn<\/h4><div class="dj-block" id="dj-mix-frequent"><label class="dj-row">/);
+    for (const [key, , , label] of KEYS) {
+      const row = rowOf(html, `dj-mix-${key}-on`);
+      assert.equal(row.label, label);
+      assert.equal(row.desc, null, `${key}: no subtext`);
+      assert.ok(!row.checked && !row.disabled && !row.rowClass.includes('is-disabled'), key);
+      assert.ok('hidden' in byId(html, `dj-mix-${key}-amount-row`).attrs, `${key}: no weight line while off`);
+      const slider = byId(html, `dj-mix-${key}-weight`);
+      assert.equal(slider.attrs.type, 'range');
+      assert.deepEqual([slider.attrs.min, slider.attrs.max, slider.attrs.step, slider.attrs.value], ['5', '100', '5', '25']);
+      assert.equal(slider.attrs['aria-label'], label);
+      assert.equal(slider.attrs['aria-valuetext'], 'autoDJ.mixWeightValue{"pct":25}');
+      assert.ok(!('disabled' in slider.attrs));
+    }
+    // the visible words: the heading, the two labels and the two values
+    const part = html.slice(html.indexOf('<h4 class="autodj-section-heading">autoDJ.sectionMixIn'));
+    assert.deepEqual(textOf(part).split(/(?=autoDJ\.)/).map((w) => w.replace(/\{.*$/, '')), [
+      'autoDJ.sectionMixIn', 'autoDJ.mixFrequentLabel', 'autoDJ.mixWeightValue', 'autoDJ.mixRecentLabel', 'autoDJ.mixWeightValue',
+    ]);
+  });
+
+  test('on: the weight line shows the stored weight as a percentage', () => {
+    AUTODJ.setState({ djMixFrequentEnabled: true, djMixFrequentWeight: 0.4, djMixRecentWeight: 0.15 });
+    const html = draw(makeSandbox({ server: { autoDj: 2 } }));
+    assert.ok(rowOf(html, 'dj-mix-frequent-on').checked);
+    assert.ok(!('hidden' in byId(html, 'dj-mix-frequent-amount-row').attrs));
+    assert.equal(byId(html, 'dj-mix-frequent-weight').attrs.value, '40');
+    assert.equal(textOf(html.match(/<span class="dj-amount-value" id="dj-mix-frequent-weight-val" aria-hidden="true">([^<]*)<\/span>/)[1]), 'autoDJ.mixWeightValue{"pct":40}');
+    assert.ok(!rowOf(html, 'dj-mix-recent-on').checked);
+    assert.ok('hidden' in byId(html, 'dj-mix-recent-amount-row').attrs, 'the other stays hidden');
+    assert.equal(byId(html, 'dj-mix-recent-weight').attrs.value, '15', 'its weight is kept for when it comes on');
+  });
+
+  test('as wired: the switch shows and hides the weight, the slider stores on the 5% scale, and both persist', async () => {
+    const sb = makeSandbox({ server: { autoDj: 2 } });
+    await sb.S.autoDjPanel();
+    const els = sb.dom.els;
+    for (const [key, enabledKey, weightKey] of KEYS) {
+      els.get(`dj-mix-${key}-on`).onchange({ target: { checked: true } });
+      assert.equal(AUTODJ.state[enabledKey], true, enabledKey);
+      assert.equal(els.get(`dj-mix-${key}-amount-row`).hidden, false, `${key}: the weight line shows`);
+      const slider = els.get(`dj-mix-${key}-weight`);
+      slider.value = '60';
+      slider.oninput({ target: slider });
+      assert.equal(AUTODJ.state[weightKey], 0.6, weightKey);
+      assert.equal(els.get(`dj-mix-${key}-weight-val`).textContent, 'autoDJ.mixWeightValue{"pct":60}');
+      assert.equal(slider.getAttribute('aria-valuetext'), 'autoDJ.mixWeightValue{"pct":60}');
+      els.get(`dj-mix-${key}-on`).onchange({ target: { checked: false } });
+      assert.equal(AUTODJ.state[enabledKey], false);
+      assert.equal(els.get(`dj-mix-${key}-amount-row`).hidden, true, `${key}: hidden again`);
+      assert.equal(AUTODJ.state[weightKey], 0.6, 'off keeps the weight');
+    }
+    assert.equal(sb.dom.renders(), 1, 'no redraw');
+    // a reload reads back what the panel stored
+    els.get('dj-mix-recent-on').onchange({ target: { checked: true } });
+    AUTODJ._internals.rehydrate();
+    assert.equal(AUTODJ.state.djMixFrequentEnabled, false);
+    assert.equal(AUTODJ.state.djMixFrequentWeight, 0.6);
+    assert.equal(AUTODJ.state.djMixRecentEnabled, true);
+    assert.equal(AUTODJ.state.djMixRecentWeight, 0.6);
+    const html = draw(makeSandbox({ server: { autoDj: 2 } }));
+    assert.ok(rowOf(html, 'dj-mix-recent-on').checked);
+    assert.equal(byId(html, 'dj-mix-recent-weight').attrs.value, '60');
+  });
+
+  test('below generation 2: both read Needs a newer server, inert, with no weight line', async () => {
+    AUTODJ.setState({ djMixFrequentEnabled: true, djMixFrequentWeight: 0.5 });
+    for (const autoDj of [0, 1]) {
+      const sb = makeSandbox({ server: { autoDj } });
+      const html = draw(sb);
+      for (const [key] of KEYS) {
+        const row = rowOf(html, `dj-mix-${key}-on`);
+        assert.equal(row.desc, 'autoDJ.needsNewerServer', `${key} at ${autoDj}`);
+        assert.ok(row.disabled && row.rowClass.includes('is-disabled'), `${key} inert`);
+        assert.equal(byId(html, `dj-mix-${key}-d`).attrs.class, 'dj-sub-desc', 'aria-describedby points at the reason');
+        assert.ok('hidden' in byId(html, `dj-mix-${key}-amount-row`).attrs, `${key}: no weight line`);
+        assert.ok('disabled' in byId(html, `dj-mix-${key}-weight`).attrs);
+      }
+      assert.ok(rowOf(html, 'dj-mix-frequent-on').checked, 'the stored value still shows');
+      await sb.S.autoDjPanel();
+      assert.equal(sb.dom.els.get('dj-mix-frequent-on').onchange, undefined, 'no handler');
+      assert.equal(sb.dom.els.get('dj-mix-frequent-weight').oninput, undefined);
+    }
+    assert.equal(AUTODJ.state.djMixFrequentWeight, 0.5, 'the weight stays stored');
+  });
+
+  test('before the ping: inert, no reason', () => {
+    const html = draw(makeSandbox({ server: { autoDj: undefined } }));
+    for (const [key] of KEYS) {
+      const row = rowOf(html, `dj-mix-${key}-on`);
+      assert.equal(row.desc, null, `${key}: no reason before the ping answers`);
+      assert.ok(row.disabled && row.rowClass.includes('is-disabled'));
+    }
+  });
+
+  test('spa.css dims a disabled row\'s title as it does its label', () => {
+    assert.match(CSS, /\.dj-row\.is-disabled \.dj-row-label, \.dj-row\.is-disabled \.dj-sub-title \{ color: #8c919a; \}/);
   });
 });
 

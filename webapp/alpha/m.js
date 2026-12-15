@@ -7701,7 +7701,39 @@ function autoDjPanelHtml(ctx) {
     + smart + genres + rating + length + skipWords
     + `<h4 class="autodj-section-heading">${escapeHtml(t('autoDJ.sectionMatch'))}</h4>`
     + sonic + autoDjSubRowsHtml(ctx) + beat + harmonic + similar
+    + `<h4 class="autodj-section-heading">${escapeHtml(t('autoDJ.sectionMixIn'))}</h4>`
+    + autoDjMixInRowsHtml(ctx)
     + '</div></div>';
+}
+
+// Mix in frequently played / recently added: each a switch, and its weight
+// as a percentage while it is on (the route's mixFrequentlyPlayed /
+// mixRecentlyAdded). Inert (disabled, no weight line, the stored switch
+// still showing) where the server's picker does not take them, as Learn
+// from skips is: "Needs a newer server" under the label when its ping
+// answered a generation below 2, no reason before the ping answers
+// (AUTODJ.takesMixIns / mixInsNeedNewerServer). The weights stay stored.
+function autoDjMixInRowsHtml(ctx) {
+  const s = ctx.state;
+  const server = ctx.server || {};
+  const inert = !AUTODJ.takesMixIns(server);
+  const needsNewer = AUTODJ.mixInsNeedNewerServer(server);
+  const row = (key, label, enabled, weight) => {
+    const checked = enabled === true;
+    const on = !inert && checked;
+    const pct = Math.round(AUTODJ.cleanMixWeight(weight) * 100);
+    const value = t('autoDJ.mixWeightValue', { pct });
+    const reason = needsNewer
+      ? { desc: t('autoDJ.needsNewerServer'), labelId: `dj-mix-${key}-t`, descId: `dj-mix-${key}-d` }
+      : {};
+    return `<div class="dj-block" id="dj-mix-${key}">`
+      + autoDjSwitchRowHtml({ id: `dj-mix-${key}-on`, label, checked, disabled: inert, ...reason })
+      + `<div class="dj-amount" id="dj-mix-${key}-amount-row"${on ? '' : ' hidden'}>`
+      + `<input type="range" id="dj-mix-${key}-weight" class="autodj-slider" min="5" max="100" step="5" value="${pct}" aria-label="${escapeHtml(label)}" aria-valuetext="${escapeHtml(value)}"${inert ? ' disabled' : ''}>`
+      + `<span class="dj-amount-value" id="dj-mix-${key}-weight-val" aria-hidden="true">${escapeHtml(value)}</span></div></div>`;
+  };
+  return row('frequent', t('autoDJ.mixFrequentLabel'), s.djMixFrequentEnabled, s.djMixFrequentWeight)
+    + row('recent', t('autoDJ.mixRecentLabel'), s.djMixRecentEnabled, s.djMixRecentWeight);
 }
 
 // Sonic similarity's dependants, in place after its switch: the amount
@@ -9381,6 +9413,32 @@ async function autoDjPanel(opts) {
   const simEl = document.getElementById('dj-similar');
   if (!simEl.disabled) {
     simEl.onchange = (e) => { AUTODJ.setState({ similar: !!e.target.checked }); };
+  }
+
+  // ── Mix in ─────────────────────────────────────────────────────
+  //
+  // Each switch shows and hides its weight; the weight survives it. A
+  // change rides the next pick. Disabled (no handler) where the server's
+  // picker does not take mix-ins.
+  for (const [key, enabledKey, weightKey] of [
+    ['frequent', 'djMixFrequentEnabled', 'djMixFrequentWeight'],
+    ['recent', 'djMixRecentEnabled', 'djMixRecentWeight'],
+  ]) {
+    const onEl = document.getElementById(`dj-mix-${key}-on`);
+    const weightEl = document.getElementById(`dj-mix-${key}-weight`);
+    if (!onEl || onEl.disabled || !weightEl) { continue; }
+    onEl.onchange = (e) => {
+      const on = !!e.target.checked;
+      AUTODJ.setState({ [enabledKey]: on });
+      document.getElementById(`dj-mix-${key}-amount-row`).hidden = !on;
+    };
+    weightEl.oninput = (e) => {
+      const weight = AUTODJ.cleanMixWeight(parseInt(e.target.value, 10) / 100);
+      AUTODJ.setState({ [weightKey]: weight });
+      const text = t('autoDJ.mixWeightValue', { pct: Math.round(weight * 100) });
+      document.getElementById(`dj-mix-${key}-weight-val`).textContent = text;
+      e.target.setAttribute('aria-valuetext', text);
+    };
   }
 
   // ── Live: the Seeds covers and the Start/Stop label ─────────────

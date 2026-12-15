@@ -197,7 +197,7 @@ describe('federation discovery similar (peer side)', () => {
     assert.deepEqual(j.discovery, { modelId: 'test-fake', modelVersion: '1', dim: 4, analyzedCount: 3 });
     // The Auto DJ picker's generation, read here beside the model id before
     // a peer sends negative seeds (the same fact as features.autoDj).
-    assert.equal(j.autoDj, 1);
+    assert.equal(j.autoDj, 2);
   });
 
   test('ranks by exact cosines within the granted library only', async () => {
@@ -343,7 +343,7 @@ describe('federation discovery similar (peer side)', () => {
     assert.equal(health.status, 200);
     const healthBody = await health.json();
     assert.equal(healthBody.discovery, null);
-    assert.equal(healthBody.autoDj, 1, 'a version fact: advertised with discovery off');
+    assert.equal(healthBody.autoDj, 2, 'a version fact: advertised with discovery off');
 
     const r = await similar(offServer, fedHeaders(offKey), { embedding: b64(Q), modelId: 'test-fake' });
     assert.equal(r.status, 403);

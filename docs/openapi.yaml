@@ -2179,8 +2179,13 @@ paths:
                           seeds, ignored rather than refused when unusable)
                           and the answer echoes `lessLike`. A version fact:
                           send negatives on `autoDj >= 1 && discoveryReady`.
-                          Absent on older servers, which answer
-                          `400 "lessLike" is not allowed`.
+                          2 = the body also takes the mix-in weights
+                          `mixFrequentlyPlayed` / `mixRecentlyAdded` and the
+                          answer echoes `mixIn`; send them on `autoDj >= 2`
+                          (they need no discovery). Absent on older servers,
+                          which answer `400 "lessLike" is not allowed`; a
+                          generation 1 server answers
+                          `400 "mixRecentlyAdded" is not allowed`.
                       discoveryOwned:
                         type: boolean
                         description: >
@@ -2363,7 +2368,7 @@ paths:
                   discoveryTaste: 3
                   discoveryP2pPeers: 1
                   moodFilters: true
-                  autoDj: 1
+                  autoDj: 2
                   sync: true
                   flowOrder: 1
                   moodScores: 1
@@ -2459,8 +2464,9 @@ paths:
                     type: integer
                     description: >
                       The Auto DJ picker's generation (negative seeds from
-                      1) — the same fact as `features.autoDj` on `GET /api`.
-                      Absent on older servers.
+                      1, the mix-in weights from 2) — the same fact as
+                      `features.autoDj` on `GET /api`. Absent on older
+                      servers.
                   flowOrder:
                     type: integer
                     description: >
@@ -3282,6 +3288,53 @@ paths:
         negatives loads the similarity index even without a sonic seed,
         so clients also wait for `features.discoveryReady`.
 
+        **Mix-ins** (`mixFrequentlyPlayed`, `mixRecentlyAdded`) blend
+        songs the caller plays a lot, and songs added lately, into the
+        session. Each is a WEIGHT from 0 to 1: the share of the picks
+        that is steered toward that pool. Every one of the request's
+        `limit` slots rolls once — frequently played with probability
+        `mixFrequentlyPlayed`, recently added with `mixRecentlyAdded`, a
+        plain pick otherwise — so `0.25` means about one song in four,
+        and `1` every song the pool can supply. Two weights that add up
+        to more than 1 are scaled down to share every slot between
+        them; `0`, like leaving the key out, is off. The pools:
+
+          - **frequently played** — the caller's 100 most-played songs
+            (the play counts behind `POST /api/v1/db/stats/most-played`)
+            among the libraries the request covers. Per-user: for a
+            caller with no user of its own (a federation key) the weight
+            is applied as 0.
+          - **recently added** — every song added within 30 days of the
+            NEWEST song in the libraries the request covers (the order
+            of `POST /api/v1/db/recent/added`). The window hangs off the
+            newest song, not off today, so it is "the latest additions"
+            however long ago they were made, and songs added together
+            are in or out together. In a library that was scanned in one
+            go every song is recent, and the mix-in changes nothing.
+
+        Mix-ins are SOFT, and the weakest preference this route has: a
+        steered slot puts its pool's songs FIRST among candidates that
+        are otherwise equally good. The priority of a pick is the hard
+        filters, then the waterfall step, then the BPM/key tier, then
+        not just served, then not like a skip, then not in the
+        `ignoreList`, then in the slot's pool, then chance. So a mix-in
+        never changes which songs are in scope, never trades an in-range
+        song for an off-range one, never serves a like-a-skip song ahead
+        of a clean one and never brings a song back early: a pool whose
+        songs were all served recently simply stops steering until they
+        leave the `ignoreList` (which is also what keeps a small pool —
+        one new album — from looping). A slot whose pool has nothing to
+        offer is a plain pick, and no value of either weight can cause a
+        `400`. A request with steered slots is served as up to three
+        picks made one after another (the frequently-played slots, the
+        recently-added slots, the plain ones), each treating the earlier
+        ones' songs as just served, then laid out in slot order; a
+        batch still never holds a song twice. The answer's `mixIn` says
+        which songs a mix-in chose. Gate on `features.autoDj >= 2`
+        (`GET /api`), or `autoDj` on the ping and on
+        `GET /api/v1/federation/health`: an older server answers
+        `400 "mixRecentlyAdded" is not allowed`.
+
         On the federation read allowlist: a paired server may call this
         with its key (the webapp reaches a peer's copy through
         `POST /api/v1/federation/peers/{id}/api/api/v1/db/random-songs`).
@@ -3290,7 +3343,10 @@ paths:
         key has no user rows to rate against, so the clause could only
         empty the pool. Path negatives resolve inside the key's grants
         (anything else is ignored and counted); skips that live on
-        another server travel as `lessLikeVectors`.
+        another server travel as `lessLikeVectors`. `mixFrequentlyPlayed`
+        is applied as 0 for the same reason `minRating` is ignored — a
+        key has no play counts; `mixRecentlyAdded` works as for a user,
+        over the key's granted libraries.
       requestBody:
         content:
           application/json:
@@ -3542,6 +3598,30 @@ paths:
                         library's is not a `400`: the vectors are ignored
                         and counted. Accepted on its own (it then does
                         nothing).
+                    mixFrequentlyPlayed:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                      description: |
+                        Mix in frequently played: the share of the picks
+                        (0..1) steered toward the caller's 100 most-played
+                        songs in scope. Soft — it orders equally good
+                        candidates and nothing else (see **Mix-ins**
+                        above). `0` or absent is off. Applied as 0 for a
+                        caller with no user of its own. Needs
+                        `features.autoDj >= 2`.
+                    mixRecentlyAdded:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                      description: |
+                        Mix in recently added: the share of the picks
+                        (0..1) steered toward the songs added within 30
+                        days of the newest song in scope. Soft, like
+                        `mixFrequentlyPlayed`; together the two share the
+                        slots (scaled down if they add up to more than 1).
+                        `0` or absent is off. Needs
+                        `features.autoDj >= 2`.
                     moods:
                       allOf:
                         - { $ref: "#/components/schemas/MoodFilter" }
@@ -3613,6 +3693,26 @@ paths:
                         type: array
                         items: { type: boolean }
                         description: One flag per entry of `songs`, in the same order — `true` when that song is like a skip (served because nothing better was left).
+                  mixIn:
+                    type: object
+                    description: |
+                      Present whenever a mix-in weight above 0 was sent
+                      (`mixFrequentlyPlayed` / `mixRecentlyAdded`),
+                      whether or not any slot was steered.
+                    properties:
+                      frequentlyPlayed:
+                        type: number
+                        description: The share the slots were rolled with (4 decimals) — the weight sent, scaled if the two added up to more than 1, and 0 for a caller with no user of its own.
+                      recentlyAdded:
+                        type: number
+                        description: The share the slots were rolled with (4 decimals), scaled if the two added up to more than 1.
+                      sources:
+                        type: array
+                        items:
+                          type: string
+                          nullable: true
+                          enum: [frequentlyPlayed, recentlyAdded, null]
+                        description: One entry per entry of `songs`, in the same order — the pool that song's slot was steered into when the song is in that pool, else `null` (a plain slot, or a steered slot whose pool had nothing as good to offer).
         "400":
           description: |
             No songs match the criteria, even after the waterfall fully
@@ -3627,6 +3727,8 @@ paths:
             `similarToModelId` naming a model other than the library's.
             Negative seeds never cause a 400 otherwise: unusable ones are
             ignored and like-a-skip songs are ordered last, not removed.
+            The mix-in weights only ever fail validation (not a number,
+            below 0 or above 1): they order candidates and remove none.
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { description: "A sonic seed was given but discovery is disabled on this server (or nothing has been embedded yet). Positive seeds only; negative seeds never 403." }
         "404": { description: "A `similarTo` path does not resolve in the caller's libraries (uniform, so library names can't be probed). Positive seeds only; negative seeds never 404." }
@@ -9916,6 +10018,8 @@ paths:
                       `POST /api/v1/db/random-songs` takes negative seeds
                       (`lessLike` / `lessLikeVectors`); a peer reads it
                       here beside `discovery.modelId` before sending them.
+                      From 2 it takes the mix-in weights
+                      (`mixFrequentlyPlayed` / `mixRecentlyAdded`) too.
                       Absent on older servers.
                   allowance:
                     description: >

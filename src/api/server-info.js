@@ -161,6 +161,8 @@ export function buildFeatures() {
     // seeds — ignored, never refused, when unusable) and the answer echoes
     // `lessLike`. The route's schema is strict, so a client sends them only
     // from 1 on, and only while `discoveryReady` (they do nothing before).
+    // 2: it also takes the mix-in weights `mixFrequentlyPlayed` /
+    // `mixRecentlyAdded` (no discovery needed) and echoes `mixIn`.
     autoDj: AUTO_DJ_GENERATION,
     // false, or the server's transcode defaults.
     transcode: transcodeInfo,

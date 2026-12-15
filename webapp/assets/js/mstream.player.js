@@ -494,6 +494,15 @@ const MSTREAMPLAYER = (() => {
       if (moods) { body.moods = moods; }
     }
 
+    // Mix in frequently played / recently added — each weight (the share of
+    // picks steered toward its pool) only while its switch is on, and only
+    // to a server whose picker takes them (the ping's `autoDj` >= 2): the
+    // route's schema is strict, so an older server would 400 every pick.
+    // Off or ungated, the key is absent (never 0).
+    if (autodjLoaded && typeof AUTODJ.mixInWeights === 'function') {
+      Object.assign(body, AUTODJ.mixInWeights(MSTREAMAPI.currentServer));
+    }
+
     // Sonic similarity — constrain picks to the discovery-embedding
     // neighborhood of the session's seeds (PR #697 server API; the seeds
     // are AUTODJ.seeds, design E). Gated on the ping capability flag so
@@ -662,10 +671,13 @@ const MSTREAMPLAYER = (() => {
           // Its version (health's `server`) says whether it takes
           // random-songs' `genreSource` (AUTODJ.takesGenreSource).
           const version = health && typeof health.server === 'string' ? health.server : null;
-          return { id: p.id, name: p.name, modelId: modelId || null, version };
+          // Its picker generation (health's `autoDj`; absent on older
+          // servers) says whether it takes `mixRecentlyAdded`.
+          const autoDj = health && typeof health.autoDj === 'number' ? health.autoDj : null;
+          return { id: p.id, name: p.name, modelId: modelId || null, version, autoDj };
         } catch (_e) {
           // Unreachable, or too old to answer: sits this session out.
-          return { id: p.id, name: p.name, modelId: null, version: null };
+          return { id: p.id, name: p.name, modelId: null, version: null, autoDj: null };
         }
       }));
     _fedPeersCache = { at: Date.now(), peers };
@@ -776,8 +788,21 @@ const MSTREAMPLAYER = (() => {
     // for the whole batch (`limit` rides along in `shared`) and the best
     // `want` cosines overall are queued, so one server with the closest
     // matches can supply the entire batch.
-    const { similarTo, ignoreVPaths, minRating, ignoreList, lessLike, genreSource, ...shared } = body;
-    const localOnly = { ...(lessLike ? { lessLike } : {}), ...(genreSource ? { genreSource } : {}) };
+    //
+    // The mix-ins: `mixFrequentlyPlayed` is the local ask's alone (a peer
+    // reached with a federation key has no play counts for this user);
+    // `mixRecentlyAdded` also goes to a peer whose own federation health
+    // reports a picker that takes it (`autoDj` >= 2) — an older one would
+    // refuse the whole ask, and a peer whose generation is unknown gets
+    // neither key.
+    const { similarTo, ignoreVPaths, minRating, ignoreList, lessLike, genreSource, mixFrequentlyPlayed, mixRecentlyAdded, ...shared } = body;
+    const localOnly = {
+      ...(lessLike ? { lessLike } : {}),
+      ...(genreSource ? { genreSource } : {}),
+      ...(mixFrequentlyPlayed !== undefined ? { mixFrequentlyPlayed } : {}),
+      ...(mixRecentlyAdded !== undefined ? { mixRecentlyAdded } : {}),
+    };
+    const peerMix = (p) => (mixRecentlyAdded !== undefined && AUTODJ.takesMixIns(p) ? { mixRecentlyAdded } : {});
     // A peer gets the genre kind only when its own version takes the key
     // (federation health's `server`): an older one would refuse the whole ask.
     const peerKind = (p) => peerKinds.get(String(p.id)) || null;
@@ -795,7 +820,7 @@ const MSTREAMPLAYER = (() => {
         MSTREAMAPI.getRandomSong({ ...shared, ignoreVPaths, minRating, ignoreList: retryLists.get('local'), ...localOnly, ...vectorSeed }, { signal })
           .then(res => ({ peer: null, res }), err => ({ peer: null, err })),
         ...eligible.filter(p => !AUTODJ.isPeerExcluded(p.id)).map(p =>
-          _askPeerRandomSongs(p, { ...shared, ignoreList: retryLists.get(String(p.id)), ...(peerKind(p) ? { genreSource: peerKind(p) } : {}), ...vectorSeed })
+          _askPeerRandomSongs(p, { ...shared, ignoreList: retryLists.get(String(p.id)), ...(peerKind(p) ? { genreSource: peerKind(p) } : {}), ...peerMix(p), ...vectorSeed })
             .then(res => ({ peer: p, res }), err => ({ peer: p, err }))),
       ];
       const answers = await Promise.all(asks);

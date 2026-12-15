@@ -65,7 +65,8 @@ export function setup(mstream) {
       // The Auto DJ picker's generation — the same fact as `features.autoDj`
       // on GET /api/. Here too because a peer already reads this route for
       // `discovery.modelId` before sending the picker vectors; from 1 the
-      // body takes negative seeds (`lessLike` / `lessLikeVectors`).
+      // body takes negative seeds (`lessLike` / `lessLikeVectors`), from 2
+      // the mix-in weights (`mixFrequentlyPlayed` / `mixRecentlyAdded`).
       autoDj: AUTO_DJ_GENERATION,
       // The caller's own allowance — its key's caps and today's use
       // (api/federation-limits.js describeAllowance) — for a key or a guest
