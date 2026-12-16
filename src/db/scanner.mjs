@@ -2,7 +2,6 @@
 // Scans a directory for audio files and writes metadata directly to SQLite.
 // Spawned as a child process by task-queue.js.
 
-import { parseFile, parseBuffer } from 'music-metadata';
 import { DatabaseSync } from './sqlite-driver.js';
 import fs from 'fs';
 import path from 'path';
@@ -11,7 +10,7 @@ import Joi from 'joi';
 import { Jimp } from 'jimp';
 import { migrateHashReferences as migrateHashRefsShared } from './hash-migration.js';
 import { extractLyrics, sidecarMtimeCached } from './lyrics-extraction.js';
-import { normaliseId3v2Tag, id3v2TagSize, MAX_ID3V2_TAG } from './id3v2-normalise.js';
+import { parseAudioFile } from './parse-audio.js';
 import { lrcToSearchText } from '../util/lrc-parser.js';
 import { computeHashes, HASH_GENERATION, SAMPLE_THRESHOLD_DEFAULT } from './audio-hash.js';
 import { extractArtists, chooseAlbumArtistId, creditValuesFromParsed, id3IsPrimary, txxxAlbumArtist } from './artist-extraction.js';
@@ -531,7 +530,7 @@ function findOrCreateAlbum(name, artistId, year, albumArtFile, albumArtSource, a
 
 function setTrackGenres(trackId, genreInput) {
   if (!genreInput) { return; }
-  // music-metadata returns common.genre as `string[]` always — even for a
+  // music-metadata returns common.genres as `string[]` always — even for a
   // single-value TCON / Vorbis GENRE tag, it's wrapped in a one-element
   // array. The Rust scanner sees a single concatenated string from
   // Lofty's tag.genre(), so it splits on `[,;/]` directly. Normalise to
@@ -965,7 +964,7 @@ function getFileType(filename) {
 
 // V55: normalise an external-id tag value to a single trimmed non-empty
 // string or null. music-metadata returns some of these fields as arrays
-// (isrc, musicbrainz_artistid) and others as scalars — take the first value
+// (isrcs, mbArtistId) and others as scalars — take the first value
 // either way. The Rust scanner's clean_id() is the mirror.
 function firstStr(v) {
   if (v == null) { return null; }
@@ -994,61 +993,16 @@ function pictureExt(format) {
 
 // ── Parse a single file ─────────────────────────────────────────────────────
 
-// Files past this are streamed to music-metadata as before, normalised tag
-// or not: a rewrite needs the file in memory.
-const MAX_NORMALISE_FILE = 256 * 1024 * 1024;
-
-// The ID3v2 tag at the head of the file (header + body, as far as the file
-// goes), or null when there isn't one worth looking at.
-function readId3v2Tag(absolutePath) {
-  let fd = null;
-  try {
-    fd = fs.openSync(absolutePath, 'r');
-    const head = Buffer.alloc(10);
-    if (fs.readSync(fd, head, 0, 10, 0) !== 10 || head.toString('latin1', 0, 3) !== 'ID3') { return null; }
-    const size = id3v2TagSize(head);
-    if (size === 0 || size > MAX_ID3V2_TAG) { return null; }
-    const tag = Buffer.alloc(10 + size);
-    const got = fs.readSync(fd, tag, 0, 10 + size, 0);
-    return tag.subarray(0, got);
-  } catch (_e) {
-    return null;                                 // let parseFile report it
-  } finally {
-    if (fd !== null) { try { fs.closeSync(fd); } catch (_e) { /* closed */ } }
-  }
-}
-
-// music-metadata, with the two ID3v2 tag shapes it cannot read rewritten in
-// memory first — see src/db/id3v2-normalise.js. Only the tag is read up
-// front: a file whose tag needs no rewrite streams to parseFile as before,
-// one that does is spliced (rewritten tag + the untouched rest) and parsed
-// from memory. The tag keeps its declared size, so nothing after it moves.
-function parseAudio(absolutePath, options) {
-  const tag = readId3v2Tag(absolutePath);
-  const patchedTag = tag && normaliseId3v2Tag(tag);
-  if (patchedTag) {
-    let file = null;
-    try {
-      if (fs.statSync(absolutePath).size <= MAX_NORMALISE_FILE) { file = fs.readFileSync(absolutePath); }
-    } catch (_e) { file = null; }
-    if (file && file.length >= tag.length) {
-      const patched = Buffer.concat([patchedTag, file.subarray(tag.length)]);
-      return parseBuffer(patched, { path: absolutePath, size: patched.length }, options);
-    }
-  }
-  return parseFile(absolutePath, options);
-}
-
 async function parseMyFile(absolutePath, modified) {
   let songInfo;
   let parsedNative = null;
   try {
-    const parsed = await parseAudio(absolutePath, { skipCovers: loadJson.skipImg });
+    const parsed = await parseAudioFile(absolutePath, { skipCovers: loadJson.skipImg });
     parsedNative = parsed.native;
     songInfo = parsed.common;
-    if (!(typeof songInfo.albumartist === 'string' && songInfo.albumartist.trim())) {
+    if (!(typeof songInfo.albumArtist === 'string' && songInfo.albumArtist.trim())) {
       const fromTxxx = txxxAlbumArtist(parsed.native);
-      if (fromTxxx) { songInfo.albumartist = fromTxxx; }
+      if (fromTxxx) { songInfo.albumArtist = fromTxxx; }
     }
     songInfo.duration = parsed.format?.duration || null;
     // Extended audio-format fields (sample rate / bit depth / channels).
@@ -1072,11 +1026,11 @@ async function parseMyFile(absolutePath, modified) {
     // file_size: on-disk byte size. music-metadata doesn't surface it, so
     // stat the file (guarded — it may vanish mid-scan).
     songInfo.fileSize   = (() => { try { return fs.statSync(absolutePath).size; } catch { return null; } })();
-    // V45: track / disc totals (common.track.of / common.disk.of).
+    // V45: track / disc totals (common.trackTotal / common.discTotal).
     // Composer is deferred — it belongs in the track_artists M2M as
     // role='composer' (a follow-up on top of this work).
-    songInfo.trackTotal = Number.isFinite(parsed.common?.track?.of) ? parsed.common.track.of : null;
-    songInfo.discTotal  = Number.isFinite(parsed.common?.disk?.of)  ? parsed.common.disk.of  : null;
+    songInfo.trackTotal = Number.isFinite(parsed.common?.trackTotal) ? parsed.common.trackTotal : null;
+    songInfo.discTotal  = Number.isFinite(parsed.common?.discTotal)  ? parsed.common.discTotal  : null;
     // V32: BPM + musical key from embedded tags. music-metadata exposes
     // TBPM / Vorbis BPM / MP4 tmpo as common.bpm (number) and TKEY /
     // INITIALKEY as common.key (string). The Rust scanner mirrors this
@@ -1099,16 +1053,16 @@ async function parseMyFile(absolutePath, modified) {
     songInfo.bpmSource = (songInfo.bpm != null || songInfo.musicalKey != null) ? 'tag' : null;
     // V55: external-service IDs from embedded tags (MusicBrainz / AcoustID /
     // ISRC). music-metadata's `common` un-confuses the historical naming —
-    // `musicbrainz_recordingid` is the stable per-file RECORDING MBID and
-    // `musicbrainz_trackid` is the per-release track MBID. The Rust scanner
+    // `mbRecordingId` is the stable per-file RECORDING MBID and
+    // `mbReleaseTrackId` is the per-release track MBID. The Rust scanner
     // mirrors these via lofty's ItemKey::MusicBrainz* / AcoustidId / Isrc.
     // Album-level IDs (release + release-group) ride along and are written to
     // the album row (fill-NULL) by findOrCreateAlbum, not the tracks row.
-    songInfo.mbzRecordingId    = firstStr(parsed.common?.musicbrainz_recordingid);
-    songInfo.mbzReleaseTrackId = firstStr(parsed.common?.musicbrainz_trackid);
-    songInfo.isrc              = firstStr(parsed.common?.isrc);
-    songInfo.mbzAlbumId        = firstStr(parsed.common?.musicbrainz_albumid);
-    songInfo.mbzReleaseGroupId = firstStr(parsed.common?.musicbrainz_releasegroupid);
+    songInfo.mbzRecordingId    = firstStr(parsed.common?.mbRecordingId);
+    songInfo.mbzReleaseTrackId = firstStr(parsed.common?.mbReleaseTrackId);
+    songInfo.isrc              = firstStr(parsed.common?.isrcs);
+    songInfo.mbzAlbumId        = firstStr(parsed.common?.mbReleaseId);
+    songInfo.mbzReleaseGroupId = firstStr(parsed.common?.mbReleaseGroupId);
     // tracks.acoustid_id is deliberately NOT read from tags in Phase 1 by
     // either scanner (lofty 0.23+ does have an AcoustId key; the Rust side
     // skips it to stay in step). Its natural source is the Phase 2
@@ -1140,7 +1094,7 @@ async function parseMyFile(absolutePath, modified) {
     songInfo.lyricsInfo = extractLyrics(parsed.common, absolutePath, parsed.native);
   } catch (err) {
     console.error(`Warning: metadata parse error on ${absolutePath}: ${err.message}`);
-    songInfo = { track: { no: null, of: null }, disk: { no: null, of: null }, duration: null,
+    songInfo = { duration: null,
                  sampleRate: null, channels: null, bitDepth: null,
                  artistInfo: { trackArtists: [], albumArtists: [], roleCredits: {}, isCompilation: false,
                                trackArtistDisplay: '', albumArtistDisplay: null } };
@@ -1241,8 +1195,8 @@ function insertTrack(song) {
     song.title ? String(song.title) : null,
     primaryTrackArtistId,
     albumId,
-    song.track?.no || null,
-    song.disk?.no || null,
+    song.trackNumber || null,
+    song.discNumber || null,
     song.year || null,
     song.duration || null,
     song.format,
@@ -1253,7 +1207,7 @@ function insertTrack(song) {
     // V34: tracks.genre dropped — setTrackGenres (below) populates the M2M.
     // Keep a 0 dB gain, which `||` turned into NULL (the Rust scanner
     // stores 0.0 too); anything non-finite is still no gain.
-    Number.isFinite(song.replaygain_track_gain?.dB) ? song.replaygain_track_gain.dB : null,
+    Number.isFinite(song.replayGainTrackGain?.dB) ? song.replayGainTrackGain.dB : null,
     song.sampleRate || null,
     song.channels || null,
     song.bitDepth || null,
@@ -1303,7 +1257,7 @@ function insertTrack(song) {
   // kept, so the old genres are NOT cascade-dropped). setTrackGenres only
   // INSERTs OR IGNOREs, so a removed genre would otherwise leak.
   stmts.deleteTrackGenres.run(trackId);
-  setTrackGenres(trackId, song.genre);
+  setTrackGenres(trackId, song.genres);
 
   // ── V17 M2M population ──────────────────────────────────────────────
   // album_artists: idempotent across multiple tracks sharing one album.

@@ -297,8 +297,8 @@ export function tagsForLayout(common, rec = {}) {
     album: (c.album && String(c.album)) || rec.album || null,
     title: (c.title && String(c.title)) || rec.title || null,
     year: c.year || rec.year || null,
-    genre: first(c.genre) ? String(first(c.genre)) : null,
-    albumartist: (c.albumartist && String(c.albumartist)) || rec.albumArtist || null,
+    genre: first(c.genres) ? String(first(c.genres)) : null,
+    albumartist: (c.albumArtist && String(c.albumArtist)) || rec.albumArtist || null,
   };
 }
 

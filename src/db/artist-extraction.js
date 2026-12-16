@@ -65,7 +65,7 @@ const ILST_KEYS   = { trackArtists: ['©ART'], albumArtists: ['aART'], composer:
 const APE_KEYS    = { trackArtists: ['ARTIST'], albumArtists: ['ALBUM ARTIST', 'ALBUMARTIST'], composer: ['COMPOSER'], conductor: ['CONDUCTOR'], remixer: ['MIXARTIST'], lyricist: ['LYRICIST'] };
 // music-metadata `common` keys per field (the view used when no primary tag
 // is recognised).
-const COMMON_KEYS = { trackArtists: ['artists', 'artist'], albumArtists: ['albumartists', 'albumartist'], composer: ['composer'], conductor: ['conductor'], remixer: ['remixer'], lyricist: ['lyricist'] };
+const COMMON_KEYS = { trackArtists: ['artists', 'artist'], albumArtists: ['albumArtists', 'albumArtist'], composer: ['composers'], conductor: ['conductors'], remixer: ['remixers'], lyricist: ['lyricists'] };
 // Fields music-metadata pre-splits on "/" in ID3v2.2 / v2.3 (FrameParser:
 // TPE1 TCOM TEXT TOLY TOPE TSRC) — only these need re-joining in the
 // degraded ID3 path.
@@ -301,10 +301,10 @@ export function extractArtists(common, { values = null, splitExceptions = [] } =
     albumArtistDisplay: creditDisplay(v.albumArtists) || null,
     // V72: per-artist sort names and MusicBrainz ids, index-aligned to the
     // name lists above (empty array = nothing to apply).
-    trackArtistSorts: alignSort(common?.artistsort, trackArtists),
-    albumArtistSorts: alignSort(common?.albumartistsort, albumArtists),
-    trackArtistMbids: alignIds(common?.musicbrainz_artistid, trackArtists),
-    albumArtistMbids: alignIds(common?.musicbrainz_albumartistid, albumArtists),
+    trackArtistSorts: alignSort(common?.artistSort, trackArtists),
+    albumArtistSorts: alignSort(common?.albumArtistSort, albumArtists),
+    trackArtistMbids: alignIds(common?.mbArtistId, trackArtists),
+    albumArtistMbids: alignIds(common?.mbAlbumArtistId, albumArtists),
   };
 }
 

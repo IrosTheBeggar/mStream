@@ -781,7 +781,7 @@ export async function copyOne(ctx, env, song, target = null) {
   try {
     const { parseFile } = await import('music-metadata');
     let common = {};
-    try { common = (await parseFile(tmpPath, { skipCovers: true })).common || {}; } catch (err) {
+    try { common = (await parseFile(tmpPath, { skipCovers: true, id3v23Separator: '' })).common || {}; } catch (err) {
       winston.warn(`federation-copy: could not read tags from the copied file (${err.message}); using the recommendation's`);
     }
     const tags = destinations.tagsForLayout(common, credited);

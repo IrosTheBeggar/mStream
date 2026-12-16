@@ -153,17 +153,17 @@ export async function probeTags({
     try {
       // duration: false skips the slower (decode-side) frame
       // counting we don't need
-      parsed = await parseFile(mstreamFilePath, { duration: false });
+      parsed = await parseFile(mstreamFilePath, { duration: false, id3v23Separator: '' });
     } catch (err) {
       return { ok: false, reason: `tag-probe: could not read tags at ${mstreamFilePath}: ${err.message}` };
     }
 
     const common = parsed?.common || {};
     const album       = (common.album    || '').toString().trim();
-    const artist      = (common.albumartist || common.artist || '').toString().trim();
+    const artist      = (common.albumArtist || common.artist || '').toString().trim();
     const year        = common.year ? String(common.year) : '';
-    const genre       = Array.isArray(common.genre) && common.genre.length ? String(common.genre[0]).trim() : '';
-    const trackTotal  = common.track?.of || null;
+    const genre       = Array.isArray(common.genres) && common.genres.length ? String(common.genres[0]).trim() : '';
+    const trackTotal  = common.trackTotal || null;
 
     if (!album && !artist) {
       return { ok: false, reason: 'tag-probe: file had no usable album/artist tags' };
