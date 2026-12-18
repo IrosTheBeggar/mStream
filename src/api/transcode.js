@@ -634,11 +634,13 @@ export function setup(mstream) {
       // The in-flight mark, and a bulk slot — held for as long as its ffmpeg
       // runs, the work the cap is there to bound — freed however it ended.
       release();
-      // Cache ONLY a clean, complete from-start transcode. A SIGTERM kill
-      // reports code === null and an ffmpeg failure reports a non-zero code;
-      // both mean the output is partial, so cache nothing.
+      // Cache ONLY a clean, complete from-start transcode. A client abort
+      // leaves partial output whether ffmpeg dies by signal (code === null)
+      // or traps SIGTERM and exits with a non-zero status such as 255.
       if (aborted || code !== 0) {
-        if (code !== 0 && code !== null) {
+        if (aborted) {
+          winston.info(`Transcode aborted by client for ${pathInfo.fullPath}`);
+        } else if (code !== 0 && code !== null) {
           winston.error(`FFmpeg exited with code ${code} for ${pathInfo.fullPath}`);
         }
         return;
