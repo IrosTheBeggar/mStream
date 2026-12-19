@@ -50,7 +50,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/IrosTheBeggar/mStream"
+    "url": "git+https://github.com/IrosTheBeggar/mStream.git"
   },
   "author": {
     "name": "Paul Sori",

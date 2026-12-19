@@ -1,11 +1,30 @@
-# This workflow will run tests using node and then publish a package to GitHub Packages when a release is created
-# For more information see: https://help.github.com/actions/language-and-framework-guides/publishing-nodejs-packages
+# Publishes the server to npm when a release is published.
+#
+# Auth is npm Trusted Publishing (GitHub OIDC), not a stored token: the old
+# NPM_TOKEN secret was a granular write token, which npm caps at 90 days, and
+# when it lapsed (2026-05-18) every publish from 6.9.0 on failed with a
+# misleading `404 Not Found - PUT https://registry.npmjs.org/mstream`.
+# Trusted publishing has nothing to expire. It needs:
+#  - the trusted publisher configured on npmjs.com (package mstream →
+#    Settings → Trusted Publisher: GitHub Actions, IrosTheBeggar/mStream,
+#    workflow npm-publish.yml);
+#  - `id-token: write` on the job;
+#  - npm >= 11.5.1 (Node 24's bundled npm; checked below);
+#  - package.json `repository.url` matching this repo.
+# npm attaches provenance attestations automatically on this path.
 
 name: Node.js Package
 
 on:
   release:
     types: [published]
+  # Re-publish a release whose publish failed. Re-running the old failed run
+  # doesn't help: it runs the workflow file as it was at that tag.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Release tag to publish (e.g. v6.36.2)
+        required: true
 
 jobs:
   publish-npm:
@@ -19,15 +38,26 @@ jobs:
     #    `release: published` — without this guard that meant an `npm
     #    publish` of whatever master held (worst case: a version bumped but
     #    not yet released ships to npm early).
+    # (On workflow_dispatch tag_name is empty, so the guard passes.)
     if: ${{ !endsWith(github.event.release.tag_name, '-DESKTOP_PLAYER') && !startsWith(github.event.release.tag_name, 'p2p-sidecar-') && !startsWith(github.event.release.tag_name, 'discovery-models-') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org/
+      - name: Check npm supports trusted publishing
+        run: |
+          v="$(npm --version)"
+          echo "npm $v"
+          if [ "$(printf '%s\n' 11.5.1 "$v" | sort -V | head -n1)" != 11.5.1 ]; then
+            echo "::error::npm $v is older than 11.5.1, which trusted publishing needs"
+            exit 1
+          fi
       - run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{secrets.npm_token}}
-
